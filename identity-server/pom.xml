@@ -6,7 +6,7 @@
     <parent>
         <groupId>cz.humblej</groupId>
         <artifactId>squares-parent</artifactId>
-        <version>4.6.1</version>
+        <version>${revision}</version>
         <relativePath>../pom.xml</relativePath>
     </parent>
 

@@ -86,12 +86,20 @@ public class GameResultSyncServiceTest {
                 assertSame(account.submissionFailure, expected);
             }
             assertEquals(1, executor.getQueue().size());
+            // Simulate the original result becoming due after connectivity returns.
+            assertEquals(game.gameId(), store.retriedEventId);
+            account.submissionFailure = null;
+            account.submissionResult = new GameSubmissionStatus(game.gameId(), "ACCEPTED",
+                    "UNVERIFIED", false, CLOCK.instant(), CLOCK.instant());
+            store.nextEvent = new OutboxEvent(game.gameId(), GameResultCodec.encode(game),
+                    PlayerResult.Seat.RED, 2, "4.4.0");
             // Fire the scheduled task without waiting a real minute.
             Runnable retry = executor.getQueue().element();
             assertTrue(executor.remove(retry));
             retry.run();
             executor.submit(() -> {}).get(5, TimeUnit.SECONDS);
             assertEquals(2, account.playerRequests.get());
+            assertEquals(game.gameId(), store.sentEventId);
             assertEquals(1, store.summaries.get());
             assertTrue(executor.getQueue().isEmpty());
         } finally {
@@ -125,6 +133,52 @@ public class GameResultSyncServiceTest {
         assertEquals(Instant.now(CLOCK).plusSeconds(60), store.retryAt);
     }
 
+    @Test
+    public void invalidPayloadIsRetiredWithoutContactingSubmissionEndpoint() throws Exception {
+        RecordingStore store = new RecordingStore();
+        UUID eventId = UUID.randomUUID();
+        store.nextEvent = new OutboxEvent(eventId, "%%%", PlayerResult.Seat.RED, 1, "4.4.0");
+        GameResultSyncService service = new GameResultSyncService(
+                new RecordingAccountGateway(true), store, installation(), CLOCK);
+        service.synchronizeNow(false);
+        assertEquals(eventId, store.deadEventId);
+        assertEquals(1, store.summaries.get());
+    }
+
+    @Test
+    public void conflictIsPermanentButRateLimitAndTimeoutAreRetried() throws Exception {
+        for (int status : new int[]{409, 429, 408}) {
+            RecordingAccountGateway account = new RecordingAccountGateway(true);
+            account.submissionFailure = new AuthenticationException("error", null, false, status, null);
+            RecordingStore store = new RecordingStore();
+            GameResult game = gameResult();
+            store.nextEvent = new OutboxEvent(game.gameId(), GameResultCodec.encode(game),
+                    PlayerResult.Seat.RED, 12, "4.4.0");
+            ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1);
+            try {
+                GameResultSyncService service = new GameResultSyncService(
+                        account, store, installation(), CLOCK, executor);
+                if (status == 409) {
+                    service.synchronizeNow(false);
+                    assertEquals(game.gameId(), store.deadEventId);
+                    assertTrue(executor.getQueue().isEmpty());
+                } else {
+                    try {
+                        service.synchronizeNow(false);
+                        throw new AssertionError("Expected temporary failure");
+                    } catch (AuthenticationException expected) {
+                        assertSame(account.submissionFailure, expected);
+                    }
+                    assertEquals(game.gameId(), store.retriedEventId);
+                    assertEquals(CLOCK.instant().plusSeconds(3600), store.retryAt);
+                    assertEquals(1, executor.getQueue().size());
+                }
+            } finally {
+                executor.shutdownNow();
+            }
+        }
+    }
+
     private static InstallationInfo installation() {
         return new InstallationInfo(
                 UUID.fromString("00000000-0000-0000-0000-000000000002"),
@@ -153,6 +207,7 @@ public class GameResultSyncServiceTest {
         private final AtomicInteger playerRequests = new AtomicInteger();
         private final AtomicInteger installationRegistrations = new AtomicInteger();
         private volatile AuthenticationException submissionFailure;
+        private volatile GameSubmissionStatus submissionResult;
 
         private RecordingAccountGateway(boolean session) {
             this.session = session;
@@ -182,7 +237,11 @@ public class GameResultSyncServiceTest {
             if (submissionFailure != null) {
                 throw submissionFailure;
             }
-            throw new AssertionError("No result should be submitted in this test.");
+            if (submissionResult == null) {
+                throw new AssertionError("No result should be submitted in this test.");
+            }
+            assertEquals(submissionResult.gameId(), game.gameId());
+            return submissionResult;
         }
 
         @Override
@@ -198,6 +257,8 @@ public class GameResultSyncServiceTest {
         private final CountDownLatch secondPass = new CountDownLatch(1);
         private volatile Runnable firstSummaryHook;
         private volatile OutboxEvent nextEvent;
+        private volatile UUID sentEventId;
+        private volatile UUID deadEventId;
         private volatile UUID retriedEventId;
         private volatile String retryError;
         private volatile Instant retryAt;
@@ -216,7 +277,8 @@ public class GameResultSyncServiceTest {
 
         @Override
         public void markSent(UUID eventId, GameSubmissionStatus status, Instant syncedAt) {
-            throw new AssertionError("No result should be marked as sent in this test.");
+            assertEquals(eventId, status.gameId());
+            sentEventId = eventId;
         }
 
         @Override
@@ -228,7 +290,7 @@ public class GameResultSyncServiceTest {
 
         @Override
         public void markDead(UUID eventId, String error) {
-            throw new AssertionError("No result should be marked dead in this test.");
+            deadEventId = eventId;
         }
 
         @Override

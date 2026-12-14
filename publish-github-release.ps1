@@ -5,11 +5,6 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-function Get-ProjectVersion {
-    [xml] $Pom = Get-Content -LiteralPath "pom.xml"
-    return $Pom.project.version
-}
-
 function Build-Jar {
     if (-not (Test-Path -LiteralPath "dist")) {
         New-Item -ItemType Directory -Path "dist" | Out-Null
@@ -101,12 +96,28 @@ function Assert-GitHubCli {
     }
 }
 
-$Version = Get-ProjectVersion
-$Tag = "v$Version"
-
 Assert-GitHubCli
 Build-Jar
 Assert-JarLicenses -Path $JarPath
+
+# Use the version baked into the artifact, including any Maven revision override.
+$Archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $JarPath).Path)
+try {
+    $Entry = $Archive.GetEntry("squares-version.txt")
+    if (-not $Entry) { throw "V JARu chybi verze Squares." }
+    $Reader = New-Object System.IO.StreamReader($Entry.Open())
+    try {
+        $Version = $Reader.ReadToEnd().Trim()
+    } finally {
+        $Reader.Dispose()
+    }
+} finally {
+    $Archive.Dispose()
+}
+if ($Version -notmatch '^[0-9]+[.][0-9]+[.][0-9]+(?:[-+][0-9A-Za-z.-]+)?$') {
+    throw "Neplatna verze Squares."
+}
+$Tag = "v$Version"
 
 $JarHash = (Get-FileHash -LiteralPath $JarPath -Algorithm SHA256).Hash.ToLowerInvariant()
 Write-Host "JAR: $JarPath"

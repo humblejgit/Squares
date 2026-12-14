@@ -2,16 +2,31 @@
 
 Java okenni hra pro dva hrace inspirovana hrou ctverecky.
 
-Aktualni verze: **4.6.1**.
+Aktualni verze: **4.6.2**.
 
-## Aktualizace na 4.6.1
+## Aktualizace na 4.6.2
 
-Nejprve aktualizujte server. Pri prvnim spusteni klient automaticky prevede
-SQLite databazi na schema 4. Pred aktualizaci ukoncete hru a zalohujte adresar
+Pri prechodu z verze 4.6.1 se lokalni ani serverova databaze nemeni.
+Pri prechodu z verze 4.6.0 nebo starsi nejprve aktualizujte server.
+Pri prvnim spusteni klient automaticky prevede SQLite databazi na schema 4. Pred aktualizaci ukoncete hru a zalohujte adresar
 s databazi `squares.db`, protoze starsi klient nove schema neotevre.
 Oba hraci v LAN musi mit stejny build.
 
-## Funkce verze 4.6.1
+## Diagnostika od verze 4.6.2
+
+Klient zapisuje diagnostiku do `%LOCALAPPDATA%\Squares\logs` ve Windows
+nebo do `~/.squares/logs` pri chybejicim `LOCALAPPDATA`. Nejnovejsi soubor
+je `squares-0.log`. Pri dosazeni 1 MiB se log otoci, uchovavaji se tri soubory.
+Pokud nelze adresar otevrit, klient muze pokracovat bez logu.
+
+Cas je v UTC. Zaznam `START` obsahuje verzi. `DATABASE_OPEN`, `DATABASE_SAVE`
+a `SYNC_STORAGE` oznacuji chybu lokalniho uloziste. `SYNC_DECODE` oznacuje
+necitelny vysledek, `SUBMISSION_REJECTED` trvale odmitnute podani.
+U udalosti `ACCOUNT` a `SYNC_REQUEST` je uvedena kategorie chyby a pripadny
+HTTP status. Zpravy vyjimek, odpovedi serveru, prihlasovaci udaje ani obsah
+her se do diagnostickych souboru nezapisuji.
+
+## Funkce verze 4.6.2
 
 - uchovani verze jadra u novych vysledku i po aktualizaci klienta
 - automaticke opakovani po docasnem vypadku a kontrola cekajicich LAN vysledku po davkach
@@ -92,6 +107,12 @@ pro sestaveni celeho Maven reactoru je proto potreba JDK 21.
 ```powershell
 mvn package
 ```
+
+Verzi vsech modulu urcuje vlastnost `revision` v korenovem `pom.xml`.
+Maven pri zpracovani zdroju vytvori v desktopovem JARu `squares-version.txt`.
+Z nej cte verzi napoveda, LAN protokol, registrace instalace i nove vysledky.
+V IDE spustte pred prvnim startem `mvn -pl squares-desktop -am process-resources`.
+Verze pravidel hry a verze API zustavaji nezavisle.
 
 Vysledny samostatne spustitelny soubor je `target\squares.jar` a obsahuje i SQLite ovladac.
 Samostatne herni jadro lze sestavit a otestovat prikazem `mvn -pl squares-core package`;
@@ -267,5 +288,5 @@ Release se publikuje na GitHub pomoci GitHub CLI:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\publish-github-release.ps1
 ```
 
-Skript sestavi `dist\squares.jar`, vytvori nebo aktualizuje release podle verze v `pom.xml` a nahraje `squares.jar`, `start.bat` a interni `squares-launcher.ps1`.
+Skript sestavi `dist\squares.jar`, vytvori nebo aktualizuje release podle verze ulozene v sestavenem JARu a nahraje `squares.jar`, `start.bat` a interni `squares-launcher.ps1`.
 Pred nahranim overi pritomnost i obsah vsech povinnych licencnich souboru v JARu.

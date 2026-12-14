@@ -1,11 +1,17 @@
 package cz.humblej.squares.network;
 
+import cz.humblej.squares.app.BuildInfo;
 import cz.humblej.squares.model.PlayerProfile;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
 
 public class NetworkProtocolTest {
+    @Test
+    public void lanHandshakeUsesThePackagedBuildVersion() {
+        assertEquals(BuildInfo.buildId() + "/profiles-and-results-1", NetworkProtocol.buildId());
+    }
+
     @Test
     public void valuesAndProfilesRoundTripThroughWireFormat() {
         String message = "PĹ™Ă­liĹˇ ĹľluĹĄouÄŤkĂ˝ kĹŻĹ";

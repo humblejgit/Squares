@@ -185,7 +185,7 @@ kontroluje. Jiny obsah pro stejne
 `gameId` a prihlaseneho hrace vrati `409` s problem code
 `submission-payload-conflict`.
 
-Klient 4.6.1 uklada `coreVersion` pri zapisu vysledku do outboxu. Pro stare
+Klient od verze 4.6.1 uklada `coreVersion` pri zapisu vysledku do outboxu. Pro stare
 zaznamy bez teto hodnoty ulozi verzi pri prvnim prevzeti z fronty. Pri aktivni
 relaci po docasnem vypadku naplanuje dalsi pokus s exponencialnim odkladem
 od jedne minuty do jedne hodiny. Pokud zbyvaji hry ve stavu `PENDING_PEER`,
@@ -284,7 +284,7 @@ lokalizovaneho `detail`.
 
 ## 9. Stav implementace
 
-Ve verzi 4.6.1 jsou hotove serverove moduly, OIDC identita, registrace
+Ve verzi 4.6.2 jsou hotove serverove moduly, OIDC identita, registrace
 instalace, idempotentni game submissions, serverova validace `GameResult`,
 lokalni SQLite outbox a Windows klient vcetne retry/offline stavu.
 

@@ -62,6 +62,7 @@ public final class SquaresApp {
     }
 
     public static void main(String[] args) {
+        Runtime.getRuntime().addShutdownHook(new Thread(Diagnostics::close, "squares-log-close"));
         localizeOptionPaneButtons();
         SwingUtilities.invokeLater(SquaresApp::showWindow);
     }
@@ -75,9 +76,11 @@ public final class SquaresApp {
 
     private static void showWindow() {
         LocalDatabase database = LocalDatabase.applicationDatabase();
+        Diagnostics.start(database.path().resolveSibling("logs"));
         try {
             database.initialize();
         } catch (StorageException exception) {
+            Diagnostics.failure(Diagnostics.Event.DATABASE_OPEN);
             JOptionPane.showMessageDialog(null,
                     Messages.databaseInitializationFailed(exception.getMessage()),
                     Messages.DATABASE_ERROR_TITLE,
@@ -91,6 +94,7 @@ public final class SquaresApp {
             installationInfo = InstallationInfo.windows(
                     playerIdentityStore.getOrCreateInstallationId(), BuildInfo.buildId());
         } catch (StorageException exception) {
+            Diagnostics.failure(Diagnostics.Event.DATABASE_OPEN);
             JOptionPane.showMessageDialog(null,
                     Messages.databaseInitializationFailed(exception.getMessage()),
                     Messages.DATABASE_ERROR_TITLE,

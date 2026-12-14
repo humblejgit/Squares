@@ -10,6 +10,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.UUID;
 
+import cz.humblej.squares.app.Diagnostics;
 import cz.humblej.identity.client.AuthenticationException;
 import cz.humblej.identity.model.InstallationInfo;
 import cz.humblej.squares.auth.GameSubmissionStatus;
@@ -82,7 +83,7 @@ public final class GameResultSyncService {
                     try {
                         synchronizeNow(false);
                     } catch (AuthenticationException | StorageException ignored) {
-                        // The outbox retains the error and retries on the next trigger.
+                        // synchronizeNow records failures for manual and background runs.
                     }
                 }
             } finally {
@@ -108,7 +109,11 @@ public final class GameResultSyncService {
             }
             scheduleWakeup(next);
             return summary;
+        } catch (StorageException failure) {
+            Diagnostics.failure(Diagnostics.Event.SYNC_STORAGE);
+            throw failure;
         } catch (AuthenticationException failure) {
+            Diagnostics.failure(Diagnostics.Event.SYNC_REQUEST, failure);
             if (!failure.sessionExpired() && !isPermanent(failure) && failure.httpStatus() != 401) {
                 scheduleWakeup(nextAttempt(++transientFailures));
             }
@@ -145,6 +150,7 @@ public final class GameResultSyncService {
             try {
                 game = GameResultCodec.decode(event.payload());
             } catch (IOException exception) {
+                Diagnostics.failure(Diagnostics.Event.SYNC_DECODE);
                 store.markDead(event.eventId(), exception.getMessage());
                 continue;
             }
@@ -156,6 +162,7 @@ public final class GameResultSyncService {
                 store.markSent(event.eventId(), status, Instant.now(clock));
             } catch (AuthenticationException exception) {
                 if (isPermanent(exception)) {
+                    Diagnostics.failure(Diagnostics.Event.SUBMISSION_REJECTED, exception);
                     store.markDead(event.eventId(), exception.getMessage());
                     continue;
                 }

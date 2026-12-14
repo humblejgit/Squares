@@ -1,5 +1,6 @@
 package cz.humblej.squares.persistence;
 
+import cz.humblej.squares.app.Diagnostics;
 import cz.humblej.squares.model.GameResult;
 import cz.humblej.squares.ui.Messages;
 
@@ -28,6 +29,7 @@ public final class GameResultRecorder {
                 savedCallback.run();
             }
         } catch (StorageException exception) {
+            Diagnostics.failure(Diagnostics.Event.DATABASE_SAVE);
             Runnable warning = () -> JOptionPane.showMessageDialog(parent,
                     Messages.databaseSaveFailed(exception.getMessage()),
                     Messages.DATABASE_ERROR_TITLE,

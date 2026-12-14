@@ -1,5 +1,12 @@
 ﻿# Changelog
 
+## 4.6.2
+
+- Jedina vlastnost Maven `revision` urcuje verzi vsech modulu i desktopoveho klienta. Publikacni skript cte verzi primo z JARu.
+- Desktop uklada rotovane diagnosticke logy pro chyby uctu, databaze a synchronizace. Zaznamy neobsahuji texty vyjimek ani tokeny.
+- Regresni testy overuji obnovu preruseneho odesilani po restartu, docasne a trvale chyby API, poskozene zaznamy, LAN verzi a diagnostiku.
+- Databazova schemata a pravidla hry se oproti verzi 4.6.1 nemeni.
+
 ## 4.6.1
 
 - Server pri opakovanem odeslani a parovani LAN vysledku toleruje rozdil v `coreVersion`. Zmeny hernich dat nadale vyvolaji konflikt.

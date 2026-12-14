@@ -153,6 +153,33 @@ public class SqliteStoresTest {
     }
 
     @Test
+    public void interruptedSubmissionRecoversOnceAfterRestartForLinkedPlayerOnly() throws Exception {
+        ProfileStore profiles = new SqliteProfileStore(database);
+        PlayerProfile red = profiles.create("Jana");
+        UUID playerId = UUID.randomUUID();
+        SqlitePlayerIdentityStore links = new SqlitePlayerIdentityStore(database);
+        links.link(red.id(), playerId, links.getOrCreateInstallationId());
+        SqliteGameStore games = new SqliteGameStore(database);
+        games.save(networkResult(red, 8, PlayerResult.Outcome.WIN,
+                profiles.create("Petr"), 4, PlayerResult.Outcome.LOSS));
+        OutboxEvent first = games.claimNext(playerId, Instant.now(), false);
+        assertEquals(1L, games.summary(playerId).sending());
+
+        LocalDatabase reopened = new LocalDatabase(database.path());
+        reopened.initialize();
+        SqliteGameStore recovered = new SqliteGameStore(reopened);
+        recovered.recoverInterruptedSync();
+        recovered.recoverInterruptedSync();
+        assertNull(recovered.claimNext(UUID.randomUUID(), Instant.now(), true));
+        OutboxEvent retry = recovered.claimNext(playerId, Instant.now(), false);
+        assertEquals(first.eventId(), retry.eventId());
+        assertEquals(first.payload(), retry.payload());
+        assertEquals(first.coreVersion(), retry.coreVersion());
+        assertEquals(2, retry.attempts());
+        assertNull(recovered.claimNext(playerId, Instant.now(), true));
+    }
+
+    @Test
     public void peerChecksRotateThroughMoreThanOneBatch() throws Exception {
         ProfileStore profiles = new SqliteProfileStore(database);
         PlayerProfile red = profiles.create("Jana");

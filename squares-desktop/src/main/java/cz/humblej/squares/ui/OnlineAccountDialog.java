@@ -1,5 +1,6 @@
 package cz.humblej.squares.ui;
 
+import cz.humblej.squares.app.Diagnostics;
 import cz.humblej.identity.client.AuthenticationException;
 import cz.humblej.identity.model.InstallationInfo;
 import cz.humblej.squares.auth.OnlineAccount;
@@ -305,6 +306,7 @@ public final class OnlineAccountDialog {
     }
 
     private void showFailure(AuthenticationException exception) {
+        Diagnostics.failure(Diagnostics.Event.ACCOUNT, exception);
         String message = exception.sessionExpired()
                 ? Messages.ONLINE_SESSION_EXPIRED
                 : exception.getMessage();
