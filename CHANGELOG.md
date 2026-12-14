@@ -1,5 +1,12 @@
 ﻿# Changelog
 
+## 4.7.0
+
+- Pridana samostatna konfigurace pro dev01 s Traefikem, PostgreSQL, Keycloakem a API bez publikovanych portu.
+- Registrace e-mailem a heslem, overeni adresy a obnova hesla pres Brevo.
+- Pridany casovace pro dohled, zalohy obou databazi a izolovany test obnovy.
+- Samostatny spoustec Windows pro dev01 oddeluje databazi, logy a OIDC relaci od vychoziho profilu.
+
 ## 4.6.2
 
 - Jedina vlastnost Maven `revision` urcuje verzi vsech modulu i desktopoveho klienta. Publikacni skript cte verzi primo z JARu.

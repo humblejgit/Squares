@@ -284,7 +284,7 @@ lokalizovaneho `detail`.
 
 ## 9. Stav implementace
 
-Ve verzi 4.6.2 jsou hotove serverove moduly, OIDC identita, registrace
+Ve verzi 4.7.0 jsou hotove serverove moduly, OIDC identita, registrace
 instalace, idempotentni game submissions, serverova validace `GameResult`,
 lokalni SQLite outbox a Windows klient vcetne retry/offline stavu.
 

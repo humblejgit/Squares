@@ -1,0 +1,10 @@
+[Unit]
+Description=Squares scheduled restore-test
+
+[Timer]
+OnCalendar=*-*-15 10:00:00
+Persistent=true
+Unit=squares@restore-test.service
+
+[Install]
+WantedBy=timers.target

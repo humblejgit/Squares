@@ -13,13 +13,13 @@ import cz.humblej.identity.client.TokenStore;
 import cz.humblej.identity.desktop.DpapiTokenStore;
 import cz.humblej.identity.desktop.OidcClient;
 import cz.humblej.identity.model.InstallationInfo;
+import cz.humblej.squares.app.AppPaths;
 import cz.humblej.squares.model.GameResult;
 import cz.humblej.squares.model.PlayerResult;
 
 import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -45,10 +45,7 @@ public final class OnlineAccountService {
     }
 
     public static OnlineAccountService systemDefault() {
-        String localAppData = System.getenv("LOCALAPPDATA");
-        Path dataDirectory = localAppData == null || localAppData.trim().isEmpty()
-                ? Paths.get(System.getProperty("user.home"), ".squares")
-                : Paths.get(localAppData, "Squares");
+        Path dataDirectory = AppPaths.dataDirectory();
         OidcConfiguration configuration = new OidcConfiguration(
                 URI.create(setting("squares.oidc.issuer", "SQUARES_DESKTOP_OIDC_ISSUER",
                         "http://localhost:9090/realms/squares")),

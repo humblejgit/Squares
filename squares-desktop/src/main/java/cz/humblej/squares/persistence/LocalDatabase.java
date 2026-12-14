@@ -1,11 +1,11 @@
 package cz.humblej.squares.persistence;
 
+import cz.humblej.squares.app.AppPaths;
 import cz.humblej.squares.ui.Messages;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
@@ -22,16 +22,7 @@ public final class LocalDatabase {
     }
 
     public static LocalDatabase applicationDatabase() {
-        String localAppData = System.getenv("LOCALAPPDATA");
-        Path directory;
-
-        if (localAppData != null && !localAppData.trim().isEmpty()) {
-            directory = Paths.get(localAppData, "Squares");
-        } else {
-            directory = Paths.get(System.getProperty("user.home"), ".squares");
-        }
-
-        return new LocalDatabase(directory.resolve("squares.db"));
+        return new LocalDatabase(AppPaths.dataDirectory().resolve("squares.db"));
     }
 
     public Path path() {

@@ -4,3 +4,9 @@ dist/
 sources.txt
 todo.txt
 *.class
+
+# Local deployment state
+/deploy/dev01/.env
+/deploy/dev01/secrets/
+/deploy/dev01/backups/
+/deploy/dev01/application.jar

@@ -1,0 +1,152 @@
+name: squares
+x-common: &common
+  restart: unless-stopped
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  stop_grace_period: 45s
+
+services:
+  db:
+    <<: *common
+    image: postgres:18.4-alpine@sha256:9a8afca54e7861fd90fab5fdf4c42477a6b1cb7d293595148e674e0a3181de15
+    user: "70:70"
+    mem_limit: 768m
+    cpus: 0.60
+    pids_limit: 128
+    networks: [private]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_admin
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    secrets: [db_admin, api_db, identity_db]
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./init-db.sh:/docker-entrypoint-initdb.d/init-db.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 60s
+
+  squares-id:
+    <<: *common
+    image: quay.io/keycloak/keycloak:26.7.0@sha256:0f198be292568439d700cdbfb893e69a6009bb43a94a06a945b1d3d506c76b13
+    user: "1000:0"
+    mem_limit: 1280m
+    cpus: 0.80
+    pids_limit: 256
+    networks: [private, proxy]
+    depends_on:
+      db: {condition: service_healthy}
+    secrets: [identity_db, identity_admin, smtp_login, smtp_key]
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - |
+        export KC_DB_PASSWORD="$$(< /run/secrets/identity_db)"
+        export KC_BOOTSTRAP_ADMIN_PASSWORD="$$(< /run/secrets/identity_admin)"
+        export BREVO_LOGIN="$$(< /run/secrets/smtp_login)"
+        export BREVO_KEY="$$(< /run/secrets/smtp_key)"
+        test -n "$$BREVO_LOGIN" && test -n "$$BREVO_KEY" || exit 1
+        exec /opt/keycloak/bin/kc.sh start --import-realm
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://db:5432/identity_db
+      KC_DB_USERNAME: identity_app
+      KC_DB_POOL_MAX_SIZE: "12"
+      KC_BOOTSTRAP_ADMIN_USERNAME: bootstrap
+      KC_HOSTNAME: https://${SQUARES_HOST:?Set SQUARES_HOST}/auth
+      KC_HTTP_RELATIVE_PATH: /auth
+      KC_HTTP_MANAGEMENT_RELATIVE_PATH: /
+      BREVO_FROM: ${BREVO_FROM:?Set BREVO_FROM}
+      KC_HTTP_ENABLED: "true"
+      KC_PROXY_HEADERS: xforwarded
+      KC_PROXY_TRUSTED_ADDRESSES: 172.19.0.0/16
+      KC_HEALTH_ENABLED: "true"
+      KC_METRICS_ENABLED: "true"
+      KC_CACHE: local
+      JAVA_OPTS_KC_HEAP: "-Xms128m -Xmx704m"
+      JAVA_OPTS_APPEND: "-XX:ActiveProcessorCount=2"
+    volumes:
+      - ./squares-realm.json:/opt/keycloak/data/import/squares-realm.json:ro
+    healthcheck:
+      test:
+        - CMD
+        - /bin/bash
+        - -ec
+        - |
+          exec 3<>/dev/tcp/127.0.0.1/9000
+          printf 'GET /health/ready HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3
+          read -r status <&3
+          [[ "$$status" == *" 200 "* ]]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 180s
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: ${PROXY_NETWORK:-proxy}
+      traefik.http.routers.squares-id.rule: "Host(`${SQUARES_HOST}`) && (PathPrefix(`/auth/realms/squares/`) || PathPrefix(`/auth/resources/`))"
+      traefik.http.routers.squares-id.entrypoints: websecure
+      traefik.http.routers.squares-id.tls.certresolver: letsencrypt
+      traefik.http.services.squares-id.loadbalancer.server.port: "8080"
+
+  squares-api:
+    <<: *common
+    image: eclipse-temurin:21-jre-alpine@sha256:5d7689f47d670aca766b9503a70bccc2d73b4eb9221ae8f714ae958313c4ce70
+    user: "10001:10001"
+    mem_limit: 896m
+    cpus: 0.60
+    pids_limit: 192
+    networks: [private, proxy]
+    depends_on:
+      db: {condition: service_healthy}
+      squares-id: {condition: service_healthy}
+    read_only: true
+    tmpfs: ["/tmp:size=96m,mode=1777"]
+    entrypoint: ["java","-XX:ActiveProcessorCount=2","-Xmx512m","-jar","/app/application.jar"]
+    volumes:
+      - type: bind
+        source: ./application.jar
+        target: /app/application.jar
+        read_only: true
+        bind: {create_host_path: false}
+    secrets:
+      - source: api_db
+        target: spring.datasource.password
+    environment:
+      SPRING_CONFIG_IMPORT: configtree:/run/secrets/
+      SQUARES_DATABASE_URL: jdbc:postgresql://db:5432/squares
+      SQUARES_DATABASE_USERNAME: squares
+      SQUARES_OIDC_ISSUER: https://${SQUARES_HOST:?Set SQUARES_HOST}/auth/realms/squares
+      SQUARES_OIDC_AUDIENCE: squares-api
+      SQUARES_OIDC_JWK_SET_URI: http://squares-id:8080/auth/realms/squares/protocol/openid-connect/certs
+      SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: "8"
+    healthcheck:
+      test: ["CMD", "wget", "-Y", "off", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/actuator/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 90s
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: ${PROXY_NETWORK:-proxy}
+      traefik.http.routers.squares-api.rule: "Host(`${SQUARES_HOST:?Set SQUARES_HOST}`) && PathPrefix(`/api/v1/`)"
+      traefik.http.routers.squares-api.entrypoints: websecure
+      traefik.http.routers.squares-api.tls.certresolver: letsencrypt
+      traefik.http.services.squares-api.loadbalancer.server.port: "8080"
+
+networks:
+  private: {internal: true}
+  proxy:
+    external: true
+    name: ${PROXY_NETWORK:-proxy}
+volumes:
+  pgdata:
+secrets:
+  db_admin: {file: ./secrets/db_admin}
+  api_db: {file: ./secrets/api_db}
+  identity_db: {file: ./secrets/identity_db}
+  identity_admin: {file: ./secrets/identity_admin}
+  smtp_login: {file: ./secrets/smtp_login}
+  smtp_key: {file: ./secrets/smtp_key}

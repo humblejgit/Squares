@@ -1,0 +1,13 @@
+[Unit]
+Description=Squares %i
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=admin
+WorkingDirectory=/opt/docker/apps/squares
+ExecStart=/opt/docker/apps/squares/job.sh %i
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStartSec=45min

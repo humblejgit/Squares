@@ -39,6 +39,24 @@ public class SqliteStoresTest {
     }
 
     @Test
+    public void devProfileUsesItsOwnDatabaseWithoutChangingTheDefault() throws Exception {
+        String original = System.getProperty("squares.dataDir");
+        java.nio.file.Path defaultPath = LocalDatabase.applicationDatabase().path();
+        java.nio.file.Path profile = temporaryFolder.newFolder("Squares-dev01").toPath();
+        try {
+            System.setProperty("squares.dataDir", profile.toString());
+            assertEquals(profile.resolve("squares.db"), LocalDatabase.applicationDatabase().path());
+        } finally {
+            if (original == null) {
+                System.clearProperty("squares.dataDir");
+            } else {
+                System.setProperty("squares.dataDir", original);
+            }
+        }
+        assertEquals(defaultPath, LocalDatabase.applicationDatabase().path());
+    }
+
+    @Test
     public void profileCanBeCreatedSelectedRenamedAndArchived() throws Exception {
         ProfileStore store = new SqliteProfileStore(database);
         PlayerProfile jana = store.create("Jana");

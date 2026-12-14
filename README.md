@@ -2,11 +2,19 @@
 
 Java okenni hra pro dva hrace inspirovana hrou ctverecky.
 
-Aktualni verze: **4.6.2**.
+Aktualni verze: **4.7.0**.
 
-## Aktualizace na 4.6.2
+## Testovaci nasazeni na dev01
 
-Pri prechodu z verze 4.6.1 se lokalni ani serverova databaze nemeni.
+[Postup sestaveni, nasazeni a obnovy](deploy/dev01/README.md) pouziva samostatny
+Compose za existujicim Traefikem. Korenovy Compose zustava jen pro lokalni vyvoj.
+Balicky pro server a Windows vzniknou prikazem `./deploy/dev01/package.sh` po
+`mvn clean verify`. Spoustec `start-dev01.bat` oddeluje data testovaciho profilu
+pomoci vlastnosti `squares.dataDir`.
+
+## Aktualizace na 4.7.0
+
+Pri prechodu z verze 4.6.1 nebo 4.6.2 se lokalni ani serverova databaze nemeni.
 Pri prechodu z verze 4.6.0 nebo starsi nejprve aktualizujte server.
 Pri prvnim spusteni klient automaticky prevede SQLite databazi na schema 4. Pred aktualizaci ukoncete hru a zalohujte adresar
 s databazi `squares.db`, protoze starsi klient nove schema neotevre.
@@ -26,7 +34,7 @@ U udalosti `ACCOUNT` a `SYNC_REQUEST` je uvedena kategorie chyby a pripadny
 HTTP status. Zpravy vyjimek, odpovedi serveru, prihlasovaci udaje ani obsah
 her se do diagnostickych souboru nezapisuji.
 
-## Funkce verze 4.6.2
+## Funkce verze 4.7.0
 
 - uchovani verze jadra u novych vysledku i po aktualizaci klienta
 - automaticke opakovani po docasnem vypadku a kontrola cekajicich LAN vysledku po davkach
@@ -249,19 +257,12 @@ ale v dialogu je lze dobrovolne propojit. Lokalni profil zustava pouzitelny bez
 internetu. Existujici vazbu nelze prepsat po prihlaseni jineho online uctu;
 uzivatel ji musi nejprve vedome odpojit.
 
-### Produkcni prihlaseni
+### Prihlaseni na dev01
 
-Lokalni ucet `tester` nahrazuje pouze budouci produkcni prihlaseni. Pro produkci
-se pocita s Keycloakem na verejne HTTPS domene a s temito moznostmi na jeho
-prihlasovaci strance:
-
-- prihlaseni pres Google,
-- prihlaseni pres Microsoft,
-- registrace noveho uctu e-mailem vcetne overeni adresy a obnovy hesla.
-
-Tyto poskytovatele a samoobsluzna registrace zatim nejsou nakonfigurovane.
-Desktop bude nadale pouzivat stejny OIDC Authorization Code + PKCE tok a nebude
-zpracovavat uzivatelska hesla.
+Registrace je pouze e-mailem a heslem. Keycloak overuje e-mailovou adresu
+a zajistuje obnovu hesla pres samostatny SMTP ucet Brevo pro Squares.
+Desktop pouziva OIDC Authorization Code + PKCE pres systemovy prohlizec.
+Testovaci ucet z lokalniho prostredi se na dev01 neimportuje.
 
 Serverove integracni testy pouzivaji docasny PostgreSQL pres Testcontainers a
 vyzaduji spusteny Docker:

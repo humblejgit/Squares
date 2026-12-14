@@ -8,3 +8,7 @@ out
 target
 **/target
 *.class
+deploy
+**/.env
+**/secrets
+**/backups
