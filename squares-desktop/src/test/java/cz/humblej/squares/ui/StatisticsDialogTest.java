@@ -38,8 +38,8 @@ public class StatisticsDialogTest {
         assertEquals(Messages.STATISTICS_COLUMN_PROFILE, model.getColumnName(1));
         assertEquals(1, model.getValueAt(0, 0));
         assertEquals("Jana", model.getValueAt(0, 1));
-        assertEquals("50,0 %", model.getValueAt(0, 7));
-        assertEquals("Petr (archivovan\u00fd)", model.getValueAt(1, 1));
+        assertEquals(Messages.language() == Messages.Language.CZECH ? "50,0 %" : "50.0 %", model.getValueAt(0, 7));
+        assertEquals("Petr" + Messages.STATISTICS_ARCHIVED_PROFILE_SUFFIX, model.getValueAt(1, 1));
         assertFalse(model.isCellEditable(0, 1));
     }
 
@@ -99,7 +99,7 @@ public class StatisticsDialogTest {
         assertEquals(128L, model.getValueAt(0, 0));
         assertEquals("BananaPlayer (@banan)", model.getValueAt(0, 1));
         assertEquals(386L, model.getValueAt(0, 6));
-        assertEquals("57,1 %", model.getValueAt(0, 7));
+        assertEquals(Messages.language() == Messages.Language.CZECH ? "57,1 %" : "57.1 %", model.getValueAt(0, 7));
         assertFalse(model.isCellEditable(0, 0));
     }
 

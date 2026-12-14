@@ -73,7 +73,8 @@ class GameSubmissionService {
         repository.lockGame(gameId);
         SubmissionRecord existing = repository.find(gameId, identity.playerId()).orElse(null);
         if (existing != null) {
-            if (!Arrays.equals(existing.payloadHash(), payloadHash)) {
+            if (!Arrays.equals(existing.payloadHash(), payloadHash)
+                    && !repository.sameSubmissionData(gameId, identity.playerId(), payload)) {
                 throw new SubmissionPayloadConflictException();
             }
             return new SubmissionMutation(existing.response(), false);
@@ -102,7 +103,8 @@ class GameSubmissionService {
             }
         }
         boolean canonicalMatch = storedCanonicalHash == null
-                || Arrays.equals(storedCanonicalHash, canonicalHash);
+                || Arrays.equals(storedCanonicalHash, canonicalHash)
+                || repository.sameCanonicalData(gameId, canonicalPayload);
         String initialStatus = network ? "PENDING_PEER" : "ACCEPTED";
         repository.insertSubmission(gameId, identity.accountId(), identity.playerId(),
                 installationId, payload, payloadHash, initialStatus, now);

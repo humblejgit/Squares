@@ -196,7 +196,8 @@ paths:
       operationId: putMyGameSubmission
       summary: Idempotentne ulozi dokoncenou lokalni, CPU nebo LAN hru.
       description: >-
-        Stejne telo lze bezpecne opakovat. Jiny obsah pro stejne gameId a
+        Stejne telo lze bezpecne opakovat i po zmene samotne coreVersion.
+        Jiny obsah pro stejne gameId a
         prihlaseneho hrace vraci 409. Tento endpoint nikdy nevytvari ranked hru.
       parameters:
         - $ref: '#/components/parameters/GameIdPath'

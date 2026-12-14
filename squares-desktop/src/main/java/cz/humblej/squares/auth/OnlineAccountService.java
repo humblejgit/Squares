@@ -13,7 +13,6 @@ import cz.humblej.identity.client.TokenStore;
 import cz.humblej.identity.desktop.DpapiTokenStore;
 import cz.humblej.identity.desktop.OidcClient;
 import cz.humblej.identity.model.InstallationInfo;
-import cz.humblej.squares.app.BuildInfo;
 import cz.humblej.squares.model.GameResult;
 import cz.humblej.squares.model.PlayerResult;
 
@@ -146,7 +145,7 @@ public final class OnlineAccountService {
 
     public GameSubmissionStatus submitGame(
             GameResult game, PlayerResult.Seat submittedBySeat,
-            UUID playerId, UUID installationId) throws AuthenticationException {
+            UUID playerId, UUID installationId, String coreVersion) throws AuthenticationException {
         PlayerResult submitter = submittedBySeat == PlayerResult.Seat.RED
                 ? game.redPlayer() : game.bluePlayer();
         if (submitter.playerType() != PlayerResult.PlayerType.PROFILE) {
@@ -156,7 +155,7 @@ public final class OnlineAccountService {
 
         ObjectNode body = mapper.createObjectNode();
         body.put("rulesVersion", 1);
-        body.put("coreVersion", BuildInfo.buildId());
+        body.put("coreVersion", coreVersion);
         body.put("mode", game.mode().name());
         body.put("finishReason", game.finishReason().name());
         body.put("startedAt", game.startedAt().toString());

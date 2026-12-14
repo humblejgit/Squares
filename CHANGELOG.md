@@ -1,5 +1,13 @@
 ﻿# Changelog
 
+## 4.6.1
+
+- Server pri opakovanem odeslani a parovani LAN vysledku toleruje rozdil v `coreVersion`. Zmeny hernich dat nadale vyvolaji konflikt.
+- SQLite schema 4 uklada verzi jadra pri dokonceni hry. Starsim zaznamum ji klient priradi pri prvnim pokusu po aktualizaci.
+- Klient po docasne chybe automaticky opakuje synchronizaci a obnovi cas dalsiho pokusu i po restartu.
+- Kontroly stavu LAN her uprednostnuji nejdele nekontrolovane vysledky, aby se dostalo i na dalsi hry za prvnimi 25.
+- Regresni testy pokryvaji migraci, opakovani pozadavku po aktualizaci, casovac a vice davek LAN vysledku.
+
 ## 4.6.0 - 2026-08-05
 
 - Pridan verejny casual zebricek podle celkoveho skore s kurzorovym strankovanim a samostatnym endpointem pro vlastni umisteni.

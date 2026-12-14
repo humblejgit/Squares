@@ -3,9 +3,10 @@ package cz.humblej.squares.sync;
 import java.io.IOException;
 import java.time.Clock;
 import java.time.Instant;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.UUID;
 
@@ -29,7 +30,9 @@ public final class GameResultSyncService {
     private final GameSyncStore store;
     private final InstallationInfo installation;
     private final Clock clock;
-    private final ExecutorService executor;
+    private final ScheduledExecutorService executor;
+    private ScheduledFuture<?> wakeup;
+    private int transientFailures;
     private final AtomicBoolean backgroundRunning = new AtomicBoolean();
     private final AtomicBoolean backgroundRequested = new AtomicBoolean();
 
@@ -43,18 +46,22 @@ public final class GameResultSyncService {
                           GameSyncStore store,
                           InstallationInfo installation,
                           Clock clock) {
+        this(accountService, store, installation, clock,
+                Executors.newSingleThreadScheduledExecutor(runnable -> {
+                    Thread thread = new Thread(runnable, "squares-result-sync");
+                    thread.setDaemon(true);
+                    return thread;
+                }));
+    }
+
+    GameResultSyncService(AccountGateway accountService, GameSyncStore store,
+                          InstallationInfo installation, Clock clock,
+                          ScheduledExecutorService executor) {
         this.accountService = accountService;
         this.store = store;
         this.installation = installation;
         this.clock = clock;
-        this.executor = Executors.newSingleThreadExecutor(new ThreadFactory() {
-            @Override
-            public Thread newThread(Runnable runnable) {
-                Thread thread = new Thread(runnable, "squares-result-sync");
-                thread.setDaemon(true);
-                return thread;
-            }
-        });
+        this.executor = executor;
     }
 
     public void synchronizeInBackground() {
@@ -89,6 +96,40 @@ public final class GameResultSyncService {
 
     public synchronized SyncSummary synchronizeNow(boolean includeDeferred)
             throws AuthenticationException, StorageException {
+        try {
+            SyncSummary summary = synchronizeOnce(includeDeferred);
+            transientFailures = 0;
+            Instant next = summary.nextRetry();
+            if (summary.pendingPeer() > 0) {
+                Instant peerCheck = clock.instant().plusSeconds(300);
+                if (next == null || peerCheck.isBefore(next)) {
+                    next = peerCheck;
+                }
+            }
+            scheduleWakeup(next);
+            return summary;
+        } catch (AuthenticationException failure) {
+            if (!failure.sessionExpired() && !isPermanent(failure) && failure.httpStatus() != 401) {
+                scheduleWakeup(nextAttempt(++transientFailures));
+            }
+            throw failure;
+        }
+    }
+
+    // Only one timer per client. A manual pass recalculates the next deadline.
+    private void scheduleWakeup(Instant next) {
+        if (wakeup != null) {
+            wakeup.cancel(false);
+            wakeup = null;
+        }
+        if (next != null) {
+            long delay = Math.max(1000L, next.toEpochMilli() - clock.millis());
+            wakeup = executor.schedule(this::synchronizeInBackground, delay, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private SyncSummary synchronizeOnce(boolean includeDeferred)
+            throws AuthenticationException, StorageException {
         UUID playerId = accountService.getPlayerId();
         accountService.registerInstallation(installation);
         store.recoverInterruptedSync();
@@ -111,7 +152,7 @@ public final class GameResultSyncService {
             try {
                 GameSubmissionStatus status = accountService.submitGame(
                         game, event.submittedBySeat(), playerId,
-                        installation.installationId());
+                        installation.installationId(), event.coreVersion());
                 store.markSent(event.eventId(), status, Instant.now(clock));
             } catch (AuthenticationException exception) {
                 if (isPermanent(exception)) {
@@ -156,7 +197,7 @@ public final class GameResultSyncService {
 
         GameSubmissionStatus submitGame(GameResult game,
                                         PlayerResult.Seat submittedBySeat,
-                                        UUID playerId, UUID installationId)
+                                        UUID playerId, UUID installationId, String coreVersion)
                 throws AuthenticationException;
 
         GameSubmissionStatus getGameSubmission(UUID gameId)
@@ -190,8 +231,8 @@ public final class GameResultSyncService {
         public GameSubmissionStatus submitGame(
                 GameResult game,
                 PlayerResult.Seat submittedBySeat,
-                UUID playerId, UUID installationId) throws AuthenticationException {
-            return service.submitGame(game, submittedBySeat, playerId, installationId);
+                UUID playerId, UUID installationId, String coreVersion) throws AuthenticationException {
+            return service.submitGame(game, submittedBySeat, playerId, installationId, coreVersion);
         }
 
         @Override

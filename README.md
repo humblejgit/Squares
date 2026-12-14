@@ -2,9 +2,19 @@
 
 Java okenni hra pro dva hrace inspirovana hrou ctverecky.
 
-Aktualni verze: **4.6.0**.
+Aktualni verze: **4.6.1**.
 
-## Funkce verze 4.6.0
+## Aktualizace na 4.6.1
+
+Nejprve aktualizujte server. Pri prvnim spusteni klient automaticky prevede
+SQLite databazi na schema 4. Pred aktualizaci ukoncete hru a zalohujte adresar
+s databazi `squares.db`, protoze starsi klient nove schema neotevre.
+Oba hraci v LAN musi mit stejny build.
+
+## Funkce verze 4.6.1
+
+- uchovani verze jadra u novych vysledku i po aktualizaci klienta
+- automaticke opakovani po docasnem vypadku a kontrola cekajicich LAN vysledku po davkach
 
 - idempotentni odesilani lokalnich, CPU a LAN vysledku pres `PUT /api/v1/me/game-submissions/{gameId}`
 - serverova kontrola identity odesilatele, instalace a vsech domenovych invariantu vysledku
@@ -16,7 +26,7 @@ Aktualni verze: **4.6.0**.
 - vlastni globalni umisteni prihlaseneho hrace a asynchronni karty statistik bez blokovani herniho okna
 - ceske a anglicke textove katalogy s volbou jazyka v menu `Hra / Jazyk`
 - jednotny jazyk klienta, prihlaseni a serverovych chyb pomoci `Accept-Language`
-- SQLite schema 3 uchovava stav podani vraceny serverem a exponencialni odklad opakovani
+- SQLite schema 4 uchovava stav podani vraceny serverem a exponencialni odklad opakovani
 
 - centralni serverova Player Identity oddelena od uctu a Squares profilu jako zaklad pro budouci vice her
 - znovupouzitelna identita vyclenena do ctyr Maven modulu bez zavislosti na Swingu a hernim modelu Squares

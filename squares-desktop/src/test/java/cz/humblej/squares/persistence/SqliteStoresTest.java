@@ -1,5 +1,6 @@
 package cz.humblej.squares.persistence;
 
+import cz.humblej.squares.app.BuildInfo;
 import cz.humblej.squares.model.GameResult;
 import cz.humblej.squares.model.LocalProfileStatistics;
 import cz.humblej.squares.model.PlayerProfile;
@@ -110,9 +111,71 @@ public class SqliteStoresTest {
              Statement statement = connection.createStatement();
              ResultSet result = statement.executeQuery("PRAGMA user_version")) {
             assertTrue(result.next());
-            assertEquals(3, result.getInt(1));
+            assertEquals(4, result.getInt(1));
         }
         assertTrue(installationId != null);
+    }
+
+    @Test
+    public void migrationPinsBuildForLegacyPendingResultAndKeepsRecordedBuildOnRetry() throws Exception {
+        ProfileStore profiles = new SqliteProfileStore(database);
+        PlayerProfile red = profiles.create("Jana");
+        UUID playerId = UUID.randomUUID();
+        SqlitePlayerIdentityStore links = new SqlitePlayerIdentityStore(database);
+        links.link(red.id(), playerId, links.getOrCreateInstallationId());
+        SqliteGameStore games = new SqliteGameStore(database);
+        GameResult game = networkResult(red, 8, PlayerResult.Outcome.WIN,
+                profiles.create("Petr"), 4, PlayerResult.Outcome.LOSS);
+        games.save(game);
+        try (Connection connection = database.open();
+             Statement statement = connection.createStatement()) {
+            try (ResultSet row = statement.executeQuery("SELECT core_version FROM outbox")) {
+                assertTrue(row.next());
+                assertEquals(BuildInfo.buildId(), row.getString(1));
+            }
+            statement.execute("ALTER TABLE outbox DROP COLUMN core_version");
+            statement.execute("PRAGMA user_version=3");
+        }
+        database.initialize();
+        OutboxEvent event = games.claimNext(playerId, Instant.now(), false);
+        assertEquals(game.gameId(), event.eventId());
+        assertEquals(BuildInfo.buildId(), event.coreVersion());
+        games.markRetry(event.eventId(), "offline", Instant.now());
+        try (Connection connection = database.open();
+             Statement statement = connection.createStatement()) {
+            try (ResultSet row = statement.executeQuery("SELECT core_version FROM outbox")) {
+                assertTrue(row.next());
+                assertEquals(BuildInfo.buildId(), row.getString(1));
+            }
+            statement.execute("UPDATE outbox SET core_version='4.5.0'");
+        }
+        assertEquals("4.5.0", games.claimNext(playerId, Instant.now(), true).coreVersion());
+    }
+
+    @Test
+    public void peerChecksRotateThroughMoreThanOneBatch() throws Exception {
+        ProfileStore profiles = new SqliteProfileStore(database);
+        PlayerProfile red = profiles.create("Jana");
+        PlayerProfile blue = profiles.create("Petr");
+        UUID playerId = UUID.randomUUID();
+        SqlitePlayerIdentityStore links = new SqlitePlayerIdentityStore(database);
+        links.link(red.id(), playerId, links.getOrCreateInstallationId());
+        SqliteGameStore games = new SqliteGameStore(database);
+        Instant now = Instant.parse("2026-08-03T12:05:00Z");
+        for (int i = 0; i < 26; i++) {
+            GameResult game = networkResult(red, 8, PlayerResult.Outcome.WIN,
+                    blue, 4, PlayerResult.Outcome.LOSS);
+            games.save(game);
+            games.markSent(game.gameId(), new GameSubmissionStatus(game.gameId(),
+                    "PENDING_PEER", "UNVERIFIED", false, now, now), now);
+        }
+        List<UUID> first = games.findPendingPeerSubmissions(playerId, 25);
+        assertEquals(25, first.size());
+        for (UUID id : first) {
+            games.markSent(id, new GameSubmissionStatus(id,
+                    "PENDING_PEER", "UNVERIFIED", false, now, now), now.plusSeconds(60));
+        }
+        assertFalse(first.contains(games.findPendingPeerSubmissions(playerId, 25).get(0)));
     }
 
     @Test
@@ -145,7 +208,9 @@ public class SqliteStoresTest {
         assertEquals(1, event.attempts());
         assertEquals(1L, games.summary(playerId).sending());
 
-        games.markRetry(event.eventId(), "server offline", Instant.now().plusSeconds(60));
+        Instant retry = Instant.ofEpochMilli(System.currentTimeMillis() + 60000L);
+        games.markRetry(event.eventId(), "server offline", retry);
+        assertEquals(retry, games.summary(playerId).nextRetry());
         assertNull(games.claimNext(playerId, Instant.now(), false));
         event = games.claimNext(playerId, Instant.now(), true);
         assertEquals(2, event.attempts());

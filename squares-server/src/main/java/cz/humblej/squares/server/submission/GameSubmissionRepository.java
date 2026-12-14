@@ -60,6 +60,23 @@ class GameSubmissionRepository {
         return rows.stream().findFirst().map(value -> Arrays.copyOf(value, value.length));
     }
 
+    // Older clients rebuild requests on retry. Keep the original JSON and its
+    // audit hash, but ignore build metadata when the hashes differ.
+    boolean sameSubmissionData(UUID gameId, UUID playerId, String payload) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT (payload - 'coreVersion') = (CAST(? AS jsonb) - 'coreVersion')
+                FROM game_submissions
+                WHERE game_id = ? AND submitted_by_player_id = ?
+                """, Boolean.class, payload, gameId, playerId));
+    }
+
+    boolean sameCanonicalData(UUID gameId, String canonicalPayload) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT (canonical_payload - 'coreVersion') = (CAST(? AS jsonb) - 'coreVersion')
+                FROM games WHERE game_id = ?
+                """, Boolean.class, canonicalPayload, gameId));
+    }
+
     void insertGame(UUID gameId, String canonicalPayload, byte[] canonicalHash,
                     String verificationStatus, Instant startedAt, Instant finishedAt,
                     Instant now) {

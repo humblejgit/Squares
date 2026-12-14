@@ -346,6 +346,41 @@ class IdentityApiIntegrationTest {
     }
 
     @Test
+    void retryAfterUpgradePreservesOriginalSubmissionAndStillRejectsScoreChanges() throws Exception {
+        String subject = unique("upgraded");
+        UUID playerId = resolvePlayerId(subject);
+        UUID installationId = registerInstallation(subject);
+        UUID gameId = UUID.randomUUID();
+        String original = localSubmission(playerId, 8);
+        submit(subject, installationId, gameId, original, 201);
+        submit(subject, installationId, gameId, original.replace("4.5.0", "4.6.1"), 200);
+        submit(subject, installationId, gameId,
+                localSubmission(playerId, 9).replace("4.5.0", "4.6.1"), 409);
+        assertEquals("4.5.0", jdbc.queryForObject(
+                "SELECT payload ->> 'coreVersion' FROM game_submissions WHERE game_id = ?",
+                String.class, gameId));
+    }
+
+    @Test
+    void peerComparisonIgnoresOnlyBuildChanges() throws Exception {
+        String red = unique("red");
+        String blue = unique("blue");
+        UUID redId = resolvePlayerId(red);
+        UUID blueId = resolvePlayerId(blue);
+        UUID redInstallation = registerInstallation(red);
+        UUID blueInstallation = registerInstallation(blue);
+        String otherBuild = networkSubmission("BLUE", blueId).replace("4.5.0", "4.6.1");
+        for (boolean changeResult : new boolean[]{false, true}) {
+            UUID gameId = UUID.randomUUID();
+            submit(red, redInstallation, gameId, networkSubmission("RED", redId), 201);
+            submit(blue, blueInstallation, gameId,
+                    changeResult ? otherBuild.replace("score\":8", "score\":9") : otherBuild, 201);
+            assertEquals(changeResult ? "CONFLICTED" : "PEER_CONFIRMED", jdbc.queryForObject(
+                    "SELECT verification_status FROM games WHERE game_id = ?", String.class, gameId));
+        }
+    }
+
+    @Test
     void rejectsDifferentPayloadForSamePlayerAndGame() throws Exception {
         String subject = unique("submission-conflict");
         UUID playerId = resolvePlayerId(subject);

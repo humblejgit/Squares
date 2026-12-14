@@ -11,6 +11,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -66,6 +67,39 @@ public class GameResultSyncServiceTest {
     }
 
     @Test
+    public void scheduledRetryRunsWithoutAnotherGameAndStopsWhenQueueIsEmpty() throws Exception {
+        RecordingAccountGateway account = new RecordingAccountGateway(true);
+        RecordingStore store = new RecordingStore();
+        GameResult game = gameResult();
+        store.nextEvent = new OutboxEvent(game.gameId(), GameResultCodec.encode(game),
+                PlayerResult.Seat.RED, 1, "4.4.0");
+        account.submissionFailure = new AuthenticationException(
+                "offline", null, false, 503, "service-unavailable");
+        ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1);
+        try {
+            GameResultSyncService service = new GameResultSyncService(
+                    account, store, installation(), CLOCK, executor);
+            try {
+                service.synchronizeNow(false);
+                throw new AssertionError("Expected transient failure");
+            } catch (AuthenticationException expected) {
+                assertSame(account.submissionFailure, expected);
+            }
+            assertEquals(1, executor.getQueue().size());
+            // Fire the scheduled task without waiting a real minute.
+            Runnable retry = executor.getQueue().element();
+            assertTrue(executor.remove(retry));
+            retry.run();
+            executor.submit(() -> {}).get(5, TimeUnit.SECONDS);
+            assertEquals(2, account.playerRequests.get());
+            assertEquals(1, store.summaries.get());
+            assertTrue(executor.getQueue().isEmpty());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
     public void transientFailureMarksResultForRetryAfterOneMinute() throws Exception {
         AuthenticationException failure = new AuthenticationException(
                 "server offline", null, false, 503, "service-unavailable");
@@ -74,7 +108,7 @@ public class GameResultSyncServiceTest {
         RecordingStore store = new RecordingStore();
         GameResult game = gameResult();
         OutboxEvent event = new OutboxEvent(
-                game.gameId(), GameResultCodec.encode(game), PlayerResult.Seat.RED, 1);
+                game.gameId(), GameResultCodec.encode(game), PlayerResult.Seat.RED, 1, "4.4.0");
         store.nextEvent = event;
         GameResultSyncService service = new GameResultSyncService(
                 account, store, installation(), CLOCK);
@@ -143,7 +177,8 @@ public class GameResultSyncServiceTest {
         @Override
         public GameSubmissionStatus submitGame(
                 GameResult game, PlayerResult.Seat submittedBySeat,
-                UUID playerId, UUID installationId) throws AuthenticationException {
+                UUID playerId, UUID installationId, String coreVersion) throws AuthenticationException {
+            assertEquals("4.4.0", coreVersion);
             if (submissionFailure != null) {
                 throw submissionFailure;
             }

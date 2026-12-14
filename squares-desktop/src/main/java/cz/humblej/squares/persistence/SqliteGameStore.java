@@ -1,5 +1,6 @@
 package cz.humblej.squares.persistence;
 
+import cz.humblej.squares.app.BuildInfo;
 import cz.humblej.squares.codec.GameResultCodec;
 import cz.humblej.squares.auth.GameSubmissionStatus;
 import cz.humblej.squares.model.GameResult;
@@ -76,7 +77,7 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
     @Override
     public OutboxEvent claimNext(UUID playerId, Instant now, boolean includeDeferred)
             throws StorageException {
-        String select = "SELECT o.event_id, o.payload, gp.seat, o.attempts "
+        String select = "SELECT o.event_id, o.payload, gp.seat, o.attempts, o.core_version "
                 + "FROM outbox o "
                 + "JOIN game_players gp ON gp.game_id=o.aggregate_id "
                 + "JOIN profile_server_links l ON l.local_profile_id=gp.profile_id "
@@ -95,20 +96,24 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
                     }
                     try (ResultSet result = statement.executeQuery()) {
                         if (result.next()) {
+                            // Schema 3 did not record the build. Pin it on first claim.
+                            String version = result.getString("core_version");
                             event = new OutboxEvent(
                                     UUID.fromString(result.getString("event_id")),
                                     result.getString("payload"),
                                     PlayerResult.Seat.valueOf(result.getString("seat")),
-                                    result.getInt("attempts") + 1);
+                                    result.getInt("attempts") + 1,
+                                    version == null ? BuildInfo.buildId() : version);
                         }
                     }
                 }
                 if (event != null) {
                     try (PreparedStatement statement = connection.prepareStatement(
                             "UPDATE outbox SET state='SENDING', attempts=attempts+1, "
-                                    + "last_error=NULL WHERE event_id=? "
+                                    + "last_error=NULL, core_version=? WHERE event_id=? "
                                     + "AND state IN ('PENDING','RETRY')")) {
-                        statement.setString(1, event.eventId().toString());
+                        statement.setString(1, event.coreVersion());
+                        statement.setString(2, event.eventId().toString());
                         if (statement.executeUpdate() != 1) {
                             event = null;
                         }
@@ -163,7 +168,7 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
                 + "JOIN profile_server_links l ON l.local_profile_id=gp.profile_id "
                 + "WHERE l.server_player_id=? AND o.state='SENT' "
                 + "AND o.submission_status='PENDING_PEER' "
-                + "ORDER BY o.event_id LIMIT ?";
+                + "ORDER BY o.synced_at, o.event_id LIMIT ?";
         List<UUID> gameIds = new ArrayList<UUID>();
         try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(sql)) {
@@ -182,11 +187,12 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
 
     @Override
     public SyncSummary summary(UUID playerId) throws StorageException {
-        String sql = "SELECT o.state, COUNT(DISTINCT o.event_id) AS count "
+        String sql = "SELECT o.state, COUNT(DISTINCT o.event_id) AS count, MIN(o.next_attempt_at) AS retry_at "
                 + "FROM outbox o "
                 + "JOIN game_players gp ON gp.game_id=o.aggregate_id "
                 + "JOIN profile_server_links l ON l.local_profile_id=gp.profile_id "
                 + "WHERE l.server_player_id=? GROUP BY o.state";
+        Instant nextRetry = null;
         long pending = 0;
         long sending = 0;
         long sent = 0;
@@ -203,6 +209,9 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
                     long value = result.getLong("count");
                     if ("PENDING".equals(state) || "RETRY".equals(state)) {
                         pending += value;
+                        if ("RETRY".equals(state) && result.getObject("retry_at") != null) {
+                            nextRetry = Instant.ofEpochMilli(result.getLong("retry_at"));
+                        }
                     } else if ("SENDING".equals(state)) {
                         sending += value;
                     } else if ("SENT".equals(state)) {
@@ -235,7 +244,7 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
                 }
             }
             return new SyncSummary(pending, sending, sent, failed,
-                    pendingPeer, matched, conflicted);
+                    pendingPeer, matched, conflicted, nextRetry);
         } catch (SQLException exception) {
             throw new StorageException(Messages.SYNC_STATE_LOAD_FAILED, exception);
         }
@@ -309,14 +318,15 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
     }
 
     private static void insertOutboxEvent(Connection connection, GameResult result) throws SQLException, IOException {
-        String sql = "INSERT INTO outbox(event_id, aggregate_type, aggregate_id, event_type, payload, created_at) "
-                + "VALUES (?, 'GAME', ?, 'GAME_RESULT_RECORDED', ?, ?)";
+        String sql = "INSERT INTO outbox(event_id, aggregate_type, aggregate_id, event_type, payload, created_at, core_version) "
+                + "VALUES (?, 'GAME', ?, 'GAME_RESULT_RECORDED', ?, ?, ?)";
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             String id = result.gameId().toString();
             statement.setString(1, id);
             statement.setString(2, id);
             statement.setString(3, GameResultCodec.encode(result));
             statement.setLong(4, result.finishedAt().toEpochMilli());
+            statement.setString(5, BuildInfo.buildId());
             statement.executeUpdate();
         }
     }

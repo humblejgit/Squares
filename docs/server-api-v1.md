@@ -160,7 +160,7 @@ dukaz, ze klienti nebyli upraveni.
 - `submittedBySeat` musi oznacovat prihlaseneho hrace. Server nepripise hru
   jinemu `playerId` pouze podle tela pozadavku.
 - U LAN hry server ceka na podani druheho prihlaseneho hrace. Shodu urcuje
-  kanonicky hash hernich dat bez serverovych metadat.
+  kanonicka herni data bez serverovych metadat a bez `coreVersion`.
 - Dve rozdilna podani stejne LAN hry dostanou stav `CONFLICTED` a nezapoctou se.
 - `LOCAL`, `COMPUTER` a soucasny `NETWORK` vstup nikdy nevytvori ranked vysledek.
 - Serverovy cas prijeti je autoritativni pro audit; klientsky `finishedAt` se
@@ -178,9 +178,19 @@ PENDING -> SENDING -> SENT
               +-> DEAD (trvala 4xx chyba)
 ```
 
-Stejny `PUT` se stejnym obsahem vrati existujici vysledek. Jiny obsah pro stejne
+Opakovany `PUT` vrati existujici vysledek i pri zmene samotne `coreVersion`.
+Puvodni JSON i jeho hash zustanou ulozene beze zmeny. Server pri rozdilu
+hashu porovna JSON bez `coreVersion`. Verze pravidel `rulesVersion` se stale
+kontroluje. Jiny obsah pro stejne
 `gameId` a prihlaseneho hrace vrati `409` s problem code
 `submission-payload-conflict`.
+
+Klient 4.6.1 uklada `coreVersion` pri zapisu vysledku do outboxu. Pro stare
+zaznamy bez teto hodnoty ulozi verzi pri prvnim prevzeti z fronty. Pri aktivni
+relaci po docasnem vypadku naplanuje dalsi pokus s exponencialnim odkladem
+od jedne minuty do jedne hodiny. Pokud zbyvaji hry ve stavu `PENDING_PEER`,
+po uspesne synchronizaci naplanuje dalsi kontrolu nejpozdeji za pet minut.
+Kazdy pruchod vybira az 25 her podle nejstarsiho lokalniho casu kontroly.
 
 ## 6. Navrh serverove databaze
 
@@ -274,7 +284,7 @@ lokalizovaneho `detail`.
 
 ## 9. Stav implementace
 
-Ve verzi 4.6.0 jsou hotove serverove moduly, OIDC identita, registrace
+Ve verzi 4.6.1 jsou hotove serverove moduly, OIDC identita, registrace
 instalace, idempotentni game submissions, serverova validace `GameResult`,
 lokalni SQLite outbox a Windows klient vcetne retry/offline stavu.
 

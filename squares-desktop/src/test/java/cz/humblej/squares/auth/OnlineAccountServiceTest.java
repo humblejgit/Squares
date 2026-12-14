@@ -124,6 +124,7 @@ public class OnlineAccountServiceTest {
                         || exchange.getRequestHeaders().getFirst(
                         "X-Squares-Installation-Id") == null
                         || !request.contains("\"submittedBySeat\":\"RED\"")
+                        || !request.contains("\"coreVersion\":\"4.5.0\"")
                         || !request.contains("\"rulesVersion\":1")) {
                     json(exchange, 400, "{\"code\":\"invalid-request\"}");
                     return;
@@ -300,7 +301,7 @@ public class OnlineAccountServiceTest {
                 5, 5, 120, 120, false, null, red, blue);
 
         GameSubmissionStatus status = service.submitGame(
-                game, PlayerResult.Seat.RED, playerId, installationId);
+                game, PlayerResult.Seat.RED, playerId, installationId, "4.5.0");
 
         assertEquals(gameId, status.gameId());
         assertEquals("ACCEPTED", status.submissionStatus());
