@@ -177,6 +177,27 @@ ten bude vyzadovat budouci serverem overovane partie.
 
 ### Lokalni spusteni serveru
 
+Server vyžaduje neprázdné databázové heslo. Kořenový Compose předává
+`SQUARES_DATABASE_PASSWORD` explicitně. Pro ruční start z IntelliJ spusťte
+`SquaresServerApplication` s JDK 21. Nastavte tuto proměnnou jen pro proces
+IDE nebo v neveřejné lokální Run Configuration, ideálně ze správce hesel.
+Nesdílejte konfiguraci v projektu, neukládejte heslo do Gitu ani do argumentů JVM.
+URL a uživatele lze předat přes `SQUARES_DATABASE_URL` a `SQUARES_DATABASE_USERNAME`.
+
+V dev01 zůstává povinný import `SPRING_CONFIG_IMPORT=configtree:/run/secrets/`.
+Soubor `spring.datasource.password` ze secretu `api_db` má při tomto importu
+přednost před lokální proměnnou použitou v application.yaml. Stačí samotný soubor.
+Přímé nastavení Spring vlastnosti z vyššího zdroje (například
+`SPRING_DATASOURCE_PASSWORD`) ji může přepsat. Nekombinujte zbytečně zdroje.
+Chybějící nebo prázdné výsledné heslo včetně samotných bílých znaků zastaví
+start před připojením. Chyba přihlášení k PostgreSQL je samostatný problém.
+
+Bez autentizace jsou povolené jen GET a HEAD na `/api/v1/meta`,
+`/api/v1/leaderboards/casual` a `/actuator/health`. Health vrací jen stav.
+Sondy liveness a readiness vyžadují přihlášení, info není webově vystaveno.
+Healthcheck kontejneru používá loopback, ale službu mohou oslovit také sousedé
+v kontejnerové síti. Traefik v dev01 pro API směruje pouze `/api/v1/`.
+
 Server, PostgreSQL a lokalni OIDC provider Keycloak lze spustit pres Docker
 Compose:
 

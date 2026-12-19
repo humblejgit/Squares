@@ -1,5 +1,7 @@
 package cz.humblej.squares.server.identity;
 
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -11,11 +13,15 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.health.contributor.Health;
+import org.springframework.boot.health.contributor.HealthIndicator;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Primary;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
@@ -25,24 +31,29 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.context.WebApplicationContext;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.request;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SpringBootTest
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = "server.address=127.0.0.1")
 @Testcontainers
-@Import(IdentityApiIntegrationTest.TestJwtConfiguration.class)
+@Import({IdentityApiIntegrationTest.TestJwtConfiguration.class, IdentityApiIntegrationTest.TestLeaderboard.class})
 class IdentityApiIntegrationTest {
     private static final String ISSUER = "https://identity.squares.test";
 
@@ -71,6 +82,9 @@ class IdentityApiIntegrationTest {
     @Autowired
     private tools.jackson.databind.ObjectMapper mapper;
 
+    @Value("${local.server.port}")
+    private int port;
+
     private MockMvc mockMvc;
 
     @BeforeEach
@@ -79,6 +93,123 @@ class IdentityApiIntegrationTest {
                 .webAppContextSetup(applicationContext)
                 .apply(springSecurity())
                 .build();
+    }
+
+    private static final List<String> PUBLIC_READS = List.of(
+            "/api/v1/meta", "/api/v1/leaderboards/casual", "/actuator/health");
+
+    @Test
+    void publicReadsSupportGetAndBodylessHead() throws Exception {
+        mockMvc.perform(get("/api/v1/meta"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.apiVersion").value("v1"))
+                .andExpect(jsonPath("$.minimumWindowsVersion").value("4.3.0"))
+                .andExpect(jsonPath("$.minimumAndroidVersion").value("1.0.0"));
+        mockMvc.perform(get("/api/v1/leaderboards/casual").param("limit", "1"))
+                .andExpect(status().isOk());
+        var health = mockMvc.perform(get("/actuator/health"))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        assertEquals(mapper.readTree("{\"status\":\"UP\"}"), mapper.readTree(health.getContentAsByteArray()));
+        for (String path : PUBLIC_READS) {
+            mockMvc.perform(request(HttpMethod.HEAD, path)).andExpect(status().isOk());
+            assertHeadOnWire(path);
+        }
+    }
+
+    // MockMvc captures the bytes MVC writes before the servlet container suppresses a HEAD body.
+    private void assertHeadOnWire(String path) throws Exception {
+        try (var socket = new Socket("127.0.0.1", port)) {
+            socket.setSoTimeout(10000);
+            String request = "HEAD " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                    + "\r\nConnection: close\r\n\r\n";
+            socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+            String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+            assertTrue(response.startsWith("HTTP/1.1 200 "), path);
+            int end = response.indexOf("\r\n\r\n");
+            assertTrue(end >= 0, path);
+            assertEquals(end + 4, response.length(), path);
+        }
+    }
+
+    @Test
+    void unhealthyStatusIsNotMasked() throws Exception {
+        TestHealthIndicator indicator = applicationContext.getBean(TestHealthIndicator.class);
+        indicator.down = true;
+        try {
+            var health = mockMvc.perform(get("/actuator/health"))
+                    .andExpect(status().isServiceUnavailable()).andReturn().getResponse();
+            assertEquals(mapper.readTree("{\"status\":\"DOWN\"}"), mapper.readTree(health.getContentAsByteArray()));
+        } finally {
+            indicator.down = false;
+        }
+    }
+
+    static class TestHealthIndicator implements HealthIndicator {
+        volatile boolean down;
+
+        @Override
+        public Health health() {
+            return down ? Health.down().withDetail("internal", "test-only").build() : Health.up().build();
+        }
+    }
+
+    @Test
+    void anonymousWritesAreRejectedBeforeDispatch() throws Exception {
+        for (String path : PUBLIC_READS) {
+            for (HttpMethod method : List.of(HttpMethod.POST, HttpMethod.PUT, HttpMethod.PATCH, HttpMethod.DELETE)) {
+                expectUnauthorized(method, path);
+            }
+        }
+        expectUnauthorized(HttpMethod.PUT, "/api/v1/me/profile");
+        expectUnauthorized(HttpMethod.PUT, "/api/v1/me/installations/" + UUID.randomUUID());
+        expectUnauthorized(HttpMethod.PUT, "/api/v1/me/game-submissions/" + UUID.randomUUID());
+    }
+
+    @Test
+    void onlyTheExplicitLeaderboardIsPublic() throws Exception {
+        for (String path : List.of("/api/v1/me", "/api/v1/me/profile", "/api/v1/me/leaderboards/casual",
+                "/api/v1/leaderboards/novy-test")) {
+            expectUnauthorized(HttpMethod.GET, path);
+        }
+        mockMvc.perform(get("/api/v1/leaderboards/novy-test").with(identity("test-reader")))
+                .andExpect(status().isOk()).andExpect(content().string("protected"));
+    }
+
+    @Test
+    void probesRequireAuthenticationAndInfoIsNotExposed() throws Exception {
+        for (String probe : List.of("liveness", "readiness")) {
+            String path = "/actuator/health/" + probe;
+            expectUnauthorized(HttpMethod.GET, path);
+            mockMvc.perform(get(path).with(identity("test-reader")))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("UP"));
+        }
+        expectUnauthorized(HttpMethod.GET, "/actuator/info");
+        mockMvc.perform(get("/actuator/info").with(identity("test-reader")))
+                .andExpect(status().isNotFound());
+    }
+
+    private void expectUnauthorized(HttpMethod method, String path) throws Exception {
+        for (boolean english : List.of(false, true)) {
+            var builder = request(method, path);
+            if (english) {
+                builder.header("Accept-Language", "en");
+            }
+            mockMvc.perform(builder)
+                    .andExpect(status().isUnauthorized())
+                    .andExpect(content().contentType(MediaType.APPLICATION_PROBLEM_JSON))
+                    .andExpect(jsonPath("$.code").value("unauthorized"))
+                    .andExpect(jsonPath("$.title").value(english
+                            ? "Authentication required" : "Vyžadováno přihlášení"))
+                    .andExpect(result -> assertNull(result.getHandler()));
+        }
+    }
+
+    @RestController
+    static class TestLeaderboard {
+        @GetMapping("/api/v1/leaderboards/novy-test")
+        String read() {
+            return "protected";
+        }
     }
 
     @Test
@@ -649,6 +780,11 @@ class IdentityApiIntegrationTest {
 
     @TestConfiguration(proxyBeanMethods = false)
     static class TestJwtConfiguration {
+        @Bean
+        TestHealthIndicator testHealthIndicator() {
+            return new TestHealthIndicator();
+        }
+
         @Bean
         @Primary
         JwtDecoder testJwtDecoder() {

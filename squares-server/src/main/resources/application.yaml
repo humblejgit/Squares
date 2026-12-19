@@ -4,7 +4,7 @@ spring:
   datasource:
     url: ${SQUARES_DATABASE_URL:jdbc:postgresql://localhost:5432/squares}
     username: ${SQUARES_DATABASE_USERNAME:squares}
-    password: ${SQUARES_DATABASE_PASSWORD:squares-local}
+    password: ${SQUARES_DATABASE_PASSWORD:}
   flyway:
     enabled: true
     locations: classpath:db/migration
@@ -22,9 +22,11 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health
   endpoint:
     health:
+      show-details: never
+      show-components: never
       probes:
         enabled: true
 
