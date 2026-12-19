@@ -2,7 +2,7 @@
 
 Java okenni hra pro dva hrace inspirovana hrou ctverecky.
 
-Aktualni verze: **4.7.0**.
+Aktualni verze: **4.7.1**.
 
 ## Testovaci nasazeni na dev01
 
@@ -12,9 +12,9 @@ Balicky pro server a Windows vzniknou prikazem `./deploy/dev01/package.sh` po
 `mvn clean verify`. Spoustec `start-dev01.bat` oddeluje data testovaciho profilu
 pomoci vlastnosti `squares.dataDir`.
 
-## Aktualizace na 4.7.0
+## Aktualizace na 4.7.1
 
-Pri prechodu z verze 4.6.1 nebo 4.6.2 se lokalni ani serverova databaze nemeni.
+Pri prechodu z verze 4.6.1, 4.6.2 nebo 4.7.0 se lokalni ani serverova databaze nemeni.
 Pri prechodu z verze 4.6.0 nebo starsi nejprve aktualizujte server.
 Pri prvnim spusteni klient automaticky prevede SQLite databazi na schema 4. Pred aktualizaci ukoncete hru a zalohujte adresar
 s databazi `squares.db`, protoze starsi klient nove schema neotevre.

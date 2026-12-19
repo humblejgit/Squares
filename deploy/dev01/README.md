@@ -24,12 +24,12 @@ Na Linuxu s JDK 21, Mavenem 3.9, Dockerem, Pythonem 3 a unzip spusťte z kořene
 mvn clean verify
 ./deploy/dev01/package.sh
 cd target
-sha256sum -c squares-dev01-4.7.0.sha256
+sha256sum -c squares-dev01-4.7.1.sha256
 ```
 
-Na server přeneste pouze `squares-dev01-4.7.0.tar.gz` přes SSH uživatele admin v Tailscale.
+Na server přeneste pouze `squares-dev01-4.7.1.tar.gz` přes SSH uživatele admin v Tailscale.
 Ověřte SHA-256 proti lokálnímu výsledku. Archiv neobsahuje konfiguraci s hesly.
-Pro Windows rozbalte `squares-dev01-client-4.7.0.zip` a spusťte `start-dev01.bat`.
+Pro Windows rozbalte `squares-dev01-client-4.7.1.zip` a spusťte `start-dev01.bat`.
 Klient používá samostatný profil `%LOCALAPPDATA%\\Squares-dev01` včetně SQLite, tokenů a logů.
 Běžný launcher nadále používá původní konfiguraci.
 
@@ -44,7 +44,7 @@ Běžný launcher nadále používá původní konfiguraci.
 ```bash
 sudo install -d -o admin -g "$(id -gn)" -m 0700 /opt/docker/apps/squares
 cd /opt/docker/apps/squares
-tar --same-permissions -xzf "$HOME/squares-dev01-4.7.0.tar.gz"
+tar --same-permissions -xzf "$HOME/squares-dev01-4.7.1.tar.gz"
 ./smtp.sh
 ./init.sh
 docker network inspect proxy --format '{{json .IPAM.Config}}'
