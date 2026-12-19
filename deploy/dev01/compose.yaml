@@ -8,7 +8,7 @@ x-common: &common
 services:
   db:
     <<: *common
-    image: postgres:18.4-alpine@sha256:9a8afca54e7861fd90fab5fdf4c42477a6b1cb7d293595148e674e0a3181de15
+    image: &postgres postgres:18.4-alpine@sha256:9a8afca54e7861fd90fab5fdf4c42477a6b1cb7d293595148e674e0a3181de15
     user: "70:70"
     mem_limit: 768m
     cpus: 0.60
@@ -21,13 +21,41 @@ services:
     secrets: [db_admin, api_db, identity_db]
     volumes:
       - pgdata:/var/lib/postgresql
-      - ./init-db.sh:/docker-entrypoint-initdb.d/init-db.sh:ro
+      - type: bind
+        source: ./init-db.sh
+        target: /docker-entrypoint-initdb.d/init-db.sh
+        read_only: true
+        bind: {create_host_path: false}
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d postgres"]
       interval: 10s
       timeout: 5s
       retries: 6
       start_period: 60s
+
+  # Check the actual database before allowing Keycloak to initialize anything.
+  identity-check:
+    <<: *common
+    restart: "no"
+    image: *postgres
+    user: "70:70"
+    networks: [private]
+    mem_limit: 64m
+    cpus: 0.20
+    pids_limit: 16
+    read_only: true
+    tmpfs: ["/var/lib/postgresql:mode=0700,uid=70,gid=70"]
+    depends_on:
+      db: {condition: service_healthy}
+    secrets: [identity_db]
+    volumes:
+      - type: bind
+        source: ./identity-check.sh
+        target: /identity-check.sh
+        read_only: true
+        bind: {create_host_path: false}
+    entrypoint: ["/bin/sh", "/identity-check.sh"]
+    command: ["existing"]
 
   squares-id:
     <<: *common
@@ -39,36 +67,38 @@ services:
     networks: [private, proxy]
     depends_on:
       db: {condition: service_healthy}
-    secrets: [identity_db, identity_admin, smtp_login, smtp_key]
-    entrypoint: ["/bin/bash", "-ec"]
-    command:
-      - |
-        export KC_DB_PASSWORD="$$(< /run/secrets/identity_db)"
-        export KC_BOOTSTRAP_ADMIN_PASSWORD="$$(< /run/secrets/identity_admin)"
-        export BREVO_LOGIN="$$(< /run/secrets/smtp_login)"
-        export BREVO_KEY="$$(< /run/secrets/smtp_key)"
-        test -n "$$BREVO_LOGIN" && test -n "$$BREVO_KEY" || exit 1
-        exec /opt/keycloak/bin/kc.sh start --import-realm
+      identity-check: {condition: service_completed_successfully}
+    secrets: [identity_db, smtp_login, smtp_key]
+    entrypoint: ["/bin/bash", "/keycloak.sh"]
+    command: ["start"]
     environment:
       KC_DB: postgres
       KC_DB_URL: jdbc:postgresql://db:5432/identity_db
       KC_DB_USERNAME: identity_app
       KC_DB_POOL_MAX_SIZE: "12"
-      KC_BOOTSTRAP_ADMIN_USERNAME: bootstrap
       KC_HOSTNAME: https://${SQUARES_HOST:?Set SQUARES_HOST}/auth
       KC_HTTP_RELATIVE_PATH: /auth
       KC_HTTP_MANAGEMENT_RELATIVE_PATH: /
       BREVO_FROM: ${BREVO_FROM:?Set BREVO_FROM}
       KC_HTTP_ENABLED: "true"
       KC_PROXY_HEADERS: xforwarded
-      KC_PROXY_TRUSTED_ADDRESSES: 172.19.0.0/16
+      KC_PROXY_TRUSTED_ADDRESSES: ${TRAEFIK_TRUSTED_IP:?Set TRAEFIK_TRUSTED_IP}
       KC_HEALTH_ENABLED: "true"
       KC_METRICS_ENABLED: "true"
       KC_CACHE: local
       JAVA_OPTS_KC_HEAP: "-Xms128m -Xmx704m"
       JAVA_OPTS_APPEND: "-XX:ActiveProcessorCount=2"
     volumes:
-      - ./squares-realm.json:/opt/keycloak/data/import/squares-realm.json:ro
+      - type: bind
+        source: ./keycloak.sh
+        target: /keycloak.sh
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./squares-realm.json
+        target: /opt/keycloak/data/import/squares-realm.json
+        read_only: true
+        bind: {create_host_path: false}
     healthcheck:
       test:
         - CMD
@@ -147,6 +177,5 @@ secrets:
   db_admin: {file: ./secrets/db_admin}
   api_db: {file: ./secrets/api_db}
   identity_db: {file: ./secrets/identity_db}
-  identity_admin: {file: ./secrets/identity_admin}
   smtp_login: {file: ./secrets/smtp_login}
   smtp_key: {file: ./secrets/smtp_key}

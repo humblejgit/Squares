@@ -12,7 +12,7 @@ cleanup() {
 trap cleanup EXIT
 tar -xf "${1:-backups/current.tar}" -C "$tmp" squares.dump identity_db.dump SHA256SUMS
 (cd "$tmp" && sha256sum -c SHA256SUMS)
-image=$(docker compose config --images | grep '^postgres:')
+image=$(docker compose config --images db | grep '^postgres:')
 container=$(docker run --rm -d --network none --user 70:70 --cap-drop ALL \
     --security-opt no-new-privileges --memory 512m --cpus 0.5 --pids-limit 96 \
     -e POSTGRES_HOST_AUTH_METHOD=trust "$image" -c listen_addresses='')

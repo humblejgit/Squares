@@ -1,0 +1,11 @@
+# Explicitly select this file only for a new installation.
+services:
+  identity-check:
+    command: ["empty"]
+  squares-id:
+    secrets: [identity_admin]
+    command: ["bootstrap"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: bootstrap
+secrets:
+  identity_admin: {file: ./secrets/identity_admin}

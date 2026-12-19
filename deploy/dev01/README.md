@@ -12,9 +12,59 @@ Kořenový `compose.yaml` v repozitáři patří výhradně lokálnímu vývoji.
 | /auth/resources/ | Styly a skripty přihlašovací stránky |
 
 Kořen domény nemá webovou stránku. Pro administraci, realm master, Actuator ani port 9000
-neexistuje veřejná trasa. Síť `proxy` se považuje za důvěryhodnou pro předané hlavičky
-v rozsahu 172.19.0.0/16. Služby připojené na tuto sdílenou síť mohou komunikovat přímo.
-Databáze je jen v interní síti. API a Keycloak mají vlastní databázi, vlastníka i heslo.
+neexistuje veřejná trasa. Databáze je jen v interní síti.
+API a Keycloak mají vlastní databázi, vlastníka i heslo.
+
+## Důvěra v proxy a předstartovní kontroly
+
+Správce Traefiku musí nejprve rezervovat stabilní IPv4 na síti `proxy` mimo dynamický
+příděl a ověřit ji i po znovuvytvoření proxy. Současná dynamická adresa nic nezaručuje.
+Zkontrolujte IPAM, skutečnou zdrojovou adresu a přepis příchozích X-Forwarded-* na hraně.
+Do `.env` zapište `TRAEFIK_TRUSTED_IP` jako jedinou tuto IPv4 bez masky, portu či seznamu.
+Ověřte, že nejde o adresu sítě, broadcast, bránu ani jiný kontejner. Síť zůstává sdílená,
+ostatní kontejnery mohou oslovit backend přímo. Omezení určuje pouze důvěru v hlavičky.
+Stack Traefiku tento balíček nemění.
+
+Používejte Bash, Docker Compose s podporou podmínek závislostí, Python 3, OpenSSL a flock.
+Spouštějte jako admin z adresáře instalace bez přepsání proměnných z prostředí shellu,
+bez COMPOSE_FILE a se správným projektem `squares`. Všechny příklady níže jsou pro Bash.
+`bash start.sh --check` kontroluje místní soubory a efektivní model včetně IPv4, nemění
+práva, nevytváří adresáře a nepotřebuje běžící DB. Totéž platí pro --check-bootstrap
+s doplňkovou konfigurací a heslem. Oba režimy vyžadují kompletní startovací soubory,
+platné skripty a JSON. Na Linuxu se kontrolují přesné režimy .env (0600), secrets
+(0700), připojených tajemství (0444) a čitelnost souborových mountů všemi UID.
+Na Windows nelze z POSIX bitů spolehlivě ověřit ACL. Zopakujte kontrolu na Linuxu.
+Přístup ovlivňují i ACL a bezpečnostní politiky hostitele. Hesla DB a bootstrapu
+mají 64 malých hexadecimálních znaků bez zakončení nebo s jediným LF z 4.7.0.
+Při chybě obnovte originál, neprovádějte konverzi. Kontrola neověří rezervaci IP, platnost hesel ani obsah DB.
+Chybějící či prázdná IP zastaví i Compose config, backup.sh, check.sh a restore-test.sh.
+Samotné config -q přijme některé chybné neprázdné hodnoty. Skript start.sh je odmítne
+před výměnou služby. I přímý Compose kontroluje IP uvnitř keycloak.sh před spuštěním JVM,
+ale může už nahradit kontejner. Proto při aktualizaci nepoužívejte přímé up.
+
+Před běžným up db skript navíc ověřuje dostupnost očekávaného pgdata podle
+efektivního modelu a u existujícího (i zastaveného) kontejneru db jeho skutečný
+mount /var/lib/postgresql. Při chybě zkontrolujte projekt, kontext Dockeru, název
+a obsah svazku. Samotná existence svazku nezaručuje správný obsah. Během kontroly
+neměňte konfiguraci ani svazky. Přímé up tyto hostitelské kontroly obchází.
+U souborových bind mountů Compose nesmí vytvořit chybějící cestu jako adresář.
+
+Jednorázová služba identity-check čte přes identity_app jen katalog nebo tabulku realm.
+Před první instalací požaduje prázdné schéma public, v běžném režimu existující aktivní
+master i squares. Při chybě zastavte postup. Kontrola nepokrývá jiná schémata, souběžné
+zásahy, oprávnění správců ani restart existujícího kontejneru mimo Compose. Nikdy nespouštějte
+dva instalační postupy najednou. Neobcházejte kontrolu pomocí --no-deps. start.sh sám
+spouští jednorázový run --rm, který před vynuceným vytvořením obou aplikačních kontejnerů ověří databázi. Skript čeká až 420 s
+na zdraví každého z nich. Při pomalém importu zkontrolujte stav stávající instance,
+neopakujte bootstrap naslepo. Automatický restart Dockeru SQL kontrolu neopakuje.
+identity-check není trvale běžící služba pro Netdata.
+
+Po přerušení nejprve ověřte stav kontejnerů a schématu. Jestliže zůstal jen
+prázdný svazek nové instalace, ověřte jeho původ, prázdné schéma a kompletní původní
+údaje před pokračováním --bootstrap bez dalšího --new. U rozpracovaného importu
+vyčkejte na dokončení. Pokud už existují oba aktivní realmy, ověřte správce a
+pokračujte běžným režimem. Při částečném schématu nebo nejistotě zastavte postup,
+uchovejte stav a použijte ověřenou obnovu.
 
 ## Sestavení mimo VPS
 
@@ -33,45 +83,173 @@ Pro Windows rozbalte `squares-dev01-client-4.7.1.zip` a spusťte `start-dev01.ba
 Klient používá samostatný profil `%LOCALAPPDATA%\\Squares-dev01` včetně SQLite, tokenů a logů.
 Běžný launcher nadále používá původní konfiguraci.
 
-## První spuštění po schválení
+Pro opakovatelnou kontrolu z kořene repozitáře spusťte `python3 deploy/dev01/test-deployment.py`.
+Používá dočasnou konfiguraci bez kontaktu s aplikací. Compose config je skutečný, negativní testy svazku
+a selhání před up/run používají simulaci Docker CLI se záznamem volání.
+Neprovádí nasazení ani test přihlášení.
 
-1. Ověřte směřování DNS, volné názvy routerů, síť `proxy` a správnou adresu odesílatele v Brevo.
-   Připravte samostatný SMTP klíč Squares. Nepoužívejte údaje monitoringu.
-2. Jako admin s archivem v domovském adresáři spusťte následující příkazy pouze pro novou instalaci.
-   Před prvním startem upravte případně `BREVO_FROM` v `.env`. Výchozí návrh je
-   `squares@devandbyte.com`. Jméno a klíč SMTP se zadávají interaktivně na VPS.
+## Soukromá správa a MFA před odebráním přístupu
+
+Správce infrastruktury musí předem připravit oddělený privátní HTTPS vstup na témže
+důvěryhodném Traefiku. Například samostatný entrypoint dostupný jen na loopbacku hostitele
+za SSH tunelem přes Tailscale, s platným certifikátem pro SQUARES_HOST a s routováním
+celého /auth/ na squares-id:8080 jen na tomto vstupu. Ověřte omezení firewallu i zvenku.
+V odděleném profilu správní stanice nasměrujte původní jméno lokálně na 127.0.0.1
+a tunelem lokální port 443 na privátní TLS vstup hostitele. Použijte původní HTTPS origin,
+bez výjimky pro certifikát. Nikdy nepřidávejte správní cesty do websecure. Bez této
+nebo rovnocenné ověřené cesty nepokračujte. Po práci odstraňte tunel i místní mapování.
+
+1. V prohlížeči otevřete na tomto originu `/auth/admin/master/console/`. Přihlaste se
+   fungujícím účtem. U existující instalace ověřte v master skutečnou efektivní roli
+   admin, dočasné označení v konzoli a atribut is_temporary_admin. Samotné jméno
+   bootstrap ani přítomnost souboru nedokazuje oprávnění či platnost hesla.
+2. V master založte osobního správce s unikátním heslem ze správce hesel, přidělte
+   realm roli admin a vyžádejte Configure OTP. V druhém profilu prohlížeče dokončete
+   registraci TOTP, odhlaste se a v nové relaci ověřte heslo i druhý faktor, přístup
+   k uživatelům a rolím master a správě squares. Samotný kcadm tento test nenahrazuje.
+3. Nezávisle ověřte nouzový účet s odděleným druhým faktorem a bezpečnou úschovou
+   nebo procvičenou offline obnovu. Zachovejte původní relaci do ověření obou cest.
+4. Po přechodu na běžný kontejner zopakujte přihlášení i kontrolu rolí v nové relaci.
+   Teprve potom ručně vyřaďte prokazatelně dočasný účet, ukončete jeho relace a znovu
+   ověřte stálý přístup. Při selhání ponechte funkční účet a zastavte změny.
+
+Pro master navrhujeme nejméně 16 znaků, vyloučení jména a známých slabých hesel,
+MFA a po pěti neúspěších dočasnou prodlevu s postupným růstem do 15 minut bez trvalé
+blokace. Nejdřív prověřte dopad na posledního správce a nouzový přístup. Na 14 dní
+uchovávejte jen nutné události přihlášení, selhání, změn faktorů a správy rolí,
+bez reprezentací požadavků, tokenů a citlivých detailů. Omezte čtenáře a ověřte výmaz
+i v exportech. Změny schvaluje správce samostatně. Master ani přihlášení hráčů se
+automaticky nemění.
+
+## Nová instalace
+
+Ověřte prázdný cílový adresář, absenci původního pgdata i starších dat a dostupnost
+soukromé správy. Připravte vyhrazené SMTP údaje, DNS, certifikát a rezervaci proxy.
+Po vytvoření .env doplňte adresu a zkontrolujte odesílatele. Heslo nikdy nevkládejte
+do příkazů, výstupů ani .env.
 
 ```bash
 sudo install -d -o admin -g "$(id -gn)" -m 0700 /opt/docker/apps/squares
 cd /opt/docker/apps/squares
 tar --same-permissions -xzf "$HOME/squares-dev01-4.7.1.tar.gz"
-./smtp.sh
-./init.sh
-docker network inspect proxy --format '{{json .IPAM.Config}}'
-docker compose config -q
-docker compose pull
-docker compose up -d --wait --wait-timeout 420
-docker compose ps
-./backup.sh
-./check.sh
-./restore-test.sh
+install -m 0600 env.example .env
 ```
 
-3. Ověřte z externího klienta platný certifikát, registraci, doručení ověřovacího e-mailu,
-   přihlášení pomocí PKCE, odeslání hry a obnovu hesla. Formulář používá e-mail bez
-   samostatného uživatelského jména, jména a příjmení. Heslo má alespoň 12 znaků.
-   Veřejný herní profil se nastavuje samostatně. Ověřte, že Traefik nezpřístupňuje
-   `/auth/admin/`, `/auth/realms/master/` ani `/actuator/health`.
-4. Udržujte adresář `secrets` v režimu 0700. Soubory připojované jednotlivým kontejnerům
-   jsou uvnitř čitelné i pro jejich různé UID. Uložte bezpečnou zálohu klíčů mimo VPS.
-   Pro první správu Keycloaku použijte `/opt/keycloak/bin/kcadm.sh` uvnitř služby
-   `squares-id`, adresu `http://localhost:8080/auth`, realm `master`, dočasný účet
-   `bootstrap` a heslo ze `secrets/identity_admin`. Po vytvoření a ověření vlastního
-   správce dočasný účet odstraňte. Nikdy nezveřejňujte administrační konzoli.
-5. Import realm proběhne jen při vytvoření. Změny SMTP včetně rotace klíče vyžadují
-   aktualizaci nastavení existujícího realm v Keycloaku i odpovídajících souborů
-   v `secrets`. Po změně souborů znovu vytvořte kontejner. Samotná změna souborů
-   nepřepíše databázi. Při ztrátě hesel je obnovte ze zálohy.
+Po ruční úpravě .env pokračujte jednotlivě a při první chybě zastavte.
+
+```bash
+bash smtp.sh
+bash init.sh --new
+docker compose -f compose.yaml -f compose.bootstrap.yaml config --quiet
+bash start.sh --check-bootstrap
+bash start.sh --bootstrap
+```
+
+Pouze --new vytváří čtyři náhodná hesla a odmítá existující svazek či částečnou sadu.
+db_admin čte postgres entrypoint, api_db a identity_db nastavují role při prvním
+spuštění init-db.sh. Změnou souboru se hesla v již existující databázi nemění.
+Chraňte secrets a backups režimem 0700, hesla pro různé UID režimem 0444, .env režimem
+0600. Při ztrátě obnovte originály. Uchovejte šifrovanou kopii mimo hostitele.
+
+Pouze pro první přístup použijte bootstrap s údajem ze secrets/identity_admin přes
+zabezpečený správce hesel. Proveďte kroky 1–3 výše. Potom přejděte na běžný režim.
+
+```bash
+docker compose ps -q squares-id
+bash start.sh
+docker compose ps -q squares-id
+docker compose ps
+bash backup.sh
+bash restore-test.sh
+bash check.sh
+```
+
+Porovnejte ID před a po změně. Ověřte v metadatech kontejneru absenci mountu
+identity_admin a proměnných KC_BOOTSTRAP_ADMIN_* bez výpisu jejich hodnot. Proveďte krok 4.
+Ověřte HTTPS discovery, issuer, interní JWKS, API, registraci, doručení pošty, reset
+hesla, PKCE a odeslání hry. Z veřejné strany nesmí být dostupné admin, master,
+Actuator ani 9000. Startup import existující realm přeskočí. Rotace SMTP vyžaduje
+i změnu konfigurace realmu a nové vytvoření kontejneru.
+
+## Aktualizace z 4.7.0
+
+1. Zajistěte servisní okno, ověřený nouzový přístup a kroky 1–3. Ověřte projekt,
+   skutečný svazek pgdata, vlastníky obou databází, počty účtů a poslední výsledky.
+   Uchovejte původní balíček, konfiguraci, .env, secrets včetně identity_admin,
+   časovače a zálohy. Zamezte souběhu s úlohami. Pro společný bod obnovy zastavte
+   zápisy obou služeb. Ještě starými skripty proveďte `bash backup.sh` a
+   `bash restore-test.sh`. Zkontrolujte i obnovitelnost šifrované kopie mimo hostitele.
+2. Po rezervaci IP doplňte TRAEFIK_TRUSTED_IP do existujícího .env **ještě před výměnou
+   compose.yaml**. Zachovejte všechny ostatní hodnoty. Ověřte starý model i funkčnost
+   záloh. Nový balíček rozbalte vedle do adresáře 0700, připravte tam chráněné kopie
+   aktuálního .env a potřebných souborů secrets se stejnými právy. Nepoužívejte symlinky.
+   Spusťte tam jen následující kontroly, žádné up. Ověřte shodu pinů, cest a projektu.
+
+```bash
+docker compose config --quiet
+docker compose config --images db
+bash start.sh --check
+```
+
+3. Po úspěchu vyměňte pouze distribuované soubory v původním adresáři, pomocí
+   přejmenování místo přepisování otevřeného JARu. Zachovejte místní stav, projekt
+   a původní volume. Nespouštějte --new ani --bootstrap. V původním adresáři zopakujte
+   kontroly a postup běžného startu výše včetně porovnání ID. Ověřte data, role,
+   obě přihlášení, funkční testy, obnovu přes soubor i stdin a časovače. Pak krok 4.
+   Odstraňte bezpečně dočasné kopie tajemství. Při neúspěchu nepokračujte k odebrání účtu.
+
+## Návrat na 4.7.0
+
+Zastavte zápisy a ověřte kompatibilitu schémat. Uchovejte stav po chybě. Vraťte
+původní distribuované soubory včetně JARu a odpovídající .env, zachovejte stejný
+projekt, pgdata a původní secrets. Starý Compose vyžaduje skutečný identity_admin,
+znovu jej připojí a důvěřuje širší síti. Pokud chybí, obnovte původní soubor z důvěryhodné
+kopie. Návrat konfigurace neobnoví smazaný účet. Nepoužívejte starý init.sh k opravě.
+
+```bash
+docker compose config --quiet
+docker compose ps -a db
+db_id=$(docker compose ps -q db) && test -n "$db_id" && test "$(docker inspect --format '{{.State.Running}} {{.State.Health.Status}}' "$db_id")" = 'true healthy' || exit 1
+docker inspect --format '{{range .Mounts}}{{println .Destination .Name}}{{end}}' "$db_id"
+```
+
+Porovnejte skutečný mount s původním ověřeným pgdata. Při rozdílu, chybě nebo
+nezdravé DB nepokračujte. Oba následující příkazy vyžadují zdravou DB. Spouštějte
+je jednotlivě. Při nedokončeném čekání použijte `docker compose ps -a` a zkontrolujte
+stav i zdraví konkrétního kontejneru. Pokud tentýž kontejner později přejde do
+healthy, po ověření dat a přístupu pokračujte dalším krokem bez jeho opětovného
+vytváření. Nepoužívejte nový bootstrap.
+
+```bash
+docker compose up -d --no-deps --force-recreate --wait --wait-timeout 420 squares-id
+docker compose up -d --no-deps --force-recreate --wait --wait-timeout 420 squares-api
+```
+
+Ověřte zdraví, přístupy, účty, výsledky a zálohy. Nikdy nemažte volume. Při pochybnosti
+o datech postupujte podle nouzové obnovy v odděleném prostředí.
+
+## Externí test snapshotů mimo repozitář
+
+Poslední doložený `/opt/backup/scripts/restore-test.sh` má SHA-256
+`850f5646af7a9cfebbc60a957f328f0cead9d66e3b52d7d69bdd206e567aad37`.
+Vyžaduje secrets/identity_admin s režimem 0444. V R2 jej ponechte na disku bez
+připojení k běžné službě. Nevytvářejte náhradu. Před vyřazením musí správce upravit
+externí kontrolu, nejprve porovnat aktuální hash a rozlišit verzi podle ověřeného
+manifestu a konfigurace. Neznámou nebo neúplnou variantu odmítnout.
+
+- Starší snapshot musí obsahovat původních 16 distribuovaných souborů a povinný
+  identity_admin. Nová distribuce má 20 souborů včetně compose.bootstrap.yaml,
+  start.sh, identity-check.sh a keycloak.sh. Ověřte také TRAEFIK_TRUSTED_IP.
+- Pouze u nové varianty může být po schválení identity_admin volitelný. Je-li přítomen,
+  vždy ověřte běžný soubor bez symlinků, neprázdnost, očekávaného vlastníka a 0444.
+  Neoslabujte žádnou jinou kontrolu. Zachovejte ochranu historických kopií.
+- Nespouštějte skripty ze snapshotu jako root. Použijte důvěryhodný živý skript jako
+  admin s omezeným prostředím a lokálním .env. Ověřte obě generace izolovaně a po změně
+  čerstvý vzdálený snapshot. Až poté rozhodněte samostatně o vyřazení souboru.
+
+```bash
+bash /opt/docker/apps/squares/restore-test.sh - < /bezpecna/cesta/current.tar
+```
 
 ## Provoz a dohled
 
@@ -105,13 +283,14 @@ systemctl list-timers 'squares-*'
   `job.sh` odešle heartbeat jen po úspěchu. Bez souborů běží jen lokální kontroly.
   Výsledky čtěte přes `journalctl -u squares@backup.service` a odpovídající jednotky.
 
-## Aktualizace a obnova
+## Nouzová obnova
 
-Před změnou spusťte `./backup.sh`, archiv zkopírujte mimo pracovní adresář a uchovejte
-původní balíček. Zachovejte `.env`, `secrets/`, `backups/` a volume. Při změně JARu
-použijte `docker compose up -d --force-recreate --wait --wait-timeout 420`.
-Při návratu ke starší aplikaci ověřte kompatibilitu migrací. Nikdy nepoužívejte
-`docker compose down -v` nad daty VPS.
+Při ztrátě přístupu použijte nejprve nezávislého správce. Pokud žádný nezbývá, po
+záloze zastavte všechny uzly Keycloaku a postupujte podle [obnovy správce Keycloak](https://www.keycloak.org/server/bootstrap-admin-recovery)
+pomocí vyhrazeného příkazu bootstrap-admin se stejnou databází, uživatelem a parametry.
+Heslo načtěte bezpečně ze souboru, nevkládejte je do argumentů. Při vynuceném MFA
+zvažte dočasný servisní účet podle dokumentace. Po obnově ověřte stálý přístup a
+dočasný účet odstraňte. Nikdy nepoužívejte instalační overlay k obnově existujícího master.
 
 Při havárii nejprve ověřte důvěryhodný archiv přes `restore-test.sh`. V prázdném
 náhradním prostředí obnovte soubory včetně tajemství, spusťte pouze databázi a importujte
@@ -132,5 +311,5 @@ rmdir "$tmp"
 ```
 
 Před přepnutím provozu ověřte účty, poslední výsledky a obnovu klíčů. Zabraňte současnému
-směrování dvou instalací na stejnou adresu. Potom spusťte služby, zopakujte funkční testy
+směrování dvou instalací na stejnou adresu. Potom použijte běžný start přes `bash start.sh`, zopakujte funkční testy
 a zaznamenejte skutečné RPO a RTO. Test importu sám o sobě neověřuje obnovu celého VPS.
