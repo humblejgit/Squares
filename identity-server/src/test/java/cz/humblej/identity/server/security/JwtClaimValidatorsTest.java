@@ -18,8 +18,15 @@ class JwtClaimValidatorsTest {
     }
 
     @Test
-    void rejectsMissingAudience() {
+    void rejectsDifferentAudience() {
         Jwt token = token(List.of("other-api"), "subject");
+
+        assertTrue(new AudienceValidator("squares-api").validate(token).hasErrors());
+    }
+
+    @Test
+    void rejectsMissingAudience() {
+        Jwt token = token(null, "subject");
 
         assertTrue(new AudienceValidator("squares-api").validate(token).hasErrors());
     }
@@ -36,10 +43,12 @@ class JwtClaimValidatorsTest {
         Jwt.Builder builder = Jwt.withTokenValue("token")
                 .header("alg", "none")
                 .issuer("https://identity.squares.test")
-                .audience(audience)
                 .issuedAt(now)
                 .expiresAt(now.plusSeconds(60));
 
+        if (audience != null) {
+            builder.audience(audience);
+        }
         if (subject != null) {
             builder.subject(subject);
         }

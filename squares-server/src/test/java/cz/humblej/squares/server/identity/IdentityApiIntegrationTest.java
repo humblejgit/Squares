@@ -680,6 +680,93 @@ class IdentityApiIntegrationTest {
                 .andExpect(jsonPath("$.code").value("invalid-leaderboard-cursor"));
     }
 
+    @Test
+    void failedFirstSubmissionCommitsOnlyAccountAndMapping() throws Exception {
+        String subject = unique("rollback");
+        UUID game = UUID.randomUUID();
+        submit(subject, UUID.randomUUID(), game, localSubmission(UUID.randomUUID(), 8), 403);
+
+        UUID account = accountId(subject);
+        assertEquals(1, count("SELECT count(*) FROM accounts WHERE account_id = ? AND status = 'ACTIVE'", account));
+        assertEquals(0, count("SELECT count(*) FROM player_identities WHERE account_id = ?", account));
+        assertEquals(0, count("SELECT count(*) FROM installations WHERE account_id = ?", account));
+        assertEquals(0, count("SELECT count(*) FROM game_submissions WHERE game_id = ?", game));
+        assertEquals(0, count("SELECT count(*) FROM games WHERE game_id = ?", game));
+
+        UUID player = resolvePlayerId(subject);
+        assertEquals(account, accountId(subject));
+        assertEquals(1, count("SELECT count(*) FROM player_identities WHERE account_id = ? AND player_id = ?",
+                account, player));
+    }
+
+    @Test
+    void installationAndSubmissionStatusAreScopedToTheirOwner() throws Exception {
+        String owner = unique("owner");
+        String other = unique("other");
+        UUID player = resolvePlayerId(owner);
+        UUID otherPlayer = resolvePlayerId(other);
+        UUID installation = registerInstallation(owner);
+        UUID game = UUID.randomUUID();
+        submit(owner, installation, game, localSubmission(player, 8), 201);
+        submit(other, installation, UUID.randomUUID(), localSubmission(otherPlayer, 8), 403);
+
+        registerAndroid(other, installation, 201);
+        registerAndroid(other, installation, 200);
+        assertEquals(2, count("SELECT count(*) FROM installations WHERE installation_id = ?", installation));
+        assertEquals(1, count("""
+                SELECT count(*) FROM installations
+                WHERE account_id = ? AND installation_id = ? AND platform = 'WINDOWS'
+                """, accountId(owner), installation));
+        assertEquals(1, count("""
+                SELECT count(*) FROM installations
+                WHERE account_id = ? AND installation_id = ? AND platform = 'ANDROID'
+                """, accountId(other), installation));
+        mockMvc.perform(get("/api/v1/me/game-submissions/{game}", game).with(identity(other)))
+                .andExpect(status().isNotFound());
+        assertEquals(1, count("SELECT count(*) FROM game_submissions WHERE game_id = ?", game));
+    }
+
+    @Test
+    void revokedInstallationCannotSubmitOrReplayButAnotherInstallationCan() throws Exception {
+        String subject = unique("revoked");
+        UUID player = resolvePlayerId(subject);
+        UUID original = registerInstallation(subject);
+        UUID game = UUID.randomUUID();
+        UUID next = UUID.randomUUID();
+        String body = localSubmission(player, 8);
+        submit(subject, original, game, body, 201);
+        assertEquals(1, jdbc.update("""
+                UPDATE installations SET revoked_at = now() WHERE account_id = ? AND installation_id = ?
+                """, accountId(subject), original));
+
+        submit(subject, original, game, body, 403);
+        submit(subject, original, next, body, 403);
+        assertEquals(0, count("SELECT count(*) FROM games WHERE game_id = ?", next));
+        assertEquals(0, count("SELECT count(*) FROM game_submissions WHERE game_id = ?", next));
+
+        UUID other = registerInstallation(subject);
+        submit(subject, other, game, body, 200);
+        submit(subject, other, next, body, 201);
+        assertEquals(1, count("SELECT count(*) FROM game_submissions WHERE game_id = ? AND installation_id = ?",
+                game, original));
+        assertEquals(1, count("SELECT count(*) FROM installations WHERE installation_id = ? AND revoked_at IS NOT NULL",
+                original));
+    }
+
+    private UUID accountId(String subject) {
+        return jdbc.queryForObject("SELECT account_id FROM account_identities WHERE issuer = ? AND subject = ?",
+                UUID.class, ISSUER, subject);
+    }
+
+    private void registerAndroid(String subject, UUID installation, int expected) throws Exception {
+        mockMvc.perform(put("/api/v1/me/installations/{id}", installation).with(identity(subject))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"platform":"ANDROID","appVersion":"1.0.0","coreVersion":"4.7.0","locale":"en"}
+                                """))
+                .andExpect(status().is(expected));
+    }
+
     private UUID resolvePlayerId(String subject) throws Exception {
         mockMvc.perform(get("/api/v1/me").with(identity(subject)))
                 .andExpect(status().isOk());
