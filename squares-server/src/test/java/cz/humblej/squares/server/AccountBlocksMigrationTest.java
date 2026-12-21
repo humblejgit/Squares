@@ -1,0 +1,399 @@
+package cz.humblej.squares.server;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+import org.flywaydb.core.Flyway;
+import org.flywaydb.core.api.FlywayException;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+@Testcontainers
+class AccountBlocksMigrationTest {
+    @Container
+    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:18.4-alpine");
+    private static final String PASSWORD = UUID.randomUUID().toString();
+    private static JdbcTemplate admin;
+    private static final String START = "2022-01-03 15:00:00+00";
+    private static final String END = "2022-01-03 18:00:00+00";
+
+    @BeforeAll
+    static void roles() {
+        admin = new JdbcTemplate(new DriverManagerDataSource(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword()));
+        admin.execute("CREATE ROLE squares LOGIN PASSWORD '" + PASSWORD + "'");
+        admin.execute("CREATE ROLE identity_app");
+        admin.execute("CREATE DATABASE identity_db OWNER identity_app");
+        admin.execute("REVOKE ALL ON DATABASE identity_db FROM PUBLIC");
+    }
+
+    private JdbcTemplate database(String name) {
+        admin.execute("CREATE DATABASE " + name + " OWNER squares");
+        admin.execute("REVOKE ALL ON DATABASE " + name + " FROM PUBLIC");
+        var db = new JdbcTemplate(new DriverManagerDataSource(
+                POSTGRES.getJdbcUrl().replace("/" + POSTGRES.getDatabaseName(), "/" + name), "squares", PASSWORD));
+        assertEquals(true, db.queryForObject("""
+                SELECT current_user = 'squares' AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole
+                  AND datdba = r.oid AND NOT has_database_privilege('identity_db','CONNECT')
+                  AND NOT has_database_privilege('identity_app',current_database(),'CONNECT')
+                FROM pg_roles r, pg_database WHERE rolname=current_user AND datname=current_database()
+                """, Boolean.class));
+        return db;
+    }
+
+    private Flyway flyway(JdbcTemplate db, String target) {
+        return Flyway.configure().dataSource(db.getDataSource()).locations("classpath:db/migration")
+                .target(target).load();
+    }
+
+    private void verifyV4(JdbcTemplate db) {
+        Flyway flyway = flyway(db, "4");
+        flyway.validate();
+        assertEquals(0, flyway.migrate().migrationsExecuted);
+        assertEquals(List.of("1:978026197", "2:-475367721", "3:-2099425115", "4:1251638628"),
+                db.queryForList("""
+                        SELECT version || ':' || checksum FROM flyway_schema_history
+                        WHERE success ORDER BY installed_rank
+                        """, String.class));
+        assertEquals(1, db.queryForObject("SELECT count(*) FROM account_block_history_start", Integer.class));
+        assertEquals(1, db.queryForObject("""
+                SELECT count(*) FROM pg_constraint WHERE conrelid='account_blocks'::regclass
+                AND contype='x' AND conname='account_blocks_no_overlap' AND convalidated
+                """, Integer.class));
+    }
+
+    private UUID account(JdbcTemplate db, String status) {
+        UUID id = UUID.randomUUID();
+        db.update("INSERT INTO accounts VALUES (?, ?, '2020-01-01', '2020-01-02')", id, status);
+        return id;
+    }
+
+    private void block(JdbcTemplate db, UUID id, String start, String plan, String end) {
+        db.update("""
+                INSERT INTO account_blocks (block_id,account_id,blocked_at,scheduled_end_at,unblocked_at,
+                    reason,blocked_by,unblocked_by,unblock_reason,origin)
+                VALUES (gen_random_uuid(),?,?::timestamptz,?::timestamptz,?::timestamptz,
+                        'test','operator',?,?,'ADMIN')
+                """, id, start, plan, end, end == null ? null : "operator", end == null ? null : "closed");
+    }
+
+    private void rejects(String state, Runnable action) {
+        var failure = assertThrows(DataAccessException.class, action::run);
+        assertEquals(state, assertInstanceOf(SQLException.class, failure.getMostSpecificCause()).getSQLState());
+    }
+
+    @Test
+    void freshOwnerAndExistingExtension() {
+        for (boolean existing : List.of(false, true)) {
+            var db = database(existing ? "existing" : "fresh");
+            if (existing) {
+                db.execute("CREATE EXTENSION btree_gist");
+            }
+            assertEquals(4, flyway(db, "4").migrate().migrationsExecuted);
+            verifyV4(db);
+            assertEquals("squares", db.queryForObject("""
+                    SELECT pg_get_userbyid(extowner) FROM pg_extension WHERE extname='btree_gist'
+                    """, String.class));
+            assertEquals(0, db.queryForObject("SELECT count(*) FROM account_blocks", Integer.class));
+        }
+    }
+
+    @Test
+    void failedMigrationRollsBackExtensionAndTables() {
+        var db = database("failed_upgrade");
+        flyway(db, "3").migrate();
+        account(db, "BLOCKED");
+        db.execute("CREATE TABLE account_block_history_start (obstruction int)");
+        FlywayException error = assertThrows(FlywayException.class, () -> flyway(db, "4").migrate());
+        Throwable cause = error;
+        while (cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        assertEquals("42P07", assertInstanceOf(SQLException.class, cause).getSQLState());
+        assertTrue(db.queryForObject("""
+                SELECT to_regclass('account_blocks') IS NULL
+                    AND NOT EXISTS (SELECT FROM pg_extension WHERE extname='btree_gist')
+                    AND (SELECT count(*) FROM flyway_schema_history) = 3
+                    AND (SELECT status FROM accounts) = 'BLOCKED'
+                """, Boolean.class));
+    }
+
+    @Test
+    void finiteHalfOpenPeriodsAndActualClosure() {
+        var db = database("periods");
+        flyway(db, "4").migrate();
+        UUID id = account(db, "ACTIVE");
+        block(db, id, START, END, null);
+        rejects("23505", () -> block(db, id, END, null, null));
+        db.update("""
+                UPDATE account_blocks SET unblocked_at='2022-01-03 18:07+00',
+                unblocked_by='system:expiry',unblock_reason='expired' WHERE account_id=?
+                """, id);
+        for (String zone : List.of("UTC", "Europe/Prague", "America/New_York")) {
+            db.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) c -> {
+                try (var s = c.createStatement()) {
+                    s.execute("SET TIME ZONE '" + zone + "'");
+                    try (var rows = s.executeQuery("""
+                            SELECT effective_period @> timestamptz '2022-01-03 16:00+01'
+                               AND effective_period @> timestamptz '2022-01-03 17:59:59.9999994Z'
+                               AND NOT effective_period @> timestamptz '2022-01-03 17:59:59.9999999Z'
+                               AND NOT effective_period @> timestamptz '2022-01-03 18:00Z'
+                               AND unblocked_at = timestamptz '2022-01-03 18:07Z' FROM account_blocks
+                            """)) {
+                        assertTrue(rows.next() && rows.getBoolean(1));
+                    }
+                }
+                return null;
+            });
+        }
+        block(db, id, END, null, "2022-01-03 19:00Z");
+        block(db, id, "2022-01-04 15:00Z", "2022-01-04 18:00Z", "2022-01-04 17:40Z");
+        assertTrue(db.queryForObject("""
+                SELECT upper(effective_period) = timestamptz '2022-01-04 17:40Z'
+                FROM account_blocks ORDER BY blocked_at DESC LIMIT 1
+                """, Boolean.class));
+        rejects("23P01", () -> block(db, id, START, null, END));
+        block(db, account(db, "ACTIVE"), START, null, END);
+        block(db, id, "2022-01-04 17:40Z", null, null);
+        assertEquals(1, db.queryForObject("SELECT count(*) FROM account_blocks WHERE upper_inf(effective_period)",
+                Integer.class));
+    }
+
+    @Test
+    void invalidTimesAuditAndReferences() {
+        var db = database("invalid");
+        flyway(db, "4").migrate();
+        UUID id = account(db, "ACTIVE");
+        rejects("23503", () -> block(db, UUID.randomUUID(), START, null, null));
+        rejects("22000", () -> block(db, id, END, START, null));
+        rejects("22000", () -> block(db, id, END, null, START));
+        rejects("23514", () -> block(db, id, START, START, null));
+        rejects("23514", () -> block(db, id, START, null, START));
+        rejects("23514", () -> block(db, id, "-infinity", null, END));
+        rejects("23514", () -> block(db, id, START, "infinity", null));
+        rejects("23514", () -> block(db, id, START, null, "infinity"));
+        block(db, id, START, null, null);
+        rejects("23503", () -> db.update("DELETE FROM accounts WHERE account_id=?", id));
+        rejects("23502", () -> db.update("UPDATE account_blocks SET reason=NULL"));
+        rejects("23502", () -> db.update("UPDATE account_blocks SET blocked_by=NULL"));
+        rejects("22001", () -> db.update("UPDATE account_blocks SET reason=repeat('a',501)"));
+        for (String invalid : List.of("reason=''", "reason='   '", "blocked_by=chr(9)", "origin='OTHER'",
+                "unblocked_by='admin'", "unblock_reason='closed'", "unblocked_at='2022-01-04'")) {
+            rejects("23514", () -> db.update("UPDATE account_blocks SET " + invalid));
+        }
+        db.update("UPDATE account_blocks SET unblocked_at='2022-01-04',unblocked_by='admin',unblock_reason='end'");
+        for (String invalid : List.of("unblocked_by=NULL", "unblocked_by=' '", "unblock_reason=NULL", "unblock_reason=''")) {
+            rejects("23514", () -> db.update("UPDATE account_blocks SET " + invalid));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void competingIntervalsResolveAfterTransactionEnds(boolean commit) throws Exception {
+        var db = database(commit ? "committed" : "rolled_back");
+        flyway(db, "4").migrate();
+        UUID id = account(db, "ACTIVE");
+        var worker = Executors.newSingleThreadExecutor();
+        try (Connection first = db.getDataSource().getConnection()) {
+            first.setAutoCommit(false);
+            try (var insert = first.prepareStatement("""
+                    INSERT INTO account_blocks (block_id,account_id,blocked_at,unblocked_at,
+                        reason,blocked_by,unblocked_by,unblock_reason,origin)
+                    VALUES (gen_random_uuid(),?,?::timestamptz,?::timestamptz,'test','a','b','end','ADMIN')
+                    RETURNING pg_backend_pid()
+                    """)) {
+                insert.setObject(1, id);
+                insert.setString(2, START);
+                insert.setString(3, END);
+                int blocker;
+                try (var result = insert.executeQuery()) {
+                    assertTrue(result.next());
+                    blocker = result.getInt(1);
+                }
+                var writer = worker.submit(() -> {
+                    try (Connection second = db.getDataSource().getConnection();
+                         var statement = second.prepareStatement("""
+                                 INSERT INTO account_blocks (block_id,account_id,blocked_at,unblocked_at,
+                                     reason,blocked_by,unblocked_by,unblock_reason,origin)
+                                 VALUES (gen_random_uuid(),?,'2022-01-03 17:00Z','2022-01-03 20:00Z',
+                                         'second','a','b','end','ADMIN')
+                                 """)) {
+                        statement.setQueryTimeout(20);
+                        statement.setObject(1, id);
+                        statement.executeUpdate();
+                        return "inserted";
+                    } catch (SQLException failure) {
+                        return failure.getSQLState();
+                    }
+                });
+                long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (!admin.queryForObject("""
+                        SELECT EXISTS (SELECT FROM pg_stat_activity WHERE usename='squares'
+                            AND ? = ANY(pg_blocking_pids(pid)) AND query LIKE 'INSERT INTO account_blocks%')
+                        """, Boolean.class, blocker)) {
+                    assertFalse(writer.isDone() || System.nanoTime() > limit, "No blocked insert observed");
+                }
+                if (commit) {
+                    first.commit();
+                } else {
+                    first.rollback();
+                }
+                assertEquals(commit ? "23P01" : "inserted", writer.get(10, TimeUnit.SECONDS));
+                assertEquals(List.of(commit ? "test" : "second"),
+                        db.queryForList("SELECT reason FROM account_blocks", String.class));
+            } finally {
+                first.rollback();
+            }
+        } finally {
+            worker.shutdownNow();
+        }
+    }
+
+    private List<String> snapshot(JdbcTemplate db) {
+        return db.queryForList("""
+                SELECT row_to_json(a)::text FROM accounts a
+                UNION ALL SELECT row_to_json(i)::text FROM account_identities i
+                UNION ALL SELECT row_to_json(p)::text FROM player_identities p
+                UNION ALL SELECT row_to_json(p)::text FROM players p
+                UNION ALL SELECT row_to_json(i)::text FROM installations i
+                UNION ALL SELECT row_to_json(g)::text FROM games g
+                UNION ALL SELECT row_to_json(p)::text FROM game_players p
+                UNION ALL SELECT row_to_json(s)::text FROM game_submissions s
+                UNION ALL SELECT row_to_json(l)::text FROM casual_leaderboard l
+                UNION ALL SELECT row_to_json(f)::text FROM flyway_schema_history f WHERE version IN ('1','2','3')
+                ORDER BY 1
+                """, String.class);
+    }
+
+    private UUID seed(JdbcTemplate db) {
+        UUID owner = account(db, "BLOCKED");
+        UUID player = UUID.randomUUID();
+        UUID device = UUID.randomUUID();
+        UUID game = UUID.randomUUID();
+        for (UUID id : List.of(owner, account(db, "BLOCKED"), account(db, "DELETED"), account(db, "ACTIVE"))) {
+            db.update("INSERT INTO account_identities VALUES ('https://issuer.invalid',?,?,now())", id.toString(), id);
+        }
+        db.update("INSERT INTO player_identities VALUES (?,?,now(),now())", player, owner);
+        db.update("INSERT INTO players VALUES (?,'test','test','Player',1,now(),now())", player);
+        db.update("INSERT INTO installations VALUES (?,?,'WINDOWS','4.7.0','4.7.0','cs',now(),now(),null)", owner, device);
+        db.update("""
+                INSERT INTO games VALUES (?,'{}',sha256('game'),'UNVERIFIED',false,
+                    '2021-01-01','2021-01-02',now(),now())
+                """, game);
+        db.update("INSERT INTO game_players VALUES (?,'RED',?,'PROFILE','Player',8,20,'WIN')", game, player);
+        db.update("INSERT INTO game_players VALUES (?,'BLUE',null,'PROFILE','Peer',4,20,'LOSS')", game);
+        db.update("""
+                INSERT INTO game_submissions VALUES (gen_random_uuid(),?,?,?,?,
+                    '{"mode":"NETWORK"}',sha256('test'),'PENDING_PEER',now(),now())
+                """, game, owner, player, device);
+        assertEquals(8, db.queryForObject("SELECT total_score FROM casual_leaderboard", Integer.class));
+        assertEquals(1, db.queryForObject("SELECT count(*) FROM game_submissions WHERE status='PENDING_PEER'",
+                Integer.class));
+        return owner;
+    }
+
+    private void run(String... command) throws Exception {
+        var result = POSTGRES.execInContainer(command);
+        assertEquals(0, result.getExitCode(), result.getStderr());
+    }
+
+    private void pair(String version) throws Exception {
+        run("sh", "-ec", """
+                cd /tmp
+                for db in squares identity_db; do
+                    pg_dump -U "$2" -Fc --no-acl "$db" > "$db.dump"
+                    pg_restore --list "$db.dump" >/dev/null
+                done
+                sha256sum squares.dump identity_db.dump > SHA256SUMS
+                tar -cf "$1.tar" squares.dump identity_db.dump SHA256SUMS
+                mkdir "$1"
+                cd "$1"
+                tar -xf "../$1.tar"
+                sha256sum -c SHA256SUMS
+                """, "pair", version, POSTGRES.getUsername());
+    }
+
+    private void restore(String version, String source, String target, String role) throws Exception {
+        run("pg_restore", "-U", POSTGRES.getUsername(), "-d", target, "--no-owner", "--role=" + role,
+                "--exit-on-error", "--single-transaction", "/tmp/" + version + "/" + source + ".dump");
+    }
+
+    private void upgrade(JdbcTemplate db, List<String> before) {
+        Instant earliest = db.queryForObject("SELECT clock_timestamp()", java.sql.Timestamp.class).toInstant();
+        assertEquals(1, flyway(db, "4").migrate().migrationsExecuted);
+        verifyV4(db);
+        assertEquals(before, snapshot(db));
+        assertEquals(2, db.queryForObject("SELECT count(*) FROM account_blocks", Integer.class));
+        assertEquals(2, db.queryForObject("""
+                SELECT count(*) FROM account_blocks b JOIN accounts a USING (account_id)
+                CROSS JOIN account_block_history_start h WHERE a.status='BLOCKED' AND b.origin='LEGACY'
+                AND b.blocked_at=h.started_at AND b.blocked_at BETWEEN ? AND clock_timestamp()
+                AND upper_inf(b.effective_period) AND b.blocked_by='migration:V4'
+                AND b.reason LIKE '%unknown%' AND NOT EXISTS
+                    (SELECT FROM games g WHERE b.effective_period @> g.finished_at)
+                """, Integer.class, java.sql.Timestamp.from(earliest)));
+    }
+
+    @Test
+    void upgradeAndRestoreBothVersions() throws Exception {
+        var db = database("squares");
+        assertEquals(3, flyway(db, "3").migrate().migrationsExecuted);
+        UUID owner = seed(db);
+        var before = snapshot(db);
+        run("psql", "-U", POSTGRES.getUsername(), "-d", "identity_db", "-v", "ON_ERROR_STOP=1", "-c",
+                "SET ROLE identity_app; CREATE TABLE realm(name text, enabled boolean); INSERT INTO realm VALUES ('squares',true)");
+        pair("v3");
+        var previous = database("previous");
+        restore("v3", "squares", "previous", "squares");
+        assertEquals(before, snapshot(previous));
+        assertTrue(previous.queryForObject("SELECT to_regclass('account_blocks') IS NULL", Boolean.class));
+        upgrade(previous, before);
+        upgrade(db, before);
+        block(db, owner, START, END, "2022-01-03 18:07Z");
+        var boundary = db.queryForObject("SELECT started_at FROM account_block_history_start", java.sql.Timestamp.class);
+        var blocks = db.queryForList("SELECT row_to_json(b)::text FROM account_blocks b ORDER BY block_id", String.class);
+        pair("v4");
+        var restored = database("restored");
+        restore("v4", "squares", "restored", "squares");
+        admin.execute("CREATE DATABASE other_identity OWNER identity_app");
+        admin.execute("REVOKE ALL ON DATABASE other_identity FROM PUBLIC");
+        restore("v4", "identity_db", "other_identity", "identity_app");
+        run("psql", "-U", POSTGRES.getUsername(), "-d", "other_identity", "-v", "ON_ERROR_STOP=1", "-c",
+                "SET ROLE identity_app; SELECT 1 / count(*) FROM realm WHERE name='squares' AND enabled");
+        assertEquals(before, snapshot(restored));
+        assertEquals(boundary, restored.queryForObject("SELECT started_at FROM account_block_history_start",
+                java.sql.Timestamp.class));
+        assertEquals(blocks, restored.queryForList(
+                "SELECT row_to_json(b)::text FROM account_blocks b ORDER BY block_id", String.class));
+        assertTrue(restored.queryForObject("""
+                SELECT pg_get_userbyid(extowner)='squares' AND obj_description(oid, 'pg_extension') IS NOT NULL
+                  AND (SELECT relowner=extowner FROM pg_class WHERE oid='account_blocks'::regclass)
+                  AND (SELECT count(*) FROM account_blocks WHERE origin='LEGACY')=2
+                  AND NOT has_database_privilege('other_identity','CONNECT')
+                  AND to_regclass('realm') IS NULL
+                FROM pg_extension WHERE extname='btree_gist'
+                """, Boolean.class));
+        verifyV4(restored);
+        assertTrue(restored.queryForObject("""
+                SELECT effective_period @> ?::timestamptz AND NOT effective_period @> ?::timestamptz
+                FROM account_blocks WHERE origin='ADMIN'
+                """, Boolean.class, START, END));
+        block(restored, owner, END, null, "2022-01-03 19:00Z");
+        rejects("23P01", () -> block(restored, owner, START, null, END));
+    }
+}

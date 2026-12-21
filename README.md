@@ -14,7 +14,12 @@ pomoci vlastnosti `squares.dataDir`.
 
 ## Aktualizace na 4.7.1
 
-Pri prechodu z verze 4.6.1, 4.6.2 nebo 4.7.0 se lokalni ani serverova databaze nemeni.
+**Vývojová meziverze R4B.2b není určena k nasazení.**
+Při přechodu z verze 4.6.1, 4.6.2 nebo 4.7.0 se místní SQLite nemění.
+Server při startu použije novou migraci Flyway V4 pro historii blokací v PostgreSQL.
+Před upgradem je nutná ověřená párová záloha a odstavení starých zápisů.
+Podrobnosti uvádí [postup přechodu a obnovy](deploy/dev01/README.md#historie-blokací-v4).
+
 Pri prechodu z verze 4.6.0 nebo starsi nejprve aktualizujte server.
 Pri prvnim spusteni klient automaticky prevede SQLite databazi na schema 4. Pred aktualizaci ukoncete hru a zalohujte adresar
 s databazi `squares.db`, protoze starsi klient nove schema neotevre.

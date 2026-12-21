@@ -171,6 +171,89 @@ hesla, PKCE a odeslání hry. Z veřejné strany nesmí být dostupné admin, ma
 Actuator ani 9000. Startup import existující realm přeskočí. Rotace SMTP vyžaduje
 i změnu konfigurace realmu a nové vytvoření kontejneru.
 
+## Historie blokací V4
+
+**Tato meziverze není určena k nasazení.** Následující návrh přechodu vyžaduje kontrolu.
+Flyway načte ze společné cesty `classpath:db/migration` verze 1 a 4 z modulu
+identity-server a verze 2 a 3 ze squares-server. Původní verze zůstávají beze změny.
+V4 potřebuje dostupné důvěryhodné rozšíření `btree_gist`. Ve zvoleném obrazu
+PostgreSQL 18.4-alpine ho může založit vlastník databáze squares bez SUPERUSER.
+Existující rozšíření se zachová. Při chybě zastavte přechod a prověřte původ
+rozšíření, oprávnění a kolize objektů. Nepřidávejte globální práva.
+
+V servisním okně před prvním startem nového serveru odstavte všechny instance
+starého API, další zapisující úlohy i zápisy do identity_db. Zabraňte jejich
+automatickému restartu, vyčkejte na ukončení transakcí a zaznamenejte inventář
+včetně účtů podle stavu, instalací, her, podání, žebříčku a historie Flyway.
+Vytvořte a ověřte společný archiv obou databází a uchovejte jej odděleně před
+rotací. Nejprve ověřte přechod na izolované kopii. Pouze jeden proces smí provést
+upgrade. Zámek SHARE nad accounts chrání okamžik převzetí stavů v rámci transakce
+V4, sám nezabrání pozdějším zápisům staré aplikace. Před uvolněním provozu
+porovnejte inventář, zkontrolujte Flyway validate, počty LEGACY a hranici evidence.
+
+V4 uloží jediný okamžik začátku evidence v `account_block_history_start.started_at`
+i na prázdné DB. Každý tehdejší BLOCKED obdrží od tohoto okamžiku jeden otevřený
+interval LEGACY s původcem migration:V4. Původní datum blokace není známo.
+ACTIVE ani DELETED nedostanou domnělou historii. Časy vytvoření a aktualizace
+účtu o blokaci nevypovídají. Dřívější hry a skóre se nepřepočítávají.
+
+Generovaný `account_blocks.effective_period` je rozsah timestamptz se zahrnutým
+začátkem a vyloučeným koncem. Z obou známých konců rozhoduje dřívější, jediný
+známý konec platí samostatně, dva NULL znamenají neomezené období. Při plánu
+do 18:00 UTC a uzavření v 18:07 je 18:00 mimo blokaci, skutečný čas zůstává
+18:07. Ruční uzavření v 17:40 období zkrátí. Přesnost je jedna mikrosekunda.
+Databáze odmítá překryv u téhož účtu, nekonečné časové hodnoty a neúplné údaje
+o uzavření. Částečný unikátní index vyžaduje uzavření předchozího řádku i po
+plánovaném konci. Při odstranění účtu se historie kaskádově nemaže.
+
+Nadále rozhoduje accounts.status. Přechody stavu, konzistence s historií
+a automatické ukončení patří do části 2. Aplikační rozhraní pro změny historie
+zatím neexistuje. Staré uzavřené intervaly nesmí budoucí nástroj měnit ani mazat.
+Vlastník DB může řádky přímo změnit či odstranit a upravit ochranná omezení.
+Historie proto není nezměnitelný audit. Pro pozdější čtení v R4B.2c se počítá
+s dotazem na existenci řádku podle account_id a `effective_period @> finishedAt`
+pro každého doloženého účastníka samostatně. Do té doby nelze zaručit variantu B.
+
+### Ověření zálohy a návrat před V4
+
+Skript restore-test.sh ověřuje oba soubory vůči manifestu a obnovuje je
+do čistého izolovaného PostgreSQL jako squares a identity_app. Záloha musí
+pocházet z důvěryhodného zdroje. Kontrolní součet sám původ nedokazuje.
+Čistá obnova nepotřebuje předinstalovat rozšíření. pg_restore ho vytvoří
+pod rolí squares včetně komentáře. Ponechte oddělená práva CONNECT.
+Test přijme přesnou úspěšnou historii V1–V3 nebo V1–V4 včetně názvů a
+kontrolních součtů. Prostá obnova V3 nespouští Flyway ani sondy pro V4.
+Upgrade z obnovené V3 ověřujte zvlášť. Při další migraci aktualizujte kontrolu.
+
+U V4 skript prověří hranici evidence, rozšíření, klíče, povinné sloupce obou
+nových tabulek, generovaný rozsah, omezení a index. V PostgreSQL 18 vyžaduje
+u omezení současně vynucování (`conenforced`) a dokončenou validaci
+(`convalidated`). Samotné `attnotnull` může označovat i dosud nevalidované
+omezení. Ani oba příznaky nepotvrzují správnost výrazu CHECK.
+
+Ve stejné izolované obnově proto skript pod rolí squares vytvoří zkušební účet
+a intervaly s náhodnými identifikátory. Porovná celé rozsahy včetně hranic [),
+plánovaný, dřívější ruční i opožděný konec, uzavření bez plánu a otevřené období.
+Ověří odmítnutí nesprávných časů, původu, důvodu a údajů o uzavření, překryvu
+i druhého otevřeného řádku. Při úspěchu transakci ukončí ROLLBACK. Při chybě
+psql ukončí spojení bez potvrzení a skript selže. Kontroly pokrývají vybrané
+případy, neposkytují důkaz rovnocennosti všech možných výrazů.
+
+Z kořene repozitáře lze s místním Dockerem a Bash spustit regresní test
+`bash deploy/dev01/test-restore.sh`. Čte skutečné SQL migrace a používá
+syntetickou historii s poli potřebnými pro kontrolu. Testuje kopii skutečného
+skriptu přes soubor i standardní vstup. Záměrně poškozené kopie se vytvářejí
+pouze v dočasném kontejneru bez sítě. Samotné migrace Flyway a jejich kontrolní
+součty ověřuje AccountBlocksMigrationTest.
+
+Po přechodu na V4 samotné vrácení starého JARu nestačí. Při návratu zastavte
+všechny zápisy, odděleně uchovejte stav po chybě a obnovte ověřenou dvojici
+před upgradem do nového prázdného prostředí s odpovídající verzí aplikace
+a konfigurací. Ověřte V3, identity, data a přístup před přepnutím. Zápisy
+po bodu zálohy budou chybět. Před přepnutím vyčíslete rozdíl a dohodněte
+jejich případnou řízenou obnovu. Nepoužívejte repair, mazání historie Flyway
+ani automatické odstraňování objektů.
+
 ## Aktualizace z 4.7.0
 
 1. Zajistěte servisní okno, ověřený nouzový přístup a kroky 1–3. Ověřte projekt,
@@ -199,6 +282,9 @@ bash start.sh --check
    Odstraňte bezpečně dočasné kopie tajemství. Při neúspěchu nepokračujte k odebrání účtu.
 
 ## Návrat na 4.7.0
+
+Tento postup pro stejný svazek platí pouze před aplikací V4. Po aplikaci V4
+použijte návrat z ověřené zálohy popsaný výše.
 
 Zastavte zápisy a ověřte kompatibilitu schémat. Uchovejte stav po chybě. Vraťte
 původní distribuované soubory včetně JARu a odpovídající .env, zachovejte stejný

@@ -1,0 +1,109 @@
+#!/bin/bash
+# Offline regression of the packaged restore check. Only synthetic data and private containers.
+set -euo pipefail
+cd "$(dirname "$0")"
+umask 077
+tmp=$(mktemp -d)
+container=
+cleanup() {
+    if [[ -n "$container" ]]; then docker stop -t 10 "$container" >/dev/null || true; fi
+    rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+export MSYS_NO_PATHCONV=1 COMPOSE_DISABLE_ENV_FILE=1
+unset COMPOSE_FILE COMPOSE_ENV_FILES
+export COMPOSE_PROJECT_NAME="squares-restore-${RANDOM}-$$"
+export SQUARES_HOST=squares.test BREVO_FROM=test@squares.test TRAEFIK_TRUSTED_IP=192.0.2.17
+cp restore-test.sh compose.yaml "$tmp/"
+image=$(cd "$tmp" && docker compose config --images db | grep '^postgres:18\.4-alpine')
+container=$(docker run --rm -d --network none --user 70:70 --cap-drop ALL \
+    --security-opt no-new-privileges --memory 512m --cpus 0.5 --pids-limit 96 \
+    -e POSTGRES_HOST_AUTH_METHOD=trust "$image" -c listen_addresses='')
+for i in {1..90}; do
+    if docker exec "$container" sh -c 'test "$(cat /proc/1/comm)" = postgres && pg_isready -q -U postgres'; then break; fi
+    sleep 1
+done
+sql() {
+    docker exec -i "$container" psql -X -qAt -U postgres -d "$1" -v ON_ERROR_STOP=1
+}
+sql postgres <<'SQL'
+SHOW server_version;
+CREATE ROLE squares;
+CREATE ROLE identity_app;
+CREATE DATABASE squares OWNER squares;
+CREATE DATABASE identity_db OWNER identity_app;
+REVOKE ALL ON DATABASE squares FROM PUBLIC;
+REVOKE ALL ON DATABASE identity_db FROM PUBLIC;
+SQL
+sql identity_db <<'SQL'
+SET ROLE identity_app;
+CREATE TABLE realm(name text, enabled boolean);
+INSERT INTO realm VALUES ('squares',true);
+SQL
+docker exec "$container" pg_dump -U postgres -Fc --no-acl identity_db > "$tmp/identity_db.dump"
+identity=../../identity-server/src/main/resources/db/migration
+games=../../squares-server/src/main/resources/db/migration
+# The Java migration test covers Flyway itself. Here only the history fields used by the script are needed.
+{
+    echo 'SET ROLE squares; BEGIN;'
+    cat "$identity/V1__create_identities.sql" "$games/V2__create_games.sql" "$games/V3__create_casual_leaderboard.sql"
+    cat <<'SQL'
+CREATE TABLE flyway_schema_history(installed_rank int, version text, type text, script text, checksum int, success boolean);
+INSERT INTO flyway_schema_history VALUES
+    (1,'1','SQL','V1__create_identities.sql',978026197,true),
+    (2,'2','SQL','V2__create_games.sql',-475367721,true),
+    (3,'3','SQL','V3__create_casual_leaderboard.sql',-2099425115,true);
+INSERT INTO accounts VALUES (gen_random_uuid(),'BLOCKED',now(),now());
+COMMIT;
+SQL
+} | sql squares
+
+failures=0
+check_archive() {
+    local name=$1 input=$2 expected=$3 result=0
+    docker exec "$container" pg_dump -U postgres -Fc --no-acl squares > "$tmp/squares.dump"
+    (cd "$tmp" && sha256sum squares.dump identity_db.dump > SHA256SUMS &&
+        tar -cf pair.tar squares.dump identity_db.dump SHA256SUMS)
+    if [[ $input == stdin ]]; then
+        bash "$tmp/restore-test.sh" - < "$tmp/pair.tar" > "$tmp/result" 2>&1 || result=$?
+    else
+        bash "$tmp/restore-test.sh" pair.tar > "$tmp/result" 2>&1 || result=$?
+    fi
+    echo "$name ($input) exit $result"
+    if [[ $expected == pass ]]; then
+        if [[ $result == 0 ]] && grep -q 'Both database restores passed' "$tmp/result" &&
+            grep -q '^ROLLBACK' "$tmp/result"; then return; fi
+    elif [[ $result != 0 ]] && grep -Fq "$expected" "$tmp/result"; then
+        return
+    fi
+    cat "$tmp/result" >&2
+    failures=$((failures+1))
+}
+
+check_archive V3 file pass
+{
+    echo 'SET ROLE squares; BEGIN;'
+    cat "$identity/V4__create_account_blocks.sql"
+    echo "INSERT INTO flyway_schema_history VALUES (4,'4','SQL','V4__create_account_blocks.sql',1251638628,true); COMMIT;"
+} | sql squares
+check_archive V4 stdin pass
+
+# Each fault starts from the same valid V4 and leaves the history and dump hashes consistent.
+sql postgres <<< 'CREATE DATABASE pristine TEMPLATE squares OWNER squares;'
+fault() {
+    sql postgres <<< 'DROP DATABASE squares; CREATE DATABASE squares TEMPLATE pristine OWNER squares; REVOKE ALL ON DATABASE squares FROM PUBLIC;'
+    sql squares <<< "SET ROLE squares; $2"
+    check_archive "$1" file "$3"
+}
+fault check "ALTER TABLE account_blocks DROP CONSTRAINT account_blocks_reason,
+    ADD CONSTRAINT account_blocks_reason CHECK (true);" "V4 accepted invalid reason"
+fault expression "ALTER TABLE account_blocks ALTER COLUMN effective_period SET EXPRESSION AS
+    (tstzrange(blocked_at,scheduled_end_at,'[)'));" "V4 invalid early closure"
+fault nullable "ALTER TABLE account_blocks ALTER COLUMN account_id DROP NOT NULL;" "Incomplete V4"
+sql squares <<'SQL'
+SET ROLE squares;
+CREATE TEMP TABLE flags(n integer, CONSTRAINT disabled CHECK(n > 0) NOT ENFORCED);
+ALTER TABLE flags ADD CONSTRAINT pending CHECK(n > 0) NOT VALID;
+SELECT conname,conenforced,convalidated FROM pg_constraint WHERE conrelid='flags'::regclass ORDER BY conname;
+SQL
+if ((failures)); then echo "$failures unexpected restore results" >&2; exit 1; fi
