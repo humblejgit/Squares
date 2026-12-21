@@ -34,17 +34,26 @@ public class IdentityService {
 
     @Transactional
     public ResolvedIdentity resolveIdentity(Jwt jwt) {
-        AccountRecord account = accountProvisioning.resolveAccount(jwt);
-        PlayerIdentityRecord identity = resolvePlayerIdentity(account);
-        return resolved(account, identity);
+        // Provisioning commits independently. Only the outer transaction's locked
+        // row authorizes this operation, including lazy player creation on reads.
+        UUID accountId = accountProvisioning.resolveAccount(jwt).accountId();
+        AccountRecord account = requireActive(repository.lockAccount(accountId).orElse(null));
+        PlayerIdentityRecord player = repository.findPlayerIdentity(accountId)
+                .orElseGet(() -> repository.insertPlayerIdentity(
+                        UUID.randomUUID(), accountId, Instant.now(clock)));
+        return new ResolvedIdentity(accountId, account.status(), player.playerId(), account.createdAt());
+    }
+
+    static AccountRecord requireActive(AccountRecord account) {
+        if (account == null || !"ACTIVE".equals(account.status())) {
+            throw AccountAccessException.forStatus(account == null ? null : account.status());
+        }
+        return account;
     }
 
     @Transactional
     public ResolvedIdentity resolveIdentityForUpdate(Jwt jwt) {
-        AccountRecord account = accountProvisioning.resolveAccount(jwt);
-        PlayerIdentityRecord identity = resolvePlayerIdentity(account);
-        repository.lockAccount(account.accountId());
-        return resolved(account, identity);
+        return resolveIdentity(jwt);
     }
 
     @Transactional
@@ -60,25 +69,4 @@ public class IdentityService {
                 : repository.updateInstallation(identity.accountId(), installationId, request, now);
         return new InstallationMutation(InstallationResponse.from(installation), existing == null);
     }
-
-    private PlayerIdentityRecord resolvePlayerIdentity(AccountRecord account) {
-        PlayerIdentityRecord identity = repository.findPlayerIdentity(account.accountId()).orElse(null);
-        if (identity != null) {
-            return identity;
-        }
-
-        repository.lockAccount(account.accountId());
-        identity = repository.findPlayerIdentity(account.accountId()).orElse(null);
-        return identity != null
-                ? identity
-                : repository.insertPlayerIdentity(
-                        UUID.randomUUID(), account.accountId(), Instant.now(clock));
-    }
-
-    private static ResolvedIdentity resolved(
-            AccountRecord account, PlayerIdentityRecord identity) {
-        return new ResolvedIdentity(
-                account.accountId(), account.status(), identity.playerId(), account.createdAt());
-    }
-
 }

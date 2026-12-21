@@ -50,11 +50,15 @@ class IdentityRepository {
         jdbc.update("DELETE FROM accounts WHERE account_id = ?", accountId);
     }
 
-    void lockAccount(UUID accountId) {
-        jdbc.queryForObject(
-                "SELECT account_id FROM accounts WHERE account_id = ? FOR UPDATE",
-                UUID.class,
-                accountId);
+    Optional<AccountRecord> lockAccount(UUID accountId) {
+        return jdbc.query("""
+                SELECT account_id, status, created_at FROM accounts
+                WHERE account_id = ? FOR UPDATE
+                """, (result, row) -> new AccountRecord(
+                        result.getObject("account_id", UUID.class),
+                        result.getString("status"),
+                        result.getTimestamp("created_at").toInstant()),
+                accountId).stream().findFirst();
     }
 
     Optional<PlayerIdentityRecord> findPlayerIdentity(UUID accountId) {

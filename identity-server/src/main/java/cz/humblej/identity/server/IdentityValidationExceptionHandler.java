@@ -20,6 +20,16 @@ class IdentityValidationExceptionHandler {
         this.messages = messages;
     }
 
+    @ExceptionHandler(AccountAccessException.class)
+    ResponseEntity<ProblemDetail> accountDenied(AccountAccessException exception, Locale locale) {
+        String key = "identity.api." + exception.code();
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.FORBIDDEN,
+                messages.getMessage(key + ".detail", null, locale));
+        problem.setTitle(messages.getMessage(key + ".title", null, locale));
+        problem.setProperty("code", exception.code());
+        return ResponseEntity.status(HttpStatus.FORBIDDEN).body(problem);
+    }
+
     @ExceptionHandler(MethodArgumentNotValidException.class)
     ResponseEntity<ProblemDetail> invalidRequest(
             MethodArgumentNotValidException exception, Locale locale) {

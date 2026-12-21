@@ -1,6 +1,7 @@
 package cz.humblej.squares.server.identity;
 
 import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Base64;
@@ -29,6 +30,9 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -48,9 +52,12 @@ import tools.jackson.databind.ObjectMapper;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.head;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static cz.humblej.squares.server.identity.IdentityApiIntegrationTest.localSubmission;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@SpringBootTest
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = "server.address=127.0.0.1")
 @Testcontainers
 @ExtendWith(OutputCaptureExtension.class)
 class BearerJwtIntegrationTest {
@@ -104,6 +111,7 @@ class BearerJwtIntegrationTest {
     @Autowired private JdbcTemplate jdbc;
     @Autowired private ObjectMapper mapper;
     private MockMvc mvc;
+    @LocalServerPort private int port;
 
     @BeforeEach
     void setup(@Autowired WebApplicationContext context) {
@@ -173,6 +181,11 @@ class BearerJwtIntegrationTest {
                 UNION ALL SELECT row_to_json(i)::text FROM account_identities i
                 UNION ALL SELECT row_to_json(p)::text FROM player_identities p
                 UNION ALL SELECT row_to_json(s)::text FROM players s
+                UNION ALL SELECT row_to_json(i)::text FROM installations i
+                UNION ALL SELECT row_to_json(g)::text FROM games g
+                UNION ALL SELECT row_to_json(p)::text FROM game_players p
+                UNION ALL SELECT row_to_json(s)::text FROM game_submissions s
+                UNION ALL SELECT row_to_json(l)::text FROM casual_leaderboard l
                 ORDER BY 1
                 """, String.class);
     }
@@ -199,6 +212,165 @@ class BearerJwtIntegrationTest {
         request(token, null, output).andExpect(status().isOk())
                 .andExpect(jsonPath("$.playerId").value(player.toString()));
         assertEquals(created, snapshot());
+    }
+
+    private static final String ME = "/api/v1/me";
+    private static final String PROFILE = ME + "/profile";
+    private static final String INSTALL = ME + "/installations/";
+    private static final String GAMES = ME + "/game-submissions/";
+    private static final String DEVICE = """
+            {"platform":"ANDROID","appVersion":"1.0.0","coreVersion":"4.7.1","locale":"en"}
+            """;
+
+    private String handle() {
+        return "p" + UUID.randomUUID().toString().substring(0, 8);
+    }
+
+    private MockHttpServletRequestBuilder profile(String handle) {
+        return put(PROFILE).contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                        {"handle":"%s","displayName":"Test"}
+                        """.formatted(handle));
+    }
+
+    private MockHttpServletRequestBuilder submit(UUID game, UUID installation, UUID player) {
+        return put(GAMES + game).header("X-Squares-Installation-Id", installation)
+                .contentType(MediaType.APPLICATION_JSON).content(localSubmission(player, 8));
+    }
+
+    private ResultActions authenticated(MockHttpServletRequestBuilder request, String token) throws Exception {
+        return mvc.perform(request.header("Authorization", "Bearer " + token));
+    }
+
+    // MockMvc sees MVC output before the container suppresses the HEAD body.
+    private void headOnWire(String path, String token, int expected) throws Exception {
+        try (var socket = new Socket("127.0.0.1", port)) {
+            socket.setSoTimeout(10000);
+            String message = "HEAD " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + port
+                    + "\r\nAuthorization: Bearer " + token + "\r\nConnection: close\r\n\r\n";
+            socket.getOutputStream().write(message.getBytes(StandardCharsets.US_ASCII));
+            String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+            assertTrue(response.startsWith("HTTP/1.1 " + expected + " "), path);
+            int end = response.indexOf("\r\n\r\n");
+            assertTrue(end >= 0, path);
+            assertEquals(end + 4, response.length(), path);
+        }
+    }
+
+    private void denied(MockHttpServletRequestBuilder operation, String token, String state,
+                        boolean english) throws Exception {
+        if (english) {
+            operation.header("Accept-Language", "en");
+        }
+        boolean blocked = state.equals("BLOCKED");
+        var result = authenticated(operation, token).andExpect(status().isForbidden())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.status").value(403))
+                .andExpect(jsonPath("$.code").value(blocked ? "account-blocked" : "account-deleted"))
+                .andExpect(jsonPath("$.title").value(english
+                        ? (blocked ? "Account blocked" : "Account deleted")
+                        : (blocked ? "Účet je zablokován" : "Účet byl odstraněn")))
+                .andExpect(jsonPath("$.detail").value(english
+                        ? (blocked ? "Personal operations are unavailable while the account is blocked."
+                                   : "Personal operations are no longer available for this account.")
+                        : (blocked ? "Po dobu blokace nejsou osobní operace povoleny."
+                                   : "Osobní operace pro tento účet již nejsou dostupné.")));
+        var body = mapper.readTree(result.andReturn().getResponse().getContentAsByteArray());
+        assertTrue(java.util.Set.of("type", "title", "detail", "instance", "status", "code")
+                .containsAll(body.propertyNames()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"BLOCKED", "DELETED"})
+    void allPersonalOperationsCheckCurrentState(String state, CapturedOutput output) throws Exception {
+        String taken = handle();
+        String otherToken = sign(claims(), SIGNER);
+        authenticated(profile(taken), otherToken).andExpect(status().isCreated());
+        UUID foreignGame = UUID.randomUUID();
+        UUID foreignInstallation = UUID.randomUUID();
+        authenticated(put(INSTALL + foreignInstallation).contentType(MediaType.APPLICATION_JSON)
+                .content(DEVICE), otherToken).andExpect(status().isCreated());
+        UUID foreignPlayer = jdbc.queryForObject("SELECT player_id FROM players WHERE handle=?", UUID.class, taken);
+        authenticated(submit(foreignGame, foreignInstallation, foreignPlayer), otherToken)
+                .andExpect(status().isCreated());
+        for (boolean populated : List.of(false, true)) {
+            var claims = claims();
+            String token = sign(claims, SIGNER);
+            UUID account = UUID.randomUUID();
+            UUID player = UUID.randomUUID();
+            UUID installation = UUID.randomUUID();
+            UUID game = UUID.randomUUID();
+            jdbc.update("INSERT INTO accounts VALUES (?, ?, now(), now())", account, populated ? "ACTIVE" : state);
+            jdbc.update("INSERT INTO account_identities VALUES (?, ?, ?, now())", ISSUER, claims.get("sub"), account);
+            List<String> reads = List.of(ME, PROFILE, ME + "/leaderboards/casual", GAMES + game);
+            if (populated) {
+                jdbc.update("INSERT INTO player_identities VALUES (?, ?, now(), now())", player, account);
+                String name = handle();
+                jdbc.update("INSERT INTO players VALUES (?, ?, ?, 'Owner', 1, now(), now())", player, name, name);
+                jdbc.update("""
+                        INSERT INTO installations VALUES (?, ?, 'WINDOWS', '4.7.0', '4.7.0', 'cs', now(), now(), NULL)
+                        """, account, installation);
+                // Create the exact replay payload with the production serializer, without a prior GET.
+                authenticated(submit(game, installation, player), token).andExpect(status().isCreated());
+                authenticated(submit(game, installation, player), token).andExpect(status().isOk());
+                for (String path : reads) {
+                    authenticated(get(path), token).andExpect(status().isOk());
+                    authenticated(head(path), token).andExpect(status().isOk());
+                    headOnWire(path, token, 200);
+                }
+                authenticated(get(GAMES + game), otherToken).andExpect(status().isNotFound());
+                jdbc.update("UPDATE accounts SET status=? WHERE account_id=?", state, account);
+            }
+            UUID revoked = UUID.randomUUID();
+            if (populated) {
+                jdbc.update("""
+                        INSERT INTO installations VALUES (?, ?, 'WINDOWS', '4.7.0', '4.7.0', 'cs', now(), now(), now())
+                        """, account, revoked);
+            }
+            var before = snapshot();
+            for (int attempt = 0; attempt < 2; attempt++) {
+                denied(submit(game, installation, player), token, state, attempt == 1);
+            }
+            denied(submit(UUID.randomUUID(), installation, player), token, state, false);
+            denied(submit(game, UUID.randomUUID(), player), token, state, false);
+            denied(profile(taken), token, state, true);
+            denied(profile(handle()), token, state, false);
+            for (UUID id : List.of(installation, revoked, UUID.randomUUID())) {
+                denied(put(INSTALL + id).contentType(MediaType.APPLICATION_JSON).content(DEVICE), token, state, true);
+            }
+            for (String path : reads) {
+                denied(get(path), token, state, false);
+                authenticated(head(path), token).andExpect(status().isForbidden());
+                headOnWire(path, token, 403);
+            }
+            denied(get(GAMES + UUID.randomUUID()), token, state, true);
+            denied(get(GAMES + foreignGame), token, state, false);
+            denied(submit(foreignGame, foreignInstallation, foreignPlayer), token, state, true);
+            authenticated(put(PROFILE).contentType(MediaType.APPLICATION_JSON).content("{}"), token)
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("validation-failed"));
+            authenticated(put(GAMES + game).contentType(MediaType.APPLICATION_JSON)
+                    .content(localSubmission(player, 8)), token).andExpect(status().isBadRequest());
+            request(sign(claims, OTHER), null, output).andExpect(status().isUnauthorized())
+                    .andExpect(content().string(""));
+            for (String path : List.of("/api/v1/meta", "/api/v1/leaderboards/casual", "/actuator/health")) {
+                mvc.perform(get(path)).andExpect(status().isOk());
+                mvc.perform(head(path)).andExpect(status().isOk());
+                authenticated(get(path), token).andExpect(status().isOk());
+                authenticated(head(path), token).andExpect(status().isOk());
+                headOnWire(path, token, 200);
+            }
+            if (populated) {
+                assertTrue(authenticated(get("/api/v1/leaderboards/casual"), token).andReturn()
+                        .getResponse().getContentAsString().contains(player.toString()));
+            }
+            assertEquals(before, snapshot());
+            if (populated && state.equals("BLOCKED")) {
+                jdbc.update("UPDATE accounts SET status='ACTIVE' WHERE account_id=?", account);
+                authenticated(submit(game, installation, player), token).andExpect(status().isOk());
+                request(token, null, output).andExpect(status().isOk())
+                        .andExpect(jsonPath("$.playerId").value(player.toString()));
+            }
+        }
     }
 
     enum Invalid {

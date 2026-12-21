@@ -386,7 +386,10 @@ components:
           schema:
             $ref: '#/components/schemas/Problem'
     Forbidden:
-      description: Operace neni pro ucet povolena.
+      description: >-
+        Osobni operace vyzaduji ACTIVE. BLOCKED vraci account-blocked,
+        DELETED vraci account-deleted. Ostatni zakazy mohou vratit forbidden
+        nebo pri podani hry installation-not-registered.
       content:
         application/problem+json:
           schema:
@@ -450,7 +453,7 @@ components:
       properties:
         accountStatus:
           type: string
-          enum: [ACTIVE, BLOCKED]
+          enum: [ACTIVE]
         playerId:
           type: string
           format: uuid

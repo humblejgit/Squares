@@ -111,7 +111,7 @@ zaregistruje pomoci `PUT /me/installations/{installationId}`. Posila pouze:
 - locale a cas posledniho kontaktu.
 
 ID instalace je mozne zkopirovat nebo podvrhnout, proto nesmi rozhodovat o
-opravneni. Autorizaci vzdy urcuje access token.
+opravneni. Server overi access token a aktualni stav lokalniho uctu.
 
 ## 4. API v1
 
@@ -135,6 +135,32 @@ opravneni. Autorizaci vzdy urcuje access token.
   prihlaseneho hrace; hrac bez zapocitaneho vysledku dostane `404`.
 
 API neprijima `account_id` od klienta. Vlastnika vzdy odvozuje z access tokenu.
+
+### 4.1 Stav účtu na serveru 4.7.1
+
+Každá osobní operace pod `/api/v1/me` včetně HEAD ověřuje aktuální
+`accounts.status` pro ověřené `iss` a `sub`. Předchozí GET /me není nutný.
+Pouze ACTIVE umožní pokračovat. BLOCKED vrací 403 s kódem `account-blocked`,
+DELETED vrací 403 s kódem `account-deleted`. Neznámý stav nebo ztráta
+rozpoznaného řádku znamená obecné 403 `forbidden`. Odpovědi používají
+`application/problem+json`, výchozí češtinu a angličtinu podle Accept-Language.
+HEAD vrací stejný stav bez těla. Veřejný žebříček zobrazuje dosavadní výsledky.
+
+Nejprve se ověřuje JWT. Chybějící přihlášení vrací 401 `unauthorized`,
+neplatný bearer 401 s výzvou Bearer a prázdným tělem. Při platném JWT
+může MVC odmítnout vadné UUID, chybějící hlavičku, nečitelný JSON nebo
+neplatná pole ještě před kontrolou účtu. Kontrola účtu předchází hledání
+osobního zdroje, kontrole instalace, kolizím profilu a porovnání podání.
+
+Samostatná transakce zajišťuje existenci účtu a vazby OIDC. Vnější transakce
+načte řádek účtu znovu pomocí SELECT FOR UPDATE. V tomto okamžiku rozhodne
+o přístupu před případným vznikem hráče. Zámek drží až do potvrzení nebo
+vrácení této operace. Při podání následuje kontrola instalace a zámek hry.
+Osobní čtení stejného účtu se proto mohou navzájem zdržet.
+
+Tato meziverze neřeší časové intervaly blokace ani způsobilost her po odblokování.
+Klient 4.7.0 může po 403 při odesílání označit položku DEAD.
+Meziverze není určena k nasazení.
 
 ## 5. Odeslani hry a duveryhodnost
 
@@ -259,7 +285,7 @@ serverove rizenou online hrou.
 
 - `400` - syntakticky nebo obecne neplatny pozadavek.
 - `401` - chybejici/neplatny access token.
-- `403` - platny ucet nema opravneni nebo je blokovan.
+- `403` - ucet nema opravneni, je blokovan nebo byl odstranen.
 - `404` - zdroj neexistuje nebo k nemu uzivatel nema pristup.
 - `409` - obsazeny handle nebo konflikt idempotentniho podani.
 - `422` - JSON odpovida schematu, ale porusuje herni invariant.

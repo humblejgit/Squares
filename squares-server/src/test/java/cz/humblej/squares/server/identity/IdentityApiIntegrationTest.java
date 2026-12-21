@@ -1,6 +1,9 @@
 package cz.humblej.squares.server.identity;
 
 import java.net.Socket;
+import java.sql.Connection;
+import java.sql.SQLException;
+import javax.sql.DataSource;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.UUID;
@@ -12,6 +15,9 @@ import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.RepeatedTest;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.health.contributor.Health;
@@ -753,6 +759,183 @@ class IdentityApiIntegrationTest {
                 original));
     }
 
+    private String mappedAccount(String state) {
+        String subject = unique("mapped");
+        UUID account = UUID.randomUUID();
+        jdbc.update("INSERT INTO accounts VALUES (?, ?, now(), now())", account, state);
+        jdbc.update("INSERT INTO account_identities VALUES (?, ?, ?, now())", ISSUER, subject, account);
+        return subject;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"BLOCKED", "DELETED"})
+    void restrictedFirstRead(String state) throws Exception {
+        String subject = mappedAccount(state);
+        mockMvc.perform(get("/api/v1/me").with(identity(subject))).andExpect(status().isForbidden());
+        assertEquals(0, count("SELECT count(*) FROM player_identities WHERE account_id=?", accountId(subject)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"BLOCKED", "DELETED"})
+    void restrictedDirectRegistration(String state) throws Exception {
+        String subject = mappedAccount(state);
+        registerAndroid(subject, UUID.randomUUID(), 403);
+        assertEquals(0, count("SELECT count(*) FROM installations WHERE account_id=?", accountId(subject)));
+    }
+
+    @Test
+    void firstPersonalRankingCreatesPlayerInWritableTransaction() throws Exception {
+        for (String subject : List.of(mappedAccount("ACTIVE"), unique("first-rank"))) {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                mockMvc.perform(get("/api/v1/me/leaderboards/casual").with(identity(subject)))
+                        .andExpect(status().isNotFound());
+                assertEquals(1, count("SELECT count(*) FROM player_identities WHERE account_id=?", accountId(subject)));
+            }
+        }
+    }
+
+    @Autowired private DataSource dataSource;
+
+    private int backend(Connection connection) throws SQLException {
+        connection.setAutoCommit(false);
+        try (var statement = connection.createStatement()) {
+            statement.execute("SET LOCAL lock_timeout = '20s'");
+            try (var result = statement.executeQuery("SELECT pg_backend_pid()")) {
+                result.next();
+                return result.getInt(1);
+            }
+        }
+    }
+
+    private int waitingBehind(int blocker, String queryPart) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        do {
+            List<Integer> waiting = jdbc.queryForList("""
+                    SELECT pid FROM pg_stat_activity
+                    WHERE ? = ANY(pg_blocking_pids(pid)) AND query ILIKE ?
+                    """, Integer.class, blocker, "%" + queryPart + "%");
+            if (!waiting.isEmpty()) {
+                return waiting.getFirst();
+            }
+        } while (System.nanoTime() < deadline);
+        throw new AssertionError("Expected blocked SQL: " + queryPart);
+    }
+
+    @RepeatedTest(3)
+    void stateChangeFirstSerializesRegistrationAndRollback() throws Exception {
+        for (String state : List.of("BLOCKED", "DELETED", "ROLLBACK")) {
+            String subject = mappedAccount("ACTIVE");
+            UUID id = accountId(subject);
+            boolean rollback = state.equals("ROLLBACK");
+            boolean existing = state.equals("BLOCKED");
+            UUID installation = UUID.randomUUID();
+            if (existing) {
+                registerAndroid(subject, installation, 201);
+            }
+            String rows = "SELECT row_to_json(i)::text FROM installations i WHERE account_id=?";
+            List<String> before = jdbc.queryForList(rows, String.class, id);
+            ExecutorService workers = Executors.newFixedThreadPool(2);
+            try (Connection change = dataSource.getConnection()) {
+                int pid = backend(change);
+                try (var update = change.prepareStatement("UPDATE accounts SET status=? WHERE account_id=?")) {
+                    update.setString(1, rollback ? "BLOCKED" : state);
+                    update.setObject(2, id);
+                    assertEquals(1, update.executeUpdate());
+                    Future<?> writer = workers.submit(() -> {
+                        registerAndroid(subject, installation, rollback ? 201 : 403);
+                        return null;
+                    });
+                    waitingBehind(pid, "FROM accounts%FOR UPDATE");
+                    Future<?> other = workers.submit(() -> {
+                        registerAndroid(unique("independent"), UUID.randomUUID(), 201);
+                        return null;
+                    });
+                    other.get(10, TimeUnit.SECONDS);
+                    if (rollback) {
+                        change.rollback();
+                    } else {
+                        change.commit();
+                    }
+                    writer.get(10, TimeUnit.SECONDS);
+                    assertEquals(existing || rollback ? 1 : 0,
+                            count("SELECT count(*) FROM player_identities WHERE account_id=?", id));
+                    if (!rollback) {
+                        assertEquals(before, jdbc.queryForList(rows, String.class, id));
+                    }
+                } finally {
+                    change.rollback();
+                }
+            } finally {
+                workers.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    void disappearingAccountDoesNotReuseEarlierActiveStatus() throws Exception {
+        String subject = mappedAccount("ACTIVE");
+        UUID account = accountId(subject);
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try (Connection removal = dataSource.getConnection()) {
+            int pid = backend(removal);
+            try (var unlink = removal.prepareStatement("DELETE FROM account_identities WHERE account_id=?");
+                 var remove = removal.prepareStatement("DELETE FROM accounts WHERE account_id=?")) {
+                unlink.setObject(1, account);
+                remove.setObject(1, account);
+                assertEquals(1, unlink.executeUpdate());
+                assertEquals(1, remove.executeUpdate());
+                Future<?> read = worker.submit(() -> {
+                    mockMvc.perform(get("/api/v1/me").with(identity(subject)))
+                            .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("forbidden"));
+                    return null;
+                });
+                waitingBehind(pid, "FROM accounts%FOR UPDATE");
+                removal.commit();
+                read.get(10, TimeUnit.SECONDS);
+                assertEquals(0, count("SELECT count(*) FROM account_identities WHERE subject=?", subject));
+                assertEquals(0, count("SELECT count(*) FROM player_identities WHERE account_id=?", account));
+            } finally {
+                removal.rollback();
+            }
+        } finally {
+            worker.shutdownNow();
+        }
+    }
+
+    @RepeatedTest(3)
+    void authorizedWriterHoldsAccountUntilInstallationUpdateCompletes() throws Exception {
+        String subject = mappedAccount("ACTIVE");
+        UUID account = accountId(subject);
+        UUID installation = registerInstallation(subject);
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        // Hold only the installation so we can observe the real service transaction mid-write.
+        try (Connection barrier = dataSource.getConnection()) {
+            int pid = backend(barrier);
+            try (var lock = barrier.prepareStatement("SELECT 1 FROM installations WHERE account_id=? FOR UPDATE")) {
+                lock.setObject(1, account);
+                lock.executeQuery().close();
+                Future<?> writer = workers.submit(() -> {
+                    registerAndroid(subject, installation, 200);
+                    return null;
+                });
+                int writerPid = waitingBehind(pid, "UPDATE installations");
+                Future<Integer> block = workers.submit(() ->
+                        jdbc.update("UPDATE accounts SET status='BLOCKED' WHERE account_id=?", account));
+                waitingBehind(writerPid, "UPDATE accounts");
+                barrier.rollback();
+                writer.get(10, TimeUnit.SECONDS);
+                assertEquals(1, block.get(10, TimeUnit.SECONDS));
+                registerAndroid(subject, UUID.randomUUID(), 403);
+                assertEquals(List.of("ANDROID"), jdbc.queryForList(
+                        "SELECT platform FROM installations WHERE account_id=?", String.class, account));
+            } finally {
+                barrier.rollback();
+            }
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
     private UUID accountId(String subject) {
         return jdbc.queryForObject("SELECT account_id FROM account_identities WHERE issuer = ? AND subject = ?",
                 UUID.class, ISSUER, subject);
@@ -811,7 +994,7 @@ class IdentityApiIntegrationTest {
                 .andExpect(status().is(expectedStatus));
     }
 
-    private static String localSubmission(UUID playerId, int redScore) {
+    static String localSubmission(UUID playerId, int redScore) {
         return """
                 {
                   "rulesVersion":1,"coreVersion":"4.5.0","mode":"LOCAL",
