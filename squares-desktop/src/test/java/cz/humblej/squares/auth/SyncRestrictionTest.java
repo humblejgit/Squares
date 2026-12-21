@@ -1,0 +1,903 @@
+package cz.humblej.squares.auth;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import cz.humblej.identity.client.AuthenticationException;
+import cz.humblej.identity.client.HttpTransport;
+import cz.humblej.identity.client.OidcConfiguration;
+import cz.humblej.identity.client.TokenSet;
+import cz.humblej.identity.client.TokenStore;
+import cz.humblej.identity.client.OidcTokenClient;
+import cz.humblej.identity.model.InstallationInfo;
+import cz.humblej.squares.model.GameResult;
+import cz.humblej.squares.model.PlayerProfile;
+import cz.humblej.squares.model.PlayerResult;
+import cz.humblej.squares.persistence.LocalDatabase;
+import cz.humblej.squares.persistence.OutboxEvent;
+import cz.humblej.squares.persistence.SyncSummary;
+import cz.humblej.squares.persistence.SqliteGameStore;
+import cz.humblej.squares.persistence.SqlitePlayerIdentityStore;
+import cz.humblej.squares.persistence.SqliteProfileStore;
+import cz.humblej.squares.persistence.SqliteStatisticsStore;
+import cz.humblej.squares.sync.GameResultSyncService;
+import cz.humblej.squares.codec.GameResultCodec;
+import cz.humblej.squares.persistence.GameStore;
+import cz.humblej.squares.persistence.GameResultRecorder;
+import cz.humblej.squares.ui.Messages;
+import javax.swing.SwingUtilities;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.Assert.*;
+
+public class SyncRestrictionTest {
+    @Rule public TemporaryFolder folder = new TemporaryFolder();
+
+    private static final Instant NOW = Instant.parse("2026-09-10T12:00:00Z");
+    private static final Clock CLOCK = Clock.fixed(NOW, ZoneOffset.UTC);
+    private static final String[] PROBLEMS = {
+            "account-blocked", "account-deleted", "installation-revoked",
+            "installation-not-registered", "unknown", ""
+    };
+    private final ObjectMapper mapper = new ObjectMapper();
+    private final List<String> requests = new CopyOnWriteArrayList<>();
+    private final List<String> submissions = new CopyOnWriteArrayList<>();
+    private final List<UUID> games = new ArrayList<>();
+    private final UUID owner = UUID.randomUUID();
+    private volatile UUID current = owner;
+    private volatile String meBody;
+    private final List<String> submittedIds = new CopyOnWriteArrayList<>();
+    private volatile String deny;
+    private volatile String problem;
+    private volatile boolean peer;
+    private volatile int deniedStatus = 403;
+    private volatile CountDownLatch arrived;
+    private final CountDownLatch release = new CountDownLatch(1);
+    private final UUID other = UUID.randomUUID();
+    private HttpServer server;
+    private LocalDatabase db;
+    private SqliteGameStore store;
+    private SqlitePlayerIdentityStore links;
+    private InstallationInfo installation;
+    private PlayerProfile profile;
+    private Tokens tokens;
+    private OnlineAccountService account;
+    private GameResultSyncService sync;
+    private ScheduledThreadPoolExecutor executor;
+    private volatile long scheduledMillis;
+
+    @Before
+    public void start() throws Exception {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/api/v1/me", this::respond);
+        server.start();
+    }
+
+    @After
+    public void stop() {
+        if (executor != null) {
+            executor.shutdownNow();
+        }
+        server.stop(0);
+    }
+
+    private void respond(HttpExchange exchange) throws IOException {
+        String path = exchange.getRequestURI().getPath().substring("/api/v1/me".length());
+        String operation = path.isEmpty() ? "me" : path.substring(1).split("/")[0];
+        String body;
+        if ("game-submissions".equals(operation)) {
+            String id = path.substring(path.lastIndexOf('/') + 1);
+            if ("PUT".equals(exchange.getRequestMethod())) {
+                operation = "put";
+                submittedIds.add(id);
+                submissions.add(mapper.readTree(exchange.getRequestBody()).toString());
+            } else {
+                operation = "status";
+            }
+            body = "{\"gameId\":\"" + id + "\",\"submissionStatus\":\""
+                    + (peer ? "PENDING_PEER" : "ACCEPTED") + "\",\"verificationStatus\":\"UNVERIFIED\","
+                    + "\"receivedAt\":\"" + NOW + "\",\"updatedAt\":\"" + NOW + "\"}";
+        } else if ("installations".equals(operation)) {
+            body = "{\"installationId\":\"" + installation.installationId() + "\"}";
+        } else {
+            body = "{\"accountStatus\":\"ACTIVE\",\"playerId\":\"" + current + "\"}";
+        }
+        if ("me".equals(operation) && meBody != null) {
+            body = meBody;
+        }
+        requests.add(operation);
+        int status = "profile".equals(operation) ? 404 : 200;
+        if (operation.equals(deny) && (!"put".equals(operation) || submissions.size() == 2)) {
+            status = deniedStatus;
+            body = problem;
+            if (arrived != null) {
+                arrived.countDown();
+                try {
+                    if (!release.await(10, TimeUnit.SECONDS)) {
+                        throw new IOException("Timed out waiting for concurrent request");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(e);
+                }
+            }
+        }
+        if (status == 0) {
+            exchange.close();
+            return;
+        }
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        exchange.sendResponseHeaders(status, bytes.length);
+        try (java.io.OutputStream stream = exchange.getResponseBody()) {
+            stream.write(bytes);
+        }
+    }
+
+    private void setupQueue() throws Exception {
+        db = new LocalDatabase(folder.newFolder().toPath().resolve("test.db"));
+        db.initialize();
+        links = new SqlitePlayerIdentityStore(db);
+        profile = new SqliteProfileStore(db).create("Test");
+        installation = InstallationInfo.windows(links.getOrCreateInstallationId(), "4.7.1");
+        links.link(profile.id(), owner, installation.installationId());
+        tokens = new Tokens();
+        current = owner;
+        requests.clear();
+        submissions.clear();
+        submittedIds.clear();
+        games.clear();
+        reopen();
+        for (int index = 0; index < 3; index++) {
+            save(profile, index);
+        }
+    }
+
+    private void save(PlayerProfile local, int index) throws Exception {
+        Instant end = NOW.minusSeconds(100 - index);
+        UUID id = UUID.randomUUID();
+        games.add(id);
+        assertTrue(store.save(new GameResult(id, end.minusSeconds(120), end,
+                GameResult.Mode.LOCAL, GameResult.FinishReason.BOARD_FULL, 5, 5, 120, 120,
+                false, null, PlayerResult.forProfile(PlayerResult.Seat.RED, local,
+                8, 50, PlayerResult.Outcome.WIN), PlayerResult.guest(PlayerResult.Seat.BLUE,
+                "Guest", 4, 60, PlayerResult.Outcome.LOSS))));
+    }
+
+    private void reopen() throws Exception {
+        if (executor != null) {
+            executor.shutdownNow();
+        }
+        db = new LocalDatabase(db.path());
+        db.initialize();
+        store = new SqliteGameStore(db);
+        executor = new ScheduledThreadPoolExecutor(1) {
+            @Override
+            public java.util.concurrent.ScheduledFuture<?> schedule(Runnable task, long delay, TimeUnit unit) {
+                if (delay > 0) {
+                    scheduledMillis = unit.toMillis(delay);
+                }
+                return super.schedule(task, delay, unit);
+            }
+        };
+        executor.setRemoveOnCancelPolicy(true);
+        URI base = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+        OidcConfiguration configuration = new OidcConfiguration(
+                base.resolve("/issuer"), base.resolve("/api/v1"), "squares-desktop");
+        account = new OnlineAccountService(configuration, new Login(),
+                tokens, new HttpTransport(), mapper, CLOCK);
+        sync = new GameResultSyncService(account, store, installation, CLOCK, executor);
+    }
+
+    private void deny(String operation, String code) {
+        deny = operation;
+        problem = code.isEmpty() ? "" : "{\"code\":\"" + code + "\",\"detail\":\"PRIVATE_DETAIL\"}";
+    }
+
+    private AuthenticationException rejected() throws Exception {
+        try {
+            sync.synchronizeNow(true);
+            throw new AssertionError("Expected restricted access");
+        } catch (AuthenticationException e) {
+            assertEquals(403, e.httpStatus());
+            assertFalse(e.getMessage().contains("PRIVATE_DETAIL"));
+            return e;
+        }
+    }
+
+    private List<String> rows(String expression) throws Exception {
+        List<String> result = new ArrayList<>();
+        try (Connection connection = db.open(); Statement query = connection.createStatement();
+             ResultSet rs = query.executeQuery("SELECT " + expression + " FROM outbox ORDER BY created_at")) {
+            while (rs.next()) {
+                result.add(rs.getString(1));
+            }
+        }
+        return result;
+    }
+
+    private List<String> contents() throws Exception {
+        return rows("event_id || aggregate_id || payload || core_version || created_at");
+    }
+
+    private void checkRows(String... expected) throws Exception {
+        assertEquals(Arrays.asList(expected), rows("state || attempts"));
+        assertFalse(rows("last_error").toString().contains("PRIVATE_DETAIL"));
+        assertEquals(games.size(), store.countGames());
+        assertEquals(installation.installationId(), links.getOrCreateInstallationId());
+    }
+
+    @Test
+    public void everyForbiddenPreflightLeavesAllRowsUntouched() throws Exception {
+        List<String> sequence = Arrays.asList("me", "profile", "installations");
+        for (String code : PROBLEMS) {
+            for (String operation : sequence) {
+                setupQueue();
+                List<String> original = contents();
+                deny(operation, code);
+                rejected();
+                assertEquals(sequence.subList(0, sequence.indexOf(operation) + 1), requests);
+                checkRows("PENDING0", "PENDING0", "PENDING0");
+                assertEquals(original, contents());
+                assertEquals(!"account-deleted".equals(code), account.hasSession());
+                assertTrue(submissions.isEmpty());
+            }
+        }
+    }
+
+    @Test
+    public void secondSubmissionStopsBatchAndOnlyAuthorizedOwnerResumes() throws Exception {
+        for (String code : PROBLEMS) {
+            setupQueue();
+            List<String> original = contents();
+            deny("put", code);
+            rejected();
+            assertEquals(Arrays.asList("me", "profile", "installations", "put", "put"), requests);
+            checkRows("SENT1", "RETRY1", "PENDING0");
+            assertEquals(original, contents());
+            assertEquals(3L, new SqliteStatisticsStore(db).findLocalLeaderboard().get(0).games());
+            sync.synchronizeInBackground();
+            executor.submit(() -> {}).get(5, TimeUnit.SECONDS);
+            assertEquals(5, requests.size());
+            deny = null;
+            reopen();
+            if ("account-deleted".equals(code)) {
+                assertFalse(account.hasSession());
+                assertNull(tokens.value);
+                sync.synchronizeInBackground();
+                assertEquals(5, requests.size());
+            } else if ("installation-revoked".equals(code)) {
+                rejected();
+                rejected();
+                assertEquals(6, requests.size());
+                assertEquals(1, java.util.Collections.frequency(requests, "installations"));
+            } else {
+                sync.synchronizeNow(false);
+                checkRows("SENT1", "SENT2", "SENT1");
+                assertEquals(4, submissions.size());
+                assertEquals(submissions.get(1), submissions.get(2));
+                assertTrue(submissions.get(2).contains(owner.toString()));
+                assertTrue(submissions.get(2).contains("\"submittedBySeat\":\"RED\""));
+                assertEquals(original, contents());
+                assertEquals(10, requests.size());
+            }
+        }
+    }
+
+    @Test
+    public void deletedAndRevokedAccountsDoNotTransferResultsToNewLogin() throws Exception {
+        for (String code : Arrays.asList("account-deleted", "installation-revoked")) {
+            setupQueue();
+            deny("put", code);
+            rejected();
+            deny = null;
+            current = UUID.randomUUID();
+            tokens = new Tokens();
+            reopen();
+            links.unlink(profile.id());
+            links.link(profile.id(), current, installation.installationId());
+            save(profile, 4);
+            sync.synchronizeNow(false);
+            checkRows("SENT1", "RETRY1", "PENDING0", "SENT1");
+            assertEquals(3, submissions.size());
+            assertTrue(submissions.get(2).contains(current.toString()));
+            assertFalse(submissions.get(2).contains(owner.toString()));
+        }
+    }
+
+    @Test
+    public void legacyRowsRequireEvidenceOfAnExistingLink() throws Exception {
+        setupQueue();
+        try (Connection connection = db.open(); Statement sql = connection.createStatement()) {
+            sql.executeUpdate("DELETE FROM app_settings WHERE key LIKE 'outbox.owner.%'");
+            sql.executeUpdate("UPDATE profile_server_links SET linked_at=(SELECT max(created_at) FROM outbox)");
+        }
+        sync.synchronizeNow(true);
+        checkRows("PENDING0", "PENDING0", "SENT1");
+        assertEquals(1, submissions.size());
+        assertTrue(submissions.get(0).contains(owner.toString()));
+    }
+
+    @Test
+    public void recordingFromSwingCommitsBeforeReturningOffTheEventThread() throws Exception {
+        setupQueue();
+        GameResult game = GameResultCodec.decode(rows("payload").get(0));
+        AtomicBoolean saved = new AtomicBoolean();
+        GameStore recording = new GameStore() {
+            @Override public boolean save(GameResult result) {
+                saved.set(!SwingUtilities.isEventDispatchThread());
+                return true;
+            }
+            @Override public long countGames() { return 0; }
+            @Override public long countPendingOutboxEvents() { return 0; }
+        };
+        SwingUtilities.invokeAndWait(() -> {
+            new GameResultRecorder(null, recording).record(game);
+            assertTrue(saved.get());
+        });
+    }
+
+    @Test
+    public void neverLinksPreviouslyUnlinkedGamesRetroactively() throws Exception {
+        setupQueue();
+        links.unlink(profile.id());
+        save(profile, 4);
+        links.link(profile.id(), owner, installation.installationId());
+        sync.synchronizeNow(false);
+        checkRows("SENT1", "SENT1", "SENT1", "PENDING0");
+        assertEquals(3, submissions.size());
+    }
+
+    @Test
+    public void statusFailureLeavesAlreadySentRowsIntact() throws Exception {
+        setupQueue();
+        peer = true;
+        deny("status", "account-blocked");
+        rejected();
+        checkRows("SENT1", "SENT1", "SENT1");
+        assertEquals(3L, store.summary(owner).pendingPeer());
+        assertEquals(1, java.util.Collections.frequency(requests, "status"));
+        peer = false;
+        deny = null;
+        sync.synchronizeNow(true);
+        assertEquals(0L, store.summary(owner).pendingPeer());
+        assertEquals(3, submissions.size());
+    }
+
+    @Test
+    public void failedClearIsReportedAndRestartDiscardsBeforeNetworkAccess() throws Exception {
+        setupQueue();
+        tokens.fail = true;
+        deny("me", "account-deleted");
+        assertTrue(rejected().getMessage().contains(Messages.text("SYNC_CLEAR_FAILED")));
+        assertFalse(account.hasSession());
+        assertNotNull(tokens.value);
+        tokens.fail = false;
+        deny = null;
+        reopen();
+        rejected();
+        assertNull(tokens.value);
+        assertFalse(account.hasSession());
+        assertEquals(1, requests.size());
+        checkRows("PENDING0", "PENDING0", "PENDING0");
+    }
+
+    @Test
+    public void malformedProblemsDoNotSignOutOrExposeDetails() throws Exception {
+        setupQueue();
+        deny = "me";
+        for (String body : Arrays.asList("", "{", "null", "{\"detail\":\"account-deleted\"}",
+                "{\"code\":{}}", "{\"code\":\"account-deleted\"} trailing",
+                "{\"code\":\"account-deleted\",\"code\":\"account-blocked\"}")) {
+            problem = body;
+            assertEquals(SyncRestriction.FORBIDDEN, SyncRestriction.from(rejected()));
+            assertTrue(account.hasSession());
+        }
+        checkRows("PENDING0", "PENDING0", "PENDING0");
+    }
+
+    @Test
+    public void personalLeaderboardRestrictionAlsoPausesBackgroundWork() throws Exception {
+        setupQueue();
+        deny("leaderboards", "account-deleted");
+        try {
+            account.getMyCasualLeaderboardEntry();
+            fail();
+        } catch (AuthenticationException expected) {
+            assertEquals(SyncRestriction.DELETED, SyncRestriction.from(expected));
+        }
+        assertFalse(account.hasSession());
+        assertNull(tokens.value);
+        sync.synchronizeInBackground();
+        assertEquals(Arrays.asList("leaderboards"), requests);
+        checkRows("PENDING0", "PENDING0", "PENDING0");
+    }
+
+    @Test
+    public void oneTimerRechecksBlockedAccessWithoutAnotherGame() throws Exception {
+        setupQueue();
+        deny("put", "account-blocked");
+        rejected();
+        sync.synchronizeInBackground();
+        assertEquals(1, executor.getQueue().size());
+        Runnable timer = executor.getQueue().element();
+        assertTrue(executor.remove(timer));
+        deny = null;
+        timer.run();
+        executor.submit(() -> {}).get(5, TimeUnit.SECONDS);
+        checkRows("SENT1", "SENT2", "SENT1");
+        assertEquals(4, submissions.size());
+        assertTrue(executor.getQueue().isEmpty());
+    }
+
+    @Test
+    public void manualRetryCancelsObsoleteTimerAndRecoversInterruptedClaim() throws Exception {
+        setupQueue();
+        assertNotNull(store.claimNext(owner, NOW, false));
+        reopen();
+        deny("me", "account-blocked");
+        rejected();
+        checkRows("SENDING1", "PENDING0", "PENDING0");
+        Runnable stale = executor.getQueue().element();
+        deny = null;
+        sync.synchronizeNow(true);
+        stale.run();
+        executor.submit(() -> {}).get(5, TimeUnit.SECONDS);
+        checkRows("SENT2", "SENT1", "SENT1");
+        assertEquals(2, java.util.Collections.frequency(requests, "me"));
+    }
+
+    @Test
+    public void manualAndBackgroundRequestsDoNotRaceTheActiveBatch() throws Exception {
+        setupQueue();
+        deny("put", "account-blocked");
+        arrived = new CountDownLatch(1);
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            Future<AuthenticationException> manual = worker.submit(this::rejected);
+            assertTrue(arrived.await(10, TimeUnit.SECONDS));
+            sync.synchronizeInBackground();
+            sync.synchronizeInBackground();
+            release.countDown();
+            assertEquals(403, manual.get(10, TimeUnit.SECONDS).httpStatus());
+            executor.submit(() -> {}).get(10, TimeUnit.SECONDS);
+            assertEquals(5, requests.size());
+            checkRows("SENT1", "RETRY1", "PENDING0");
+            assertEquals(1, executor.getQueue().size());
+        } finally {
+            release.countDown();
+            worker.shutdownNow();
+        }
+    }
+
+    @Test
+    public void lateDeletionCannotClearTheNextLogin() throws Exception {
+        setupQueue();
+        deny("leaderboards", "account-deleted");
+        arrived = new CountDownLatch(1);
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        CountDownLatch started = new CountDownLatch(1);
+        try {
+            Future<Integer> old = workers.submit(() -> {
+                try {
+                    account.getMyCasualLeaderboardEntry();
+                    return 200;
+                } catch (AuthenticationException e) {
+                    return e.httpStatus();
+                }
+            });
+            assertTrue(arrived.await(10, TimeUnit.SECONDS));
+            Future<OnlineAccount> login = workers.submit(() -> {
+                started.countDown();
+                return account.login();
+            });
+            assertTrue(started.await(10, TimeUnit.SECONDS));
+            release.countDown();
+            assertEquals(Integer.valueOf(403), old.get(10, TimeUnit.SECONDS));
+            OnlineAccount next = login.get(10, TimeUnit.SECONDS);
+            assertEquals(other, next.playerId());
+            assertTrue(account.hasSession());
+            assertNotNull(tokens.value);
+            sync.synchronizeVerified(next);
+            assertTrue(submissions.isEmpty());
+            checkRows("PENDING0", "PENDING0", "PENDING0");
+        } finally {
+            release.countDown();
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    public void networkFailureAndTemporaryHttpErrorsDeferOnlyTheAffectedRow() throws Exception {
+        for (int status : new int[]{408, 429, 503, 0}) {
+            setupQueue();
+            deny("put", "account-deleted");
+            deniedStatus = status;
+            try {
+                sync.synchronizeNow(false);
+                fail();
+            } catch (AuthenticationException e) {
+                assertEquals(status, e.httpStatus());
+            }
+            assertTrue(account.hasSession());
+            assertNull(account.restriction());
+            checkRows("SENT1", "RETRY1", "PENDING0");
+            assertEquals(NOW.plusSeconds(60), store.summary(owner).nextRetry());
+            deny = null;
+            sync.synchronizeNow(false);
+            checkRows("SENT1", "RETRY1", "SENT1");
+            sync.synchronizeNow(true);
+            checkRows("SENT1", "SENT2", "SENT1");
+        }
+    }
+
+    @Test
+    public void conflictStaysDeadAndDoesNotStopLaterGames() throws Exception {
+        setupQueue();
+        deny("put", "submission-payload-conflict");
+        deniedStatus = 409;
+        sync.synchronizeNow(false);
+        reopen();
+        sync.synchronizeNow(true);
+        checkRows("SENT1", "DEAD1", "SENT1");
+        assertEquals(3, submissions.size());
+    }
+
+    private PlayerProfile legacyGame(UUID blueOwner, UUID previous, String state) throws Exception {
+        setupQueue();
+        PlayerProfile blue = new SqliteProfileStore(db).create("Second");
+        links.link(blue.id(), blueOwner, installation.installationId());
+        UUID id = UUID.randomUUID();
+        games.add(id);
+        Instant end = NOW.minusSeconds(200);
+        assertTrue(store.save(new GameResult(id, end.minusSeconds(120), end,
+                GameResult.Mode.LOCAL, GameResult.FinishReason.BOARD_FULL, 5, 5, 120, 120,
+                false, null, PlayerResult.forProfile(PlayerResult.Seat.RED, profile,
+                8, 50, PlayerResult.Outcome.WIN), PlayerResult.forProfile(PlayerResult.Seat.BLUE,
+                blue, 4, 60, PlayerResult.Outcome.LOSS))));
+        try (Connection c = db.open(); Statement sql = c.createStatement()) {
+            sql.executeUpdate("UPDATE profile_server_links SET linked_at=1");
+            if (previous != null) {
+                OutboxEvent event = store.claimNext(previous, NOW, false);
+                assertEquals(id, event.eventId());
+                assertEquals(previous.equals(blueOwner) ? PlayerResult.Seat.BLUE : PlayerResult.Seat.RED,
+                        event.submittedBySeat());
+                sql.executeUpdate("UPDATE outbox SET state='" + state + "', core_version='4.7.0', "
+                        + "submission_status='PENDING_PEER' WHERE event_id='" + id + "'");
+            }
+            // A 4.7.0 installation retained the attempt but never stored the submitting seat.
+            sql.executeUpdate("DELETE FROM app_settings WHERE key='outbox.owner." + id + "'");
+        }
+        return blue;
+    }
+
+    private void checkLegacyOrder(UUID previous, UUID next) throws Exception {
+        legacyGame(other, previous, "RETRY");
+        String original = contents().get(0);
+        current = next;
+        reopen();
+        sync.synchronizeNow(true);
+        assertFalse("Ambiguous game submitted by " + (next.equals(owner) ? "RED" : "BLUE"),
+                submittedIds.contains(games.get(3).toString()));
+        assertEquals(original, contents().get(0));
+        assertEquals("RETRY1", rows("state || attempts").get(0));
+        assertEquals(next.equals(owner) ? 3 : 0, submissions.size());
+        assertTrue(executor.getQueue().isEmpty());
+    }
+
+    @Test
+    public void legacyRedAttemptCannotMoveToBlue() throws Exception {
+        checkLegacyOrder(owner, other);
+    }
+
+    @Test
+    public void legacyBlueAttemptCannotMoveToRed() throws Exception {
+        checkLegacyOrder(other, owner);
+    }
+
+    @Test
+    public void disputesSurviveRecoveryUnlinkAndReopenWithoutPolling() throws Exception {
+        for (String state : Arrays.asList("RETRY", "SENDING", "SENT", "PENDING")) {
+            legacyGame(other, owner, state);
+            String original = contents().get(0);
+            store.recoverInterruptedSync();
+            store.recoverInterruptedSync(other);
+            assertEquals(3, store.summary(owner).pending());
+            SyncSummary summary = store.summary(other);
+            assertTrue(summary.needsReview());
+            assertEquals(0, summary.pending() + summary.sending() + summary.sent() + summary.pendingPeer());
+            assertNull(summary.nextRetry());
+            assertTrue(store.findPendingPeerSubmissions(owner, 25).isEmpty());
+            assertTrue(store.findPendingPeerSubmissions(other, 25).isEmpty());
+            links.unlink(profile.id());
+            assertNull(store.claimNext(other, NOW, true));
+            links.link(profile.id(), UUID.randomUUID(), installation.installationId());
+            current = other;
+            reopen();
+            assertTrue(sync.synchronizeNow(true).needsReview());
+            assertEquals(Arrays.asList("me", "profile", "installations"), requests);
+            assertEquals(original, contents().get(0));
+            checkRows(state + "1", "PENDING0", "PENDING0", "PENDING0");
+            assertTrue(executor.getQueue().isEmpty());
+        }
+    }
+
+    @Test
+    public void soleLegacySenderCanResumeWithOriginalBuildAndSeat() throws Exception {
+        setupQueue();
+        UUID id = games.get(0);
+        try (Connection c = db.open(); Statement sql = c.createStatement()) {
+            sql.executeUpdate("UPDATE profile_server_links SET linked_at=1");
+            sql.executeUpdate("UPDATE outbox SET state='SENDING', attempts=1, core_version='4.7.0' "
+                    + "WHERE event_id='" + id + "'");
+            sql.executeUpdate("DELETE FROM app_settings WHERE key='outbox.owner." + id + "'");
+        }
+        String original = contents().get(0);
+        reopen();
+        assertFalse(sync.synchronizeNow(true).needsReview());
+        checkRows("SENT2", "SENT1", "SENT1");
+        assertEquals(original, contents().get(0));
+        assertEquals(id.toString(), submittedIds.get(0));
+        assertTrue(submissions.get(0).contains(owner.toString()));
+        assertTrue(submissions.get(0).contains("\"submittedBySeat\":\"RED\""));
+        assertTrue(submissions.get(0).contains("\"coreVersion\":\"4.7.0\""));
+    }
+
+    @Test
+    public void twoSeatsOfOneAccountStillRequireReview() throws Exception {
+        legacyGame(owner, owner, "RETRY");
+        assertTrue(sync.synchronizeNow(true).needsReview());
+        checkRows("RETRY1", "SENT1", "SENT1", "SENT1");
+    }
+
+    @Test
+    public void unattemptedLegacyGamePinsFirstSenderAcrossRestart() throws Exception {
+        legacyGame(other, null, "PENDING");
+        OutboxEvent first = store.claimNext(other, NOW, true);
+        assertEquals(games.get(3), first.eventId());
+        assertEquals(first.eventId(), GameResultCodec.decode(first.payload()).gameId());
+        assertEquals(PlayerResult.Seat.BLUE, first.submittedBySeat());
+        assertEquals(1, first.attempts());
+        store.markRetry(first.eventId(), "temporary", NOW);
+        reopen();
+        sync.synchronizeNow(true);
+        assertFalse(submittedIds.contains(first.eventId().toString()));
+        OutboxEvent retry = store.claimNext(other, NOW, true);
+        assertEquals(first.eventId(), retry.eventId());
+        assertEquals(first.payload(), retry.payload());
+        assertEquals(first.coreVersion(), retry.coreVersion());
+        assertEquals(first.submittedBySeat(), retry.submittedBySeat());
+        assertEquals(2, retry.attempts());
+    }
+
+    @Test
+    public void malformedSuccessNeverDeletesOrStartsBatch() throws Exception {
+        setupQueue();
+        String deleted = statusBody("DELETED");
+        for (String body : Arrays.asList("{", "null", "{\"detail\":\"DELETED\"}",
+                statusBody("active"), statusBody("UNKNOWN"), deleted.replace("\"DELETED\"", "null"),
+                deleted.replace("\"DELETED\"", "{}"), deleted.replace(owner.toString(), "bad"),
+                deleted + " {}", deleted.replace("{", "{\"accountStatus\":\"ACTIVE\","))) {
+            meBody = body;
+            requests.clear();
+            try {
+                sync.synchronizeNow(true);
+                fail();
+            } catch (AuthenticationException expected) {
+                assertEquals(200, expected.httpStatus());
+                assertNull(SyncRestriction.from(expected));
+            }
+            assertEquals(SyncRestriction.INVALID_ACCOUNT, account.restriction());
+            assertTrue(account.hasSession());
+            assertNotNull(tokens.value);
+            assertEquals(Arrays.asList("me"), requests);
+            assertTrue(executor.getQueue().isEmpty());
+        }
+        checkRows("PENDING0", "PENDING0", "PENDING0");
+        meBody = null;
+        sync.synchronizeNow(true);
+        checkRows("SENT1", "SENT1", "SENT1");
+    }
+
+    private String statusBody(String status) {
+        return "{\"accountStatus\":\"" + status + "\",\"playerId\":\"" + current + "\"}";
+    }
+
+    private void restrictedSuccess(String status, SyncRestriction expected) throws Exception {
+        setupQueue();
+        meBody = statusBody(status);
+        try {
+            sync.synchronizeNow(false);
+        } catch (AuthenticationException e) {
+            assertEquals(200, e.httpStatus());
+        }
+        assertEquals(Arrays.asList("me"), requests);
+        assertEquals(expected, account.restriction());
+        assertEquals(expected != SyncRestriction.DELETED, account.hasSession());
+        checkRows("PENDING0", "PENDING0", "PENDING0");
+    }
+
+    @Test
+    public void legacyBlockedStopsBeforeProfileAndRecovers() throws Exception {
+        restrictedSuccess("BLOCKED", SyncRestriction.BLOCKED);
+        assertEquals(300000L, scheduledMillis);
+        assertEquals(1, executor.getQueue().size());
+        reopen();
+        try {
+            sync.synchronizeNow(false);
+            fail();
+        } catch (AuthenticationException expected) {
+            assertEquals(200, expected.httpStatus());
+        }
+        meBody = null;
+        fireTimer();
+        checkRows("SENT1", "SENT1", "SENT1");
+    }
+
+    @Test
+    public void legacyDeletedClearsSessionBeforeProfile() throws Exception {
+        restrictedSuccess("DELETED", SyncRestriction.DELETED);
+        assertNull(tokens.value);
+        reopen();
+        assertFalse(account.hasSession());
+        meBody = null;
+        sync.synchronizeVerified(account.login());
+        assertTrue(submissions.isEmpty());
+    }
+
+    private void fireTimer() throws Exception {
+        assertEquals(1, executor.getQueue().size());
+        Runnable timer = executor.getQueue().element();
+        assertTrue(executor.remove(timer));
+        timer.run();
+        executor.submit(() -> {}).get(10, TimeUnit.SECONDS);
+    }
+
+    private void retryRegistration(String code, boolean switchOwner) throws Exception {
+        setupQueue();
+        PlayerProfile second = new SqliteProfileStore(db).create("Second");
+        links.link(second.id(), other, installation.installationId());
+        save(second, 4);
+        deny("installations", code);
+        rejected();
+        deny = null;
+        if (switchOwner && account.hasSession()) {
+            account.logout();
+        }
+        OnlineAccount checked = switchOwner ? account.login() : account.getMe();
+        deny("installations", "temporary");
+        deniedStatus = 503;
+        try {
+            sync.synchronizeVerified(checked);
+            fail();
+        } catch (AuthenticationException expected) {
+            assertEquals(503, expected.httpStatus());
+        }
+        deny = null;
+        assertEquals(60000L, scheduledMillis);
+        fireTimer();
+        assertEquals(3, java.util.Collections.frequency(requests, "installations"));
+        assertTrue(executor.getQueue().isEmpty());
+        if (switchOwner) {
+            checkRows("PENDING0", "PENDING0", "PENDING0", "SENT1");
+            assertEquals(Arrays.asList(games.get(3).toString()), submittedIds);
+            assertTrue(submissions.get(0).contains(other.toString()));
+        } else {
+            checkRows("SENT1", "SENT1", "SENT1", "PENDING0");
+        }
+    }
+
+    @Test
+    public void retryAfterRevokedOwnerSwitch() throws Exception {
+        retryRegistration("installation-revoked", true);
+        sync.synchronizeNow(true);
+        assertEquals(1, submissions.size());
+        current = owner;
+        tokens = new Tokens();
+        reopen();
+        requests.clear();
+        rejected();
+        assertEquals(Arrays.asList("me"), requests);
+        assertEquals(SyncRestriction.REVOKED, account.restriction());
+    }
+
+    @Test
+    public void retryAfterDeletedOwnerSwitch() throws Exception {
+        retryRegistration("account-deleted", true);
+    }
+
+    @Test
+    public void retryAfterUnknownForbiddenAndManualCheck() throws Exception {
+        retryRegistration("unknown", false);
+    }
+
+    @Test
+    public void oldBlockedTimerAndConcurrentTriggerCannotDuplicateRetry() throws Exception {
+        setupQueue();
+        deny("me", "account-blocked");
+        rejected();
+        Runnable old = executor.getQueue().element();
+        account.logout();
+        assertTrue(((Future<?>) old).isCancelled());
+        deny = null;
+        OnlineAccount checked = account.login();
+        deny("installations", "temporary");
+        deniedStatus = 503;
+        arrived = new CountDownLatch(1);
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            Future<Integer> manual = worker.submit(() -> {
+                try {
+                    sync.synchronizeVerified(checked);
+                    return 0;
+                } catch (AuthenticationException e) {
+                    return e.httpStatus();
+                }
+            });
+            assertTrue(arrived.await(10, TimeUnit.SECONDS));
+            sync.synchronizeInBackground();
+            release.countDown();
+            assertEquals(503, manual.get(10, TimeUnit.SECONDS).intValue());
+            old.run();
+            executor.submit(() -> {}).get(10, TimeUnit.SECONDS);
+            assertEquals(1, java.util.Collections.frequency(requests, "installations"));
+            deny = null;
+            fireTimer();
+            assertEquals(2, java.util.Collections.frequency(requests, "installations"));
+            assertTrue(executor.getQueue().isEmpty());
+            checkRows("PENDING0", "PENDING0", "PENDING0");
+        } finally {
+            release.countDown();
+            worker.shutdownNow();
+        }
+    }
+
+    private final class Login implements OidcTokenClient {
+        @Override public TokenSet login() {
+            current = other;
+            return new TokenSet(UUID.randomUUID().toString(), null, null, NOW.plusSeconds(900));
+        }
+        @Override public TokenSet refresh(TokenSet current) { throw new AssertionError(); }
+        @Override public void revoke(TokenSet tokens) { }
+    }
+
+    private static final class Tokens implements TokenStore {
+        private TokenSet value = new TokenSet(UUID.randomUUID().toString(), null, null, NOW.plusSeconds(900));
+        private boolean fail;
+
+        @Override public TokenSet load() { return value; }
+        @Override public void save(TokenSet tokens) { value = tokens; }
+        @Override public void clear() throws IOException {
+            if (fail) {
+                throw new IOException("PRIVATE_DETAIL");
+            }
+            value = null;
+        }
+    }
+}

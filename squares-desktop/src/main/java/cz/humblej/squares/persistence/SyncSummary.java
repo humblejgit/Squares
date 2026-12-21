@@ -3,6 +3,7 @@ package cz.humblej.squares.persistence;
 import java.time.Instant;
 
 public final class SyncSummary {
+    private final boolean needsReview;
     private final Instant nextRetry;
     private final long pending;
     private final long sending;
@@ -23,6 +24,12 @@ public final class SyncSummary {
 
     public SyncSummary(long pending, long sending, long sent, long failed,
                        long pendingPeer, long matched, long conflicted, Instant nextRetry) {
+        this(pending, sending, sent, failed, pendingPeer, matched, conflicted, nextRetry, false);
+    }
+
+    SyncSummary(long pending, long sending, long sent, long failed,
+                long pendingPeer, long matched, long conflicted, Instant nextRetry, boolean needsReview) {
+        this.needsReview = needsReview;
         this.nextRetry = nextRetry;
         this.pending = pending;
         this.sending = sending;
@@ -33,6 +40,7 @@ public final class SyncSummary {
         this.conflicted = conflicted;
     }
 
+    public boolean needsReview() { return needsReview; }
     public Instant nextRetry() { return nextRetry; }
     public long pending() { return pending; }
     public long sending() { return sending; }

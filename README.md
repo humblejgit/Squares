@@ -20,6 +20,49 @@ Pri prvnim spusteni klient automaticky prevede SQLite databazi na schema 4. Pred
 s databazi `squares.db`, protoze starsi klient nove schema neotevre.
 Oba hraci v LAN musi mit stejny build.
 
+## Pozastavení synchronizace ve verzi 4.7.1
+
+Při odmítnutí osobního požadavku s HTTP 403 zůstávají hry, místní statistiky
+a historie v počítači. Rozpracované podání se vrátí do RETRY. Dávka skončí,
+další čekající položky a už odeslané výsledky se nemění. Veřejný žebříček
+zůstává dostupný i při odmítnutí osobního umístění.
+
+- Při blokaci zůstává přihlášení aktivní. Klient znovu zkontroluje přístup
+  za pět minut nebo při ruční kontrole v dialogu online účtu.
+- Po oznámení odstranění účtu se klient odhlásí. Pokud vymazání uloženého
+  přihlášení selže, klient zobrazí varování a při příštím použití se pokusí
+  relaci odstranit před prvním osobním požadavkem.
+- Odvolání zastaví registraci a podání pro daného hráče a instalaci i po
+  restartu. Klient nemění společné ID instalace. Neznámá instalace a jiné
+  odpovědi 403 čekají na další výslovnou kontrolu nebo nový start klienta.
+- Při změně přihlášení se výsledky nepřevádějí na jiného hráče. Nové hry
+  bez propojeného hráče zůstávají místní i po pozdějším propojení profilu.
+
+Starší server může při kontrole účtu vrátit HTTP 200 a stav BLOCKED nebo
+DELETED. Klient v tom případě postupuje stejně jako při odpovídajícím
+odmítnutí přístupu. Jen platná odpověď se stavem ACTIVE umožní pokračovat
+k profilu a registraci. Při chybějícím či nečitelném stavu zůstává přihlášení
+uložené. Po změně účtu se ruší časovače předchozí relace. Dočasnou chybu
+registrace nového účtu klient zkusí napravit automaticky, poprvé za minutu.
+
+Schéma SQLite zůstává ve verzi 4. Klient v app_settings uchovává u každé
+nové hry hráče a sedadla propojená při uložení. První převzetí zafixuje
+jednu dvojici pro opakovaná podání. U starších dat bez záznamu vlastníka
+lze použít jen současnou vazbu vzniklou nejpozději při dokončení hry.
+Při pozdějším propojení zůstane taková položka v databázi bez odeslání.
+Původní vazby ani přesný čas ze starých dat nelze vždy spolehlivě obnovit.
+Pokud se starší výsledek už mohl odesílat a v úvahu připadají dvě sedadla,
+klient jej ponechá v historii i ve frontě a upozorní na něj v dialogu účtu.
+Platí to i pro dvě sedadla stejného hráče. Klient takový výsledek neodesílá
+ani nezjišťuje jeho stav na serveru. Při odpojení profilu si uloží příznak
+review, aby druhé sedadlo nepřevzalo výsledek. Ruční přidělení není dostupné.
+Ostatní hry se synchronizují dál. Klient automaticky neobnovuje položky DEAD.
+
+Verze serveru 4.7.0 neposkytuje historii blokací. Samotné 403 neurčuje,
+které hry během blokace vznikly. Rozlišení jednotlivých her před přenosem
+a při přijetí vyžaduje navazující serverovou podporu. Starší klient 4.7.0
+může při 403 během podání výsledek trvale vyřadit ze synchronizace.
+
 ## Diagnostika od verze 4.6.2
 
 Klient zapisuje diagnostiku do `%LOCALAPPDATA%\Squares\logs` ve Windows

@@ -1,5 +1,6 @@
 package cz.humblej.squares.auth;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -9,11 +10,15 @@ import cz.humblej.identity.client.AuthenticatedSession;
 import cz.humblej.identity.client.AuthenticationException;
 import cz.humblej.identity.client.HttpTransport;
 import cz.humblej.identity.client.OidcConfiguration;
+import cz.humblej.identity.client.OidcTokenClient;
 import cz.humblej.identity.client.TokenStore;
 import cz.humblej.identity.desktop.DpapiTokenStore;
 import cz.humblej.identity.desktop.OidcClient;
 import cz.humblej.identity.model.InstallationInfo;
 import cz.humblej.squares.app.AppPaths;
+import cz.humblej.squares.persistence.StorageException;
+import cz.humblej.squares.persistence.SyncAccessStore;
+import cz.humblej.squares.ui.Messages;
 import cz.humblej.squares.model.GameResult;
 import cz.humblej.squares.model.PlayerResult;
 
@@ -31,10 +36,121 @@ import java.util.UUID;
 public final class OnlineAccountService {
     private final AuthenticatedSession session;
     private final ObjectMapper mapper;
+    private SyncAccessStore access;
+    private UUID installationId;
+    private UUID playerId;
+    private boolean checkedSession;
+    private boolean verified;
+    private volatile SyncRestriction restriction;
+    private volatile boolean clearFailed;
+    private Runnable onRestriction = () -> { };
+
+    private Runnable onSessionChange = () -> { };
+
+    public void configureSync(SyncAccessStore access, UUID installationId, Runnable onRestriction,
+                              Runnable onSessionChange) {
+        this.onSessionChange = onSessionChange;
+        this.access = access;
+        this.installationId = installationId;
+        this.onRestriction = onRestriction;
+    }
+
+    public SyncRestriction restriction() {
+        return restriction;
+    }
+
+    public String restrictionMessage() {
+        SyncRestriction current = restriction;
+        if (current == null) {
+            return null;
+        }
+        return current.message() + (clearFailed ? " " + Messages.text("SYNC_CLEAR_FAILED") : "");
+    }
+
+    private interface Request {
+        HttpTransport.Response send() throws AuthenticationException;
+    }
+
+    // Personal operations, including their responses, are serialized with login/logout.
+    // Public reads never change the session or the queue.
+    private HttpTransport.Response personal(Request request) throws AuthenticationException {
+        try {
+            if (!checkedSession && access != null && access.discardSession()) {
+                forgetDeletedAccount();
+                throw SyncRestriction.DELETED.failure();
+            }
+            checkedSession = true;
+        } catch (StorageException e) {
+            throw new AuthenticationException(Messages.SYNC_STATE_LOAD_FAILED, e);
+        }
+        try {
+            return request.send();
+        } catch (AuthenticationException failure) {
+            SyncRestriction reason = SyncRestriction.from(failure);
+            if (reason == null) {
+                throw failure;
+            }
+            verified = false;
+            restriction = reason;
+            if (reason == SyncRestriction.DELETED) {
+                forgetDeletedAccount();
+            } else if (reason == SyncRestriction.REVOKED && access != null) {
+                try {
+                    access.revoke(playerId, installationId);
+                } catch (StorageException e) {
+                    onRestriction.run();
+                    throw new AuthenticationException(Messages.SYNC_STATE_SAVE_FAILED, e, false,
+                            403, failure.problemCode());
+                }
+            }
+            onRestriction.run();
+            throw new AuthenticationException(restrictionMessage(), null, false, 403, failure.problemCode());
+        }
+    }
+
+    private AuthenticationException accountDenied(SyncRestriction reason, int httpStatus) {
+        restriction = reason;
+        if (reason == SyncRestriction.DELETED) {
+            forgetDeletedAccount();
+        }
+        onRestriction.run();
+        return new AuthenticationException(restrictionMessage(), null, false, httpStatus, null);
+    }
+
+    private void forgetDeletedAccount() {
+        restriction = SyncRestriction.DELETED;
+        verified = false;
+        playerId = null;
+        clearFailed = !session.discard();
+        onSessionChange.run();
+        if (access != null) {
+            try {
+                access.setDiscardSession(clearFailed);
+            } catch (StorageException e) {
+                clearFailed = true;
+            }
+        }
+    }
+
+    public synchronized void requireOwner(UUID expected) throws AuthenticationException {
+        if (restriction != null) {
+            throw restriction.failure();
+        }
+        checkPlayer(expected);
+    }
+
+    public synchronized void checkPlayer(UUID expected) throws AuthenticationException {
+        if (!verified && restriction != null) {
+            throw restriction.failure();
+        }
+        if (!verified || expected == null || !expected.equals(playerId) || !hasSession()) {
+            throw new AuthenticationException(Messages.ONLINE_SESSION_EXPIRED, null, true);
+        }
+    }
 
     OnlineAccountService(
             OidcConfiguration configuration,
-            OidcClient oidcClient,
+            OidcTokenClient oidcClient,
             TokenStore tokenStore,
             HttpTransport transport,
             ObjectMapper mapper,
@@ -72,20 +188,88 @@ public final class OnlineAccountService {
         return session.consumeRestorationWarning();
     }
 
-    public OnlineAccount login() throws AuthenticationException {
+    public synchronized OnlineAccount login() throws AuthenticationException {
         session.login();
+        onSessionChange.run();
+        verified = false;
+        playerId = null;
+        restriction = null;
+        clearFailed = false;
+        checkedSession = true;
+        if (access != null) {
+            try {
+                access.setDiscardSession(false);
+                access.clearUnresolvedRevocation(installationId);
+            } catch (StorageException e) {
+                session.discard();
+                throw new AuthenticationException(Messages.SYNC_STATE_SAVE_FAILED, e);
+            }
+        }
         return getMe();
     }
 
-    public OnlineAccount getMe() throws AuthenticationException {
-        HttpTransport.Response response = session.get("/me");
-        HttpTransport.Response profileResponse = session.get("/me/profile", true);
+    public synchronized OnlineAccount getMe() throws AuthenticationException {
+        verified = false;
+        HttpTransport.Response response = personal(() -> session.get("/me"));
+        String status;
+        UUID returned;
+        try {
+            JsonNode json = mapper.reader()
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+                    .readTree(response.body());
+            status = json == null ? null : json.path("accountStatus").textValue();
+            String id = json == null ? null : json.path("playerId").textValue();
+            if (response.status() != 200 || id == null || id.length() != 36) {
+                throw new IllegalArgumentException("Invalid account response");
+            }
+            returned = UUID.fromString(id);
+            if (!returned.toString().equalsIgnoreCase(id)) {
+                throw new IllegalArgumentException("Invalid player ID");
+            }
+        } catch (IOException | IllegalArgumentException e) {
+            throw accountDenied(SyncRestriction.INVALID_ACCOUNT, response.status());
+        }
+        // 4.7.0 reports restrictions in a successful /me response. Never treat
+        // malformed data, localized text or an unexpected identity as deletion.
+        if (playerId != null && !playerId.equals(returned)) {
+            throw accountDenied(SyncRestriction.INVALID_ACCOUNT, response.status());
+        }
+        if (!"ACTIVE".equals(status) && !"BLOCKED".equals(status) && !"DELETED".equals(status)) {
+            throw accountDenied(SyncRestriction.INVALID_ACCOUNT, response.status());
+        }
+        playerId = returned;
+        if (!"ACTIVE".equals(status)) {
+            SyncRestriction reason = "BLOCKED".equals(status) ? SyncRestriction.BLOCKED
+                    : SyncRestriction.DELETED;
+            throw accountDenied(reason, response.status());
+        }
+        if (access != null) {
+            try {
+                if (access.revoked(null, installationId)) {
+                    access.revoke(playerId, installationId);
+                    access.clearUnresolvedRevocation(installationId);
+                }
+                if (access.revoked(playerId, installationId)) {
+                    restriction = SyncRestriction.REVOKED;
+                    onRestriction.run();
+                    throw restriction.failure();
+                }
+            } catch (StorageException e) {
+                throw new AuthenticationException(Messages.SYNC_STATE_LOAD_FAILED, e);
+            }
+        }
+        HttpTransport.Response profileResponse = personal(() -> session.get("/me/profile", true));
         OnlinePlayer player = profileResponse.status() == 404
                 ? null : parsePlayer(profileResponse.body());
-        return parseAccount(response, player);
+        if (player != null && !playerId.toString().equalsIgnoreCase(player.playerId())) {
+            throw new AuthenticationException(Messages.ONLINE_SESSION_EXPIRED, null, true);
+        }
+        verified = true;
+        return new OnlineAccount(status, playerId, player == null, player);
     }
 
-    public OnlinePlayer putProfile(String handle, String displayName)
+    public synchronized OnlinePlayer putProfile(String handle, String displayName)
             throws AuthenticationException {
         if (handle == null || !handle.matches("^[a-z0-9][a-z0-9_-]{2,23}$")) {
             throw new AuthenticationException(
@@ -108,10 +292,10 @@ public final class OnlineAccountService {
                     "Profil se nepodařilo připravit k odeslání.", exception);
         }
 
-        return parsePlayer(session.putJson("/me/profile", body).body());
+        return parsePlayer(personal(() -> session.putJson("/me/profile", body)).body());
     }
 
-    public void registerInstallation(InstallationInfo installation)
+    public synchronized void registerInstallation(InstallationInfo installation)
             throws AuthenticationException {
         String body;
         try {
@@ -126,21 +310,25 @@ public final class OnlineAccountService {
                     "Registraci instalace se nepodařilo připravit.", exception);
         }
 
-        HttpTransport.Response response = session.putJson(
-                "/me/installations/" + installation.installationId(), body);
+        if (access != null) {
+            checkPlayer(playerId);
+        }
+        HttpTransport.Response response = personal(() -> session.putJson(
+                "/me/installations/" + installation.installationId(), body));
         try {
             JsonNode json = mapper.readTree(response.body());
             UUID returned = UUID.fromString(requiredTextUnchecked(json, "installationId"));
             if (!installation.installationId().equals(returned)) {
                 throw new IllegalArgumentException("Installation ID mismatch");
             }
+            restriction = null;
         } catch (IOException | IllegalArgumentException exception) {
             throw new AuthenticationException(
                     "Squares server vrátil neplatnou registraci instalace.", exception);
         }
     }
 
-    public GameSubmissionStatus submitGame(
+    public synchronized GameSubmissionStatus submitGame(
             GameResult game, PlayerResult.Seat submittedBySeat,
             UUID playerId, UUID installationId, String coreVersion) throws AuthenticationException {
         PlayerResult submitter = submittedBySeat == PlayerResult.Seat.RED
@@ -170,17 +358,20 @@ public final class OnlineAccountService {
         addPlayer(players, game.redPlayer(), submittedBySeat, playerId);
         addPlayer(players, game.bluePlayer(), submittedBySeat, playerId);
 
-        HttpTransport.Response response = session.putJson(
+        if (access != null) {
+            requireOwner(playerId);
+        }
+        HttpTransport.Response response = personal(() -> session.putJson(
                 "/me/game-submissions/" + game.gameId(), body.toString(),
                 Collections.singletonMap(
-                        "X-Squares-Installation-Id", installationId.toString()));
+                        "X-Squares-Installation-Id", installationId.toString())));
         return parseSubmissionStatus(response.body(), game.gameId());
     }
 
-    public GameSubmissionStatus getGameSubmission(UUID gameId)
+    public synchronized GameSubmissionStatus getGameSubmission(UUID gameId)
             throws AuthenticationException {
         return parseSubmissionStatus(
-                session.get("/me/game-submissions/" + gameId).body(), gameId);
+                personal(() -> session.get("/me/game-submissions/" + gameId)).body(), gameId);
     }
 
     public LeaderboardPage getCasualLeaderboard(int limit, String cursor)
@@ -195,31 +386,19 @@ public final class OnlineAccountService {
         return parseLeaderboardPage(session.getPublic(path).body());
     }
 
-    public LeaderboardEntry getMyCasualLeaderboardEntry()
+    public synchronized LeaderboardEntry getMyCasualLeaderboardEntry()
             throws AuthenticationException {
-        HttpTransport.Response response = session.get(
-                "/me/leaderboards/casual", true);
+        HttpTransport.Response response = personal(() -> session.get(
+                "/me/leaderboards/casual", true));
         return response.status() == 404 ? null : parseLeaderboardEntry(response.body());
     }
 
-    public void logout() {
+    public synchronized void logout() {
         session.logout();
-    }
-
-    private OnlineAccount parseAccount(
-            HttpTransport.Response response, OnlinePlayer player)
-            throws AuthenticationException {
-        try {
-            JsonNode json = mapper.readTree(response.body());
-            return new OnlineAccount(
-                    requiredText(json, "accountStatus"),
-                    UUID.fromString(requiredText(json, "playerId")),
-                    player == null,
-                    player);
-        } catch (IOException | IllegalArgumentException exception) {
-            throw new AuthenticationException(
-                    "Squares server vrátil neplatná data účtu.", exception);
-        }
+        onSessionChange.run();
+        verified = false;
+        playerId = null;
+        restriction = null;
     }
 
     private OnlinePlayer parsePlayer(byte[] body) throws AuthenticationException {
@@ -327,16 +506,6 @@ public final class OnlineAccountService {
                 json.path("revision").asLong());
     }
 
-    private static String requiredText(JsonNode json, String field)
-            throws AuthenticationException {
-        String value = text(json, field);
-        if (value == null || value.trim().isEmpty()) {
-            throw new AuthenticationException(
-                    "Odpověď serveru neobsahuje pole " + field + ".");
-        }
-        return value;
-    }
-
     private static String requiredTextUnchecked(JsonNode json, String field) {
         String value = text(json, field);
         if (value == null || value.trim().isEmpty()) {
@@ -366,7 +535,7 @@ public final class OnlineAccountService {
     }
 
     private static String text(JsonNode json, String field) {
-        JsonNode value = json.get(field);
+        JsonNode value = json == null ? null : json.get(field);
         return value == null || value.isNull() ? null : value.asText();
     }
 

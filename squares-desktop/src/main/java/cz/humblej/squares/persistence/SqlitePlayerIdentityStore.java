@@ -119,8 +119,16 @@ public final class SqlitePlayerIdentityStore implements PlayerIdentityStore {
         try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(
                      "DELETE FROM profile_server_links WHERE local_profile_id=?")) {
-            statement.setString(1, localProfileId.toString());
-            statement.executeUpdate();
+            connection.setAutoCommit(false);
+            try {
+                SqliteGameStore.preserveDisputes(connection, localProfileId);
+                statement.setString(1, localProfileId.toString());
+                statement.executeUpdate();
+                connection.commit();
+            } catch (SQLException failure) {
+                connection.rollback();
+                throw failure;
+            }
         } catch (SQLException exception) {
             throw new StorageException(Messages.PROFILE_UNLINK_FAILED, exception);
         }

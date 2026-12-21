@@ -129,7 +129,7 @@ public class GameResultSyncServiceTest {
         }
 
         assertEquals(event.eventId(), store.retriedEventId);
-        assertEquals("server offline", store.retryError);
+        assertEquals("HTTP 503", store.retryError);
         assertEquals(Instant.now(CLOCK).plusSeconds(60), store.retryAt);
     }
 
@@ -225,7 +225,7 @@ public class GameResultSyncServiceTest {
         }
 
         @Override
-        public void registerInstallation(InstallationInfo installation) {
+        public void registerFor(UUID playerId, InstallationInfo installation) {
             installationRegistrations.incrementAndGet();
         }
 

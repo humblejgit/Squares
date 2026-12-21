@@ -1,5 +1,6 @@
 package cz.humblej.identity.client;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -22,7 +23,7 @@ public final class AuthenticatedSession {
     private final ObjectMapper mapper;
     private final Clock clock;
 
-    private TokenSet tokens;
+    private volatile TokenSet tokens;
     private String restorationWarning;
 
     public AuthenticatedSession(
@@ -45,7 +46,7 @@ public final class AuthenticatedSession {
         }
     }
 
-    public synchronized boolean hasSession() {
+    public boolean hasSession() {
         return tokens != null;
     }
 
@@ -181,7 +182,7 @@ public final class AuthenticatedSession {
             return refreshed;
         } catch (AuthenticationException exception) {
             if (exception.sessionExpired()) {
-                clearSession();
+                discard();
             }
             throw exception;
         }
@@ -200,38 +201,32 @@ public final class AuthenticatedSession {
         }
     }
 
-    private synchronized void clearSession() {
+    /** Forget the local session without another remote request. Returns false if clearing storage failed. */
+    public synchronized boolean discard() {
         tokens = null;
         try {
             tokenStore.clear();
-        } catch (IOException ignored) {
-            // A stale persisted file cannot authorize requests without a successful load.
+            return true;
+        } catch (IOException failure) {
+            return false;
         }
     }
 
     private AuthenticationException apiError(HttpTransport.Response response) {
-        String detail = null;
         String code = null;
         try {
-            JsonNode problem = mapper.readTree(response.body());
-            detail = text(problem, "detail");
-            code = text(problem, "code");
+            JsonNode problem = mapper.reader()
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+                    .readTree(response.body());
+            if (problem != null && problem.path("code").isTextual()) {
+                code = problem.get("code").textValue();
+            }
         } catch (IOException ignored) {
-            // Fall back to the HTTP status.
+            // HTTP status alone is sufficient to stop a forbidden batch.
         }
-        String detailSuffix = detail == null || detail.trim().isEmpty()
-                ? "" : ": " + detail;
-        String codeSuffix = code == null || code.trim().isEmpty()
-                ? "" : " (" + code + ")";
         String message = IdentityClientMessages.get(
-                IdentityClientMessages.HTTP_ERROR,
-                Integer.valueOf(response.status()), detailSuffix, codeSuffix);
-        return new AuthenticationException(message, null, false,
-                response.status(), code);
-    }
-
-    private static String text(JsonNode json, String field) {
-        JsonNode value = json.get(field);
-        return value == null || value.isNull() ? null : value.asText();
+                IdentityClientMessages.HTTP_ERROR, Integer.valueOf(response.status()), "", "");
+        return new AuthenticationException(message, null, false, response.status(), code);
     }
 }

@@ -34,6 +34,8 @@ import java.util.Locale;
 import java.util.concurrent.ExecutionException;
 
 public final class OnlineAccountDialog {
+    private ProfileServerLink link;
+    private SyncSummary syncSummary;
     private final JDialog dialog;
     private final OnlineAccountService service;
     private final PlayerProfile localProfile;
@@ -68,7 +70,7 @@ public final class OnlineAccountDialog {
         String warning = service.consumeRestorationWarning();
         if (warning != null) {
             JOptionPane.showMessageDialog(parent,
-                    Messages.ONLINE_SESSION_RESTORE_FAILED + "\n\n" + warning,
+                    Messages.ONLINE_SESSION_RESTORE_FAILED,
                     Messages.ONLINE_ACCOUNT_TITLE,
                     JOptionPane.WARNING_MESSAGE);
         }
@@ -76,26 +78,22 @@ public final class OnlineAccountDialog {
         if (service.hasSession()) {
             accountDialog.loadAccount();
         } else {
-            accountDialog.showSignedOut(null);
+            accountDialog.showSignedOut(service.restrictionMessage());
         }
         accountDialog.dialog.setVisible(true);
     }
 
     private void loadAccount() {
-        runTask(Messages.ONLINE_LOADING, () -> {
-            OnlineAccount account = loadRegisteredAccount();
-            synchronizeWithoutHidingAccount();
-            return account;
-        }, this::showAccount);
+        runTask(Messages.ONLINE_LOADING, () -> synchronizeAccount(service.getMe()), this::showAccount);
     }
 
     private void login() {
-        runTask(Messages.ONLINE_BROWSER_WAIT, () -> {
-            OnlineAccount account = service.login();
-            service.registerInstallation(installation);
-            synchronizeWithoutHidingAccount();
-            return account;
-        }, this::showAccount);
+        runTask(Messages.ONLINE_BROWSER_WAIT, () -> synchronizeAccount(service.login()), this::showAccount);
+    }
+
+    private OnlineAccount synchronizeAccount(OnlineAccount account) throws Exception {
+        syncService.synchronizeVerified(account);
+        return account;
     }
 
     private void saveProfile(JTextField handleField, JTextField displayNameField) {
@@ -103,19 +101,14 @@ public final class OnlineAccountDialog {
         String displayName = displayNameField.getText().trim();
         runTask(Messages.ONLINE_PROFILE_SAVING, () -> {
             service.putProfile(handle, displayName);
-            return loadRegisteredAccount();
+            return synchronizeAccount(service.getMe());
         }, this::showAccount);
-    }
-
-    private OnlineAccount loadRegisteredAccount() throws AuthenticationException {
-        OnlineAccount account = service.getMe();
-        service.registerInstallation(installation);
-        return account;
     }
 
     private void linkProfile(OnlineAccount account) {
         runTask(Messages.ONLINE_LINKING_PROFILE, () -> {
             try {
+                service.requireOwner(account.playerId());
                 identityStore.link(localProfile.id(), account.playerId(), installation.installationId());
             } catch (StorageException exception) {
                 throw new AuthenticationException(exception.getMessage(), exception);
@@ -196,14 +189,6 @@ public final class OnlineAccountDialog {
         addFormRow(form, constraints, 4, Messages.ONLINE_INSTALLATION_ID,
                 new JLabel(installation.installationId().toString()));
 
-        ProfileServerLink link;
-        try {
-            link = identityStore.findLink(localProfile.id());
-        } catch (StorageException exception) {
-            JOptionPane.showMessageDialog(dialog, exception.getMessage(),
-                    Messages.ONLINE_ACCOUNT_TITLE, JOptionPane.ERROR_MESSAGE);
-            link = null;
-        }
         boolean linkedHere = link != null && link.playerId().equals(account.playerId());
         String linkStatus = link == null
                 ? Messages.ONLINE_PROFILE_NOT_LINKED
@@ -211,14 +196,11 @@ public final class OnlineAccountDialog {
                 ? Messages.ONLINE_PROFILE_LINKED
                 : Messages.ONLINE_PROFILE_LINKED_ELSEWHERE;
         addFormRow(form, constraints, 5, "", new JLabel(linkStatus));
-        SyncSummary syncSummary;
-        try {
-            syncSummary = syncService.summary(account);
-        } catch (StorageException exception) {
-            syncSummary = new SyncSummary(0, 0, 0, 0);
-        }
         addFormRow(form, constraints, 6, Messages.ONLINE_SYNC_STATUS,
                 new JLabel(Messages.onlineSyncStatus(syncSummary)));
+        if (syncSummary.needsReview()) {
+            addFormRow(form, constraints, 7, "", new JLabel(Messages.text("SYNC_REVIEW")));
+        }
         root.add(form, BorderLayout.CENTER);
 
         JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT));
@@ -255,19 +237,6 @@ public final class OnlineAccountDialog {
         }, this::showAccount);
     }
 
-    private void synchronizeWithoutHidingAccount() throws AuthenticationException {
-        try {
-            syncService.synchronizeNow(false);
-        } catch (StorageException ignored) {
-            // The account remains usable and the local status will expose pending work.
-        } catch (AuthenticationException exception) {
-            if (exception.sessionExpired()) {
-                throw exception;
-            }
-            // A submission failure must not hide an otherwise loaded online account.
-        }
-    }
-
     private void showBusy(String message) {
         root.removeAll();
         JLabel label = new JLabel(toHtml(message), SwingConstants.CENTER);
@@ -280,12 +249,17 @@ public final class OnlineAccountDialog {
         refreshDialog();
     }
 
-    private <T> void runTask(String busyMessage, AccountTask<T> task, AccountResult<T> result) {
+    private void runTask(String busyMessage, AccountTask task, AccountResult result) {
         showBusy(busyMessage);
-        new SwingWorker<T, Void>() {
+        new SwingWorker<OnlineAccount, Void>() {
             @Override
-            protected T doInBackground() throws Exception {
-                return task.run();
+            protected OnlineAccount doInBackground() throws Exception {
+                OnlineAccount value = task.run();
+                if (value != null) {
+                    link = identityStore.findLink(localProfile.id());
+                    syncSummary = syncService.summary(value);
+                }
+                return value;
             }
 
             @Override
@@ -307,7 +281,9 @@ public final class OnlineAccountDialog {
 
     private void showFailure(AuthenticationException exception) {
         Diagnostics.failure(Diagnostics.Event.ACCOUNT, exception);
-        String message = exception.sessionExpired()
+        String message = exception.httpStatus() == 403 && service.restrictionMessage() != null
+                ? service.restrictionMessage()
+                : exception.sessionExpired()
                 ? Messages.ONLINE_SESSION_EXPIRED
                 : exception.getMessage();
         JOptionPane.showMessageDialog(dialog, message,
@@ -315,7 +291,7 @@ public final class OnlineAccountDialog {
         if (service.hasSession()) {
             showUnavailable(message);
         } else {
-            showSignedOut(exception.sessionExpired() ? Messages.ONLINE_SESSION_EXPIRED : null);
+            showSignedOut(message);
         }
     }
 
@@ -366,11 +342,11 @@ public final class OnlineAccountDialog {
                 + "</div></html>";
     }
 
-    private interface AccountTask<T> {
-        T run() throws Exception;
+    private interface AccountTask {
+        OnlineAccount run() throws Exception;
     }
 
-    private interface AccountResult<T> {
-        void accept(T value);
+    private interface AccountResult {
+        void accept(OnlineAccount value);
     }
 }

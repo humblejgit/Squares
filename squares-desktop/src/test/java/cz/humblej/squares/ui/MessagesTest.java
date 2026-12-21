@@ -79,6 +79,19 @@ public class MessagesTest {
     }
 
     @Test
+    public void syncRestrictionsHaveCzechAndEnglishMessages() {
+        for (String key : new String[]{"SYNC_BLOCKED", "SYNC_DELETED", "SYNC_REVOKED",
+                "SYNC_UNREGISTERED", "SYNC_FORBIDDEN", "SYNC_CLEAR_FAILED",
+                "SYNC_REVIEW", "SYNC_INVALID_ACCOUNT"}) {
+            Messages.useLanguageForTests(Messages.Language.CZECH);
+            String czech = Messages.text(key);
+            Messages.useLanguageForTests(Messages.Language.ENGLISH);
+            String english = Messages.text(key);
+            org.junit.Assert.assertFalse(czech.isEmpty() || english.isEmpty() || czech.equals(english));
+        }
+    }
+
+    @Test
     public void gameOverTextFormatsStructuredResults() {
         assertEquals("\u010cerven\u00fd hr\u00e1\u010d v\u00edt\u011bz\u00ed 18:12.", Messages.gameOver(result(
                 GameResult.FinishReason.BOARD_FULL, 18, 12,

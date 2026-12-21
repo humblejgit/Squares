@@ -9,6 +9,10 @@ import cz.humblej.squares.auth.GameSubmissionStatus;
 public interface GameSyncStore {
     void recoverInterruptedSync() throws StorageException;
 
+    default void recoverInterruptedSync(UUID playerId) throws StorageException {
+        recoverInterruptedSync();
+    }
+
     OutboxEvent claimNext(UUID playerId, Instant now, boolean includeDeferred)
             throws StorageException;
 

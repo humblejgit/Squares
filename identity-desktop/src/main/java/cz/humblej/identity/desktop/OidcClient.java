@@ -111,7 +111,7 @@ public final class OidcClient implements OidcTokenClient {
             }
             if (result.error != null) {
                 throw new AuthenticationException(message(
-                        IdentityDesktopMessages.PROVIDER_ERROR, result.error));
+                        IdentityDesktopMessages.LOGIN_FAILED));
             }
             if (isBlank(result.code)) {
                 throw new AuthenticationException(message(
@@ -224,14 +224,10 @@ public final class OidcClient implements OidcTokenClient {
             throws AuthenticationException {
         try {
             if (response.status() < 200 || response.status() >= 300) {
-                String oauthError = errorText(response.body());
                 boolean expired = previous != null
                         && (response.status() == 400 || response.status() == 401);
                 throw new AuthenticationException(
-                        oauthError == null
-                                ? message(IdentityDesktopMessages.TOKEN_REJECTED)
-                                : message(IdentityDesktopMessages.TOKEN_REJECTED_WITH_DETAIL,
-                                        oauthError),
+                        message(IdentityDesktopMessages.TOKEN_REJECTED),
                         null, expired);
             }
             JsonNode json = mapper.readTree(response.body());
@@ -348,16 +344,6 @@ public final class OidcClient implements OidcTokenClient {
     private static String text(JsonNode json, String field) {
         JsonNode node = json.get(field);
         return node == null || node.isNull() ? null : node.asText();
-    }
-
-    private String errorText(byte[] body) {
-        try {
-            JsonNode json = mapper.readTree(body);
-            String description = text(json, "error_description");
-            return isBlank(description) ? text(json, "error") : description;
-        } catch (IOException ignored) {
-            return null;
-        }
     }
 
     private static String form(String[][] values) {

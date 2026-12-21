@@ -176,18 +176,21 @@ final class GlobalLeaderboardPanel extends JPanel {
                 LeaderboardPage page = client.getPage(PAGE_SIZE, requestedCursor);
                 boolean signedIn = client.hasSession();
                 LeaderboardEntry myEntry = null;
+                String restriction = null;
                 if (signedIn) {
                     try {
                         myEntry = client.getMyEntry();
                     } catch (AuthenticationException exception) {
-                        if (exception.sessionExpired()) {
+                        if (exception.httpStatus() == 403) {
+                            restriction = exception.getMessage();
+                        } else if (exception.sessionExpired()) {
                             signedIn = false;
                         } else {
                             throw exception;
                         }
                     }
                 }
-                return new LoadResult(page, signedIn, myEntry);
+                return new LoadResult(page, signedIn, myEntry, restriction);
             }
 
             @Override
@@ -219,14 +222,16 @@ final class GlobalLeaderboardPanel extends JPanel {
         previous.setEnabled(!previousCursors.isEmpty());
         next.setEnabled(nextCursor != null);
         updated.setText(Messages.statisticsGlobalUpdated(page.generatedAt()));
-        displayMyPosition(result.signedIn, result.myEntry);
+        displayMyPosition(result.signedIn, result.myEntry, result.restriction);
         selectMyRow(result.myEntry, page.entries());
         showState(State.CONTENT);
     }
 
-    private void displayMyPosition(boolean signedIn, LeaderboardEntry entry) {
+    private void displayMyPosition(boolean signedIn, LeaderboardEntry entry, String restriction) {
         myPosition.removeAll();
-        if (!signedIn) {
+        if (restriction != null) {
+            myPosition.add(new JLabel(restriction));
+        } else if (!signedIn) {
             myPosition.add(new JLabel(Messages.STATISTICS_GLOBAL_LOGGED_OUT));
         } else if (entry == null) {
             myPosition.add(new JLabel(Messages.STATISTICS_GLOBAL_NO_RESULT));
@@ -309,9 +314,11 @@ final class GlobalLeaderboardPanel extends JPanel {
         private final LeaderboardPage page;
         private final boolean signedIn;
         private final LeaderboardEntry myEntry;
+        private final String restriction;
 
         private LoadResult(
-                LeaderboardPage page, boolean signedIn, LeaderboardEntry myEntry) {
+                LeaderboardPage page, boolean signedIn, LeaderboardEntry myEntry, String restriction) {
+            this.restriction = restriction;
             this.page = page;
             this.signedIn = signedIn;
             this.myEntry = myEntry;

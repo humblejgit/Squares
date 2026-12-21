@@ -64,6 +64,28 @@ public class StatisticsDialogTest {
     }
 
     @Test
+    public void personalForbiddenKeepsPublicLeaderboardVisible() throws Exception {
+        FakeLeaderboardClient client = new FakeLeaderboardClient(true, populatedPage(), null);
+        client.personalFailure = cz.humblej.squares.auth.SyncRestriction.BLOCKED.failure();
+        GlobalLeaderboardPanel panel = createAndLoad(client);
+        CountDownLatch displayed = new CountDownLatch(1);
+        SwingUtilities.invokeAndWait(() -> panel.myPosition().addContainerListener(
+                new java.awt.event.ContainerAdapter() {
+                    @Override public void componentAdded(java.awt.event.ContainerEvent event) {
+                        displayed.countDown();
+                    }
+                }));
+        client.release.countDown();
+        assertTrue(displayed.await(5, TimeUnit.SECONDS));
+        SwingUtilities.invokeAndWait(() -> {
+            assertEquals(GlobalLeaderboardPanel.State.CONTENT, panel.state());
+            assertEquals(1, panel.table().getRowCount());
+            assertEquals(Messages.text("SYNC_BLOCKED"),
+                    ((JLabel) panel.myPosition().getComponent(0)).getText());
+        });
+    }
+
+    @Test
     public void globalLeaderboardShowsSignedInPlayerWithoutResults() throws Exception {
         FakeLeaderboardClient client = new FakeLeaderboardClient(true, populatedPage(), null);
         client.release.countDown();
@@ -141,6 +163,7 @@ public class StatisticsDialogTest {
         private final boolean session;
         private final LeaderboardPage page;
         private final AuthenticationException failure;
+        private AuthenticationException personalFailure;
         private final CountDownLatch started = new CountDownLatch(1);
         private final CountDownLatch release = new CountDownLatch(1);
 
@@ -175,7 +198,10 @@ public class StatisticsDialogTest {
         }
 
         @Override
-        public LeaderboardEntry getMyEntry() {
+        public LeaderboardEntry getMyEntry() throws AuthenticationException {
+            if (personalFailure != null) {
+                throw personalFailure;
+            }
             return null;
         }
     }
