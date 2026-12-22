@@ -1,14 +1,19 @@
 package cz.humblej.squares.server.identity;
 
+import java.sql.Timestamp;
+import java.time.Instant;
 import java.util.HashSet;
 import java.util.List;
 import java.util.UUID;
+import java.util.stream.IntStream;
 
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -17,6 +22,7 @@ import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.request.RequestPostProcessor;
@@ -26,13 +32,18 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
+import cz.humblej.squares.server.submission.SubmissionClock;
+import cz.humblej.squares.server.submission.PutGameSubmissionRequest;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doReturn;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -68,6 +79,9 @@ class CasualScoringIntegrationTest {
     private tools.jackson.databind.ObjectMapper mapper;
 
     private MockMvc mockMvc;
+
+    @MockitoSpyBean
+    private SubmissionClock decisionClock;
 
     @BeforeEach
     void setUp() {
@@ -205,6 +219,700 @@ class CasualScoringIntegrationTest {
         standings(WIN, null);
         game.send(b, 201, "CONFLICTED", "CONFLICTED", a);
         standings(null, null);
+    }
+
+    private static final String ELIGIBILITY = "X-Squares-Score-Eligibility";
+    private static final Instant FINISH = Instant.parse("2026-08-03T12:02:10Z");
+
+    private UUID account(Player p) {
+        return jdbc.queryForObject("SELECT account_id FROM player_identities WHERE player_id=?", UUID.class, p.id);
+    }
+
+    private void history(Player p) {
+        jdbc.update("""
+                INSERT INTO account_blocks(block_id,account_id,blocked_at,unblocked_at,blocked_by,reason,
+                    unblocked_by,unblock_reason,origin)
+                VALUES (gen_random_uuid(),?,'2026-08-03 12:01Z','2026-08-03 12:03Z','test','test','test','test','ADMIN')
+                """, account(p));
+    }
+
+    private JsonNode response(ResultActions call, Game game, int http, boolean eligible,
+                              String state, String verification) throws Exception {
+        game.checkResponse(call, http, state, verification);
+        var result = call.andReturn().getResponse();
+        assertEquals(List.of(eligible ? "ELIGIBLE" : "INELIGIBLE"), result.getHeaders(ELIGIBILITY));
+        JsonNode node = mapper.readTree(result.getContentAsString());
+        assertEquals(java.util.Set.of("gameId","submissionStatus","verificationStatus","ranked","receivedAt","updatedAt"),
+                new HashSet<>(node.propertyNames()));
+        if (!eligible) {
+            assertEquals(node.get("receivedAt"), node.get("updatedAt"));
+        }
+        return node;
+    }
+
+    private ResultActions read(Game game, Player p) throws Exception {
+        return mockMvc.perform(get(SUBMISSIONS, game.id).with(identity(p.subject)));
+    }
+
+    private void error(ResultActions call, int http) throws Exception {
+        call.andExpect(status().is(http)).andExpect(header().doesNotExist(ELIGIBILITY));
+    }
+
+    private void counts(Game game, int ordinary, int unscored) {
+        assertEquals(ordinary, count(game, "game_submissions"));
+        assertEquals(unscored, count(game, "unscored_game_submissions"));
+        assertEquals(ordinary == 0 ? 0 : 1, count(game, "games"));
+        assertEquals(ordinary == 0 ? 0 : 2, count(game, "game_players"));
+    }
+
+    private int count(Game game, String table) {
+        return jdbc.queryForObject("SELECT count(*) FROM " + table + " WHERE game_id=?", Integer.class, game.id);
+    }
+
+    @Test
+    void blockedFinishIsPrivateAndTerminal() throws Exception {
+        players(true);
+        history(a);
+        Game game = new Game("NETWORK", 8, 4);
+        var put = game.request(a, game.body(a));
+        counts(game, 0, 1);
+        JsonNode first = response(put, game, 201, false, "ACCEPTED", "UNVERIFIED");
+        assertEquals(first, response(read(game, a), game, 200, false, "ACCEPTED", "UNVERIFIED"));
+        error(read(game, b), 404);
+        standings(null, null);
+    }
+
+    @Test
+    void eligibleHeaderOnPutAndRead() throws Exception {
+        players(true);
+        Game game = new Game("NETWORK", 8, 4);
+        response(game.request(a, game.body(a)), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        response(read(game, a), game, 200, true, "PENDING_PEER", "UNVERIFIED");
+        error(read(game, b), 404);
+        counts(game, 1, 0);
+        standings(WIN, null);
+    }
+
+    @Test
+    void distantFutureDoesNotCreateGame() throws Exception {
+        players(true);
+        Game game = new Game("NETWORK", 8, 4);
+        error(game.request(a, game.body(a).put("finishedAt","2099-01-01T00:00:00Z")), 429);
+        counts(game, 0, 0);
+        standings(null, null);
+    }
+
+    private static IntStream combinations() {
+        return IntStream.range(0, 16);
+    }
+
+    @ParameterizedTest
+    @MethodSource("combinations")
+    void networkMatrix(int flags) throws Exception {
+        players(true);
+        boolean eligibleA = (flags & 1) == 0;
+        boolean eligibleB = (flags & 2) == 0;
+        boolean reverse = (flags & 4) != 0;
+        boolean conflict = (flags & 8) != 0;
+        Game prior = new Game("LOCAL", 8, 4);
+        prior.send(a, 201, "ACCEPTED", "UNVERIFIED");
+        standings(WIN, null);
+        if (!eligibleA) history(a);
+        if (!eligibleB) history(b);
+        Game game = new Game("NETWORK", 8, 4);
+        Player first = reverse ? b : a;
+        Player second = reverse ? a : b;
+        boolean firstEligible = reverse ? eligibleB : eligibleA;
+        boolean secondEligible = reverse ? eligibleA : eligibleB;
+        ObjectNode red = game.body(a);
+        ObjectNode blue = game.body(b);
+        if (conflict) ((ObjectNode) blue.path("players").get(0)).put("score", 9);
+        response(game.request(first, reverse ? blue : red), game, 201, firstEligible,
+                firstEligible ? "PENDING_PEER" : "ACCEPTED", "UNVERIFIED");
+        counts(game, firstEligible ? 1 : 0, firstEligible ? 0 : 1);
+        error(read(game, second), 404);
+        standings(!reverse && eligibleA ? WIN.plus(WIN) : WIN, reverse && eligibleB ? LOSS : null);
+        var before = ordinaryRows(game);
+        boolean pair = eligibleA && eligibleB;
+        String verification = !pair ? "UNVERIFIED" : conflict ? "CONFLICTED" : "PEER_CONFIRMED";
+        String state = !pair ? "PENDING_PEER" : conflict ? "CONFLICTED" : "MATCHED";
+        response(game.request(second, reverse ? red : blue), game, 201, secondEligible,
+                secondEligible ? state : "ACCEPTED", verification);
+        if (!secondEligible) assertEquals(before, ordinaryRows(game));
+        int normal = (eligibleA ? 1 : 0) + (eligibleB ? 1 : 0);
+        counts(game, normal, 2 - normal);
+        for (Player p : List.of(a, b)) {
+            boolean eligible = p == a ? eligibleA : eligibleB;
+            response(read(game, p), game, 200, eligible, eligible ? state : "ACCEPTED", verification);
+            if (!eligible) {
+                assertTrue(jdbc.queryForObject("""
+                        SELECT network AND submitted_by_account_id=? AND installation_id=? AND submitted_by_seat=?
+                        FROM unscored_game_submissions WHERE game_id=? AND submitted_by_player_id=?
+                        """, Boolean.class, account(p), p.installation, p == a ? "RED" : "BLUE", game.id, p.id));
+            }
+        }
+        if (normal > 0) {
+            game.assertSeat("RED", eligibleA ? a.id : null, "PROFILE",
+                    conflict && (reverse && eligibleB || !eligibleA) ? 9 : 8, "WIN");
+            game.assertSeat("BLUE", eligibleB ? b.id : null, "PROFILE", 4, "LOSS");
+        }
+        boolean removed = pair && conflict;
+        standings(eligibleA && !removed ? WIN.plus(WIN) : WIN, eligibleB && !removed ? LOSS : null);
+        prior.stored("ACCEPTED", "UNVERIFIED", a);
+    }
+
+    private List<String> ordinaryRows(Game game) {
+        return jdbc.queryForList("""
+                SELECT row_to_json(g)::text FROM games g WHERE game_id=?
+                UNION ALL SELECT row_to_json(p)::text FROM game_players p WHERE game_id=?
+                UNION ALL SELECT row_to_json(s)::text FROM game_submissions s WHERE game_id=? ORDER BY 1
+                """, String.class, game.id, game.id, game.id);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true,false})
+    void sameSeatReceiptNeverOccupiesGame(boolean unscoredFirst) throws Exception {
+        players(true);
+        history(a);
+        Player third = player(true);
+        Player fourth = player(true);
+        Game game = new Game("NETWORK", 8, 4);
+        ObjectNode otherRed = (ObjectNode) mapper.readTree(networkSubmission("RED", third.id));
+        ObjectNode disputed = game.body(a);
+        ((ObjectNode) disputed.path("players").get(0)).put("score", 9);
+        if (unscoredFirst) response(game.request(a, disputed), game, 201, false, "ACCEPTED", "UNVERIFIED");
+        response(game.request(third, otherRed), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        var before = ordinaryRows(game);
+        if (!unscoredFirst) response(game.request(a, disputed), game, 201, false, "ACCEPTED", "UNVERIFIED");
+        ObjectNode extra = (ObjectNode) mapper.readTree(networkSubmission("RED", fourth.id));
+        error(game.request(fourth, extra), 422);
+        assertEquals(before, ordinaryRows(game));
+        checkStanding(third, WIN);
+        response(game.request(b, game.body(b)), game, 201, true, "MATCHED", "PEER_CONFIRMED");
+        error(game.request(fourth, extra), 422);
+        counts(game, 2, 1);
+        response(read(game, a), game, 200, false, "ACCEPTED", "UNVERIFIED");
+        response(read(game, third), game, 200, true, "MATCHED", "PEER_CONFIRMED");
+        checkStanding(third, WIN);
+        standings(null, LOSS);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"LOCAL,true","LOCAL,false","COMPUTER,true","COMPUTER,false"})
+    void profileCannotReviveUnscoredGame(String mode, boolean eligible) throws Exception {
+        players(false);
+        if (!eligible) history(a);
+        Game game = new Game(mode, 8, 4);
+        response(game.request(a, game.body(a)), game, 201, eligible, "ACCEPTED", "UNVERIFIED");
+        standings(null, null);
+        createProfile(a);
+        counts(game, eligible ? 1 : 0, eligible ? 0 : 1);
+        if (!eligible) assertTrue(jdbc.queryForObject(
+                "SELECT NOT network FROM unscored_game_submissions WHERE game_id=?", Boolean.class, game.id));
+        standings(eligible ? WIN : null, null);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"-60000000999,true","-60000000001,true","-60000000000,false","-59999999999,false",
+            "59999999001,false","59999999999,false","60000000000,true","60000000001,true"})
+    void microsecondBoundaries(long nanos, boolean eligible) throws Exception {
+        players(true);
+        history(a);
+        Instant end = Instant.parse("2026-08-03T12:02:00Z").plusNanos(nanos);
+        Game game = new Game("LOCAL", 8, 4);
+        ObjectNode body = game.body(a).put("startedAt", end.minusNanos(1).toString()).put("finishedAt", end.toString());
+        response(game.request(a, body), game, 201, eligible, "ACCEPTED", "UNVERIFIED");
+        counts(game, eligible ? 1 : 0, eligible ? 0 : 1);
+        String table = eligible ? "games" : "unscored_game_submissions";
+        assertEquals(end.truncatedTo(java.time.temporal.ChronoUnit.MICROS), jdbc.queryForObject(
+                "SELECT finished_at FROM " + table + " WHERE game_id=?", Timestamp.class, game.id).toInstant());
+        standings(eligible ? WIN : null, null);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true,false})
+    void replayPrecedesNewTimeAndHistory(boolean eligible) throws Exception {
+        players(true);
+        history(a);
+        Game game = new Game("NETWORK", 8, 4);
+        ObjectNode body = game.body(a);
+        if (eligible) body.put("finishedAt", "2026-08-03T12:04:00Z");
+        String state = eligible ? "PENDING_PEER" : "ACCEPTED";
+        JsonNode first = response(game.request(a, body), game, 201, eligible, state, "UNVERIFIED");
+        var original = allRows(game);
+        String across = eligible ? FINISH.toString() : "2026-08-03T12:04:00Z";
+        error(game.request(a, body.deepCopy().put("finishedAt", across)), 409);
+        jdbc.update("UPDATE account_blocks SET unblocked_at=? WHERE account_id=?",
+                Timestamp.from(FINISH.plusSeconds(eligible ? 180 : -10)), account(a));
+        doReturn(FINISH.minusSeconds(500)).when(decisionClock).now();
+        Player replacement = new Player(a.subject, a.id, registerInstallation(a.subject));
+        assertEquals(first, response(game.request(a, body), game, 200, eligible, state, "UNVERIFIED"));
+        assertEquals(first, response(game.request(replacement, body.deepCopy().put("coreVersion","4.7.1")),
+                game, 200, eligible, state, "UNVERIFIED"));
+        ObjectNode changed = body.deepCopy();
+        ((ObjectNode) changed.path("players").get(0)).put("score", 9);
+        Instant originalEnd = Instant.parse(body.path("finishedAt").asText());
+        for (ObjectNode variant : List.of(changed, body.deepCopy().put("finishedAt", originalEnd.plusNanos(1).toString()),
+                (ObjectNode) mapper.readTree(networkSubmission("BLUE", a.id)))) {
+            var rejected = game.request(a, variant);
+            error(rejected, 409);
+            rejected.andExpect(jsonPath("$.code").value("submission-payload-conflict"));
+        }
+        assertEquals(first, response(read(game, a), game, 200, eligible, state, "UNVERIFIED"));
+        assertEquals(original, allRows(game));
+        standings(eligible ? WIN : null, null);
+    }
+
+    private List<String> allRows(Game game) {
+        var rows = new java.util.ArrayList<>(ordinaryRows(game));
+        rows.addAll(jdbc.queryForList("SELECT row_to_json(u)::text FROM unscored_game_submissions u WHERE game_id=? ORDER BY submitted_by_player_id",
+                String.class, game.id));
+        return rows;
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0,0","1,1","1000001,2","300000000,300","300000001,-1"})
+    void futureBoundaryAndRetry(long micros, int retry) throws Exception {
+        players(true);
+        Game game = new Game("NETWORK", 8, 4);
+        doReturn(FINISH.minusNanos(micros * 1000)).when(decisionClock).now();
+        if (micros > 0) {
+            var call = game.request(a, game.body(a));
+            error(call, 429);
+            if (retry > 0) {
+                call.andExpect(header().string("Retry-After", Integer.toString(retry)))
+                        .andExpect(jsonPath("$.code").value("submission-deferred"));
+            } else {
+                call.andExpect(header().doesNotExist("Retry-After"))
+                        .andExpect(jsonPath("$.code").value("submission-clock-skew"));
+            }
+            counts(game, 0, 0);
+            error(read(game, a), 404);
+            standings(null, null);
+        }
+        doReturn(FINISH).when(decisionClock).now();
+        response(game.request(a, game.body(a)), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        counts(game, 1, 0);
+        standings(WIN, null);
+    }
+
+    @Test
+    void effectivePeriodsOffsetsAndLegacy() throws Exception {
+        players(true);
+        UUID id = account(a);
+        history(a);
+        jdbc.update("UPDATE account_blocks SET scheduled_end_at='2026-08-03 12:04Z' WHERE account_id=?", id);
+        jdbc.update("""
+                INSERT INTO account_blocks(block_id,account_id,blocked_at,scheduled_end_at,unblocked_at,
+                    blocked_by,reason,unblocked_by,unblock_reason,origin)
+                VALUES (gen_random_uuid(),?,'2026-08-03 12:03Z','2026-08-03 12:05Z','2026-08-03 12:08Z',
+                    'test','test','system:expiry','expired','ADMIN')
+                """, id);
+        for (String end : List.of("2026-08-03T14:02:10+02:00", "2026-08-03T12:03:00Z",
+                "2026-08-03T12:04:59.999999999Z")) {
+            Game game = new Game("NETWORK", 8, 4);
+            var body = game.body(a).put("finishedAt", end);
+            response(game.request(a, body), game, 201, false, "ACCEPTED", "UNVERIFIED");
+            response(game.request(a, body.put("finishedAt", Instant.parse(end).toString())),
+                    game, 200, false, "ACCEPTED", "UNVERIFIED");
+            counts(game, 0, 1);
+        }
+        standings(null, null);
+        Game after = new Game("NETWORK", 8, 4);
+        response(after.request(a, after.body(a).put("startedAt","2026-08-03T12:04:00Z")
+                .put("finishedAt","2026-08-03T12:05:00Z")), after, 201, true, "PENDING_PEER", "UNVERIFIED");
+        standings(WIN, null);
+
+        Instant boundary = jdbc.queryForObject("SELECT started_at FROM account_block_history_start", Timestamp.class).toInstant();
+        jdbc.update("""
+                INSERT INTO account_blocks(block_id,account_id,blocked_at,unblocked_at,blocked_by,reason,
+                    unblocked_by,unblock_reason,origin)
+                SELECT gen_random_uuid(),?,started_at,clock_timestamp(),'migration:V4','test','test','test','LEGACY'
+                FROM account_block_history_start
+                """, account(b));
+        for (Instant end : List.of(Instant.EPOCH, boundary.minusNanos(1), boundary)) {
+            Game game = new Game("NETWORK", 8, 4);
+            boolean eligible = end.isBefore(boundary);
+            response(game.request(b, game.body(b).put("startedAt", end.minusSeconds(130).toString())
+                    .put("finishedAt",end.toString())), game, 201, eligible,
+                    eligible ? "PENDING_PEER" : "ACCEPTED", "UNVERIFIED");
+            counts(game, eligible ? 1 : 0, eligible ? 0 : 1);
+        }
+        standings(WIN, LOSS.plus(LOSS));
+    }
+
+    @Test
+    void invalidRequestsCannotCreateReceipts() throws Exception {
+        players(true);
+        history(a);
+        Game game = new Game("NETWORK", 8, 4);
+        error(game.request(a, game.body(b)), 422);
+        ObjectNode other = game.body(a);
+        ((ObjectNode) other.path("players").get(1)).put("playerId", b.id.toString());
+        error(game.request(a, other), 422);
+        error(game.request(a, game.body(a).put("mode","COMPUTER")), 422);
+        error(game.request(new Player(a.subject, a.id, b.installation), game.body(a)), 403);
+        error(mockMvc.perform(put(SUBMISSIONS, game.id).with(identity(a.subject))
+                .contentType(MediaType.APPLICATION_JSON).content(game.body(a).toString())), 400);
+        jdbc.update("UPDATE installations SET revoked_at=now() WHERE installation_id=?", a.installation);
+        error(game.request(a, game.body(a)), 403);
+        counts(game, 0, 0);
+        standings(null, null);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"BLOCKED","DELETED","INCONSISTENT"})
+    void currentAccessOverridesReceipt(String state) throws Exception {
+        players(true);
+        history(a);
+        Game game = new Game("NETWORK", 8, 4);
+        response(game.request(a, game.body(a)), game, 201, false, "ACCEPTED", "UNVERIFIED");
+        var before = allRows(game);
+        UUID owner = account(a);
+        UUID block = UUID.randomUUID();
+        if ("BLOCKED".equals(state)) {
+            assertEquals("CREATED", jdbc.queryForObject("SELECT block_account(?,?,'test','test')",
+                    String.class, owner, block));
+        } else {
+            jdbc.update("UPDATE accounts SET status=? WHERE account_id=?",
+                    "DELETED".equals(state) ? "DELETED" : "BLOCKED", owner);
+        }
+        error(read(game, a), 403);
+        error(game.request(a, game.body(a)), 403);
+        assertEquals(before, allRows(game));
+        if ("BLOCKED".equals(state)) {
+            assertEquals("UNBLOCKED", jdbc.queryForObject("SELECT unblock_account(?,?,'test','test')",
+                    String.class, owner, block));
+            Instant start = jdbc.queryForObject("SELECT blocked_at FROM account_blocks WHERE block_id=?",
+                    Timestamp.class, block).toInstant();
+            Game next = new Game("LOCAL", 8, 4);
+            response(next.request(a, next.body(a).put("finishedAt", start.toString())),
+                    next, 201, false, "ACCEPTED", "UNVERIFIED");
+            counts(next, 0, 1);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ordinary", "receipt", "duplicate"})
+    void corruptOwnerOrDoubleDecisionFailsClosed(String problem) throws Exception {
+        players(true);
+        Game game = new Game("NETWORK", 8, 4);
+        boolean receipt = problem.equals("receipt");
+        if (receipt) history(a);
+        game.request(a, game.body(a)).andExpect(status().isCreated());
+        if (problem.equals("duplicate")) {
+            jdbc.update("""
+                    INSERT INTO unscored_game_submissions SELECT game_id,submitted_by_account_id,
+                    submitted_by_player_id,installation_id,'RED',true,received_at,received_at,payload_hash,payload_hash
+                    FROM game_submissions WHERE game_id=?
+                    """, game.id);
+        } else {
+            String table = receipt ? "unscored_game_submissions" : "game_submissions";
+            jdbc.update("UPDATE " + table + " SET submitted_by_player_id=? WHERE game_id=?", b.id, game.id);
+        }
+        var original = allRows(game);
+        for (Player p : problem.equals("duplicate") ? List.of(a) : List.of(a,b)) {
+            error(read(game, p), 500);
+            error(game.request(p, game.body(p)), 500);
+        }
+        assertEquals(original, allRows(game));
+    }
+
+    @Test
+    void independentFingerprintVectorsAndJsonbAgreement() throws Exception {
+        a = player(false);
+        UUID fixed = UUID.fromString("00000000-0000-0000-0000-000000000001");
+        jdbc.update("UPDATE player_identities SET player_id=? WHERE player_id=?", fixed, a.id);
+        a = new Player(a.subject, fixed, a.installation);
+        Game normal = new Game("NETWORK", 8, 4);
+        ObjectNode original = normal.body(a);
+        normal.request(a, original).andExpect(status().isCreated());
+        history(a);
+        Game receipt = new Game("NETWORK", 8, 4);
+        receipt.request(a, original).andExpect(status().isCreated());
+        // Independently calculated with Python struct.pack('>i', length) and hashlib.sha256.
+        assertEquals("c9ac7b0c09e596ae586c8b4d00fcec884b166d7635818f65bfff4ea46105e371", fingerprint(receipt));
+        ObjectNode precise = original.deepCopy().put("finishedAt", FINISH.plusNanos(1).toString());
+        ((ObjectNode) precise.path("players").get(0)).put("displayNameSnapshot", "Žluť");
+        Game second = new Game("NETWORK", 8, 4);
+        second.request(a, precise).andExpect(status().isCreated());
+        assertEquals("6d14a9eaa55895f658e994ab4980690d02c69df702091208621136c1cdb4946e", fingerprint(second));
+        assertTrue(jdbc.queryForObject("""
+                SELECT u.payload_hash=s.payload_hash FROM unscored_game_submissions u, game_submissions s
+                WHERE u.game_id=? AND s.game_id=?
+                """, Boolean.class, receipt.id, normal.id));
+        ObjectNode reordered = original.deepCopy();
+        reordered.set("rulesVersion", reordered.remove("rulesVersion"));
+        ObjectNode reversed = original.deepCopy();
+        reversed.putArray("players").add(original.path("players").get(1)).add(original.path("players").get(0));
+        for (ObjectNode variant : List.of(original.deepCopy().put("coreVersion","4.7.0"), reordered,
+                original.deepCopy().putNull("cpuDifficulty"), reversed, precise,
+                original.deepCopy().put("finishedAt", FINISH.plusNanos(1).toString()))) {
+            var dto = mapper.treeToValue(variant, PutGameSubmissionRequest.class);
+            boolean equal = jdbc.queryForObject("""
+                    SELECT (payload-'coreVersion')=(?::jsonb-'coreVersion') FROM game_submissions WHERE game_id=?
+                    """, Boolean.class, mapper.writeValueAsString(dto), normal.id);
+            for (Game g : List.of(normal, receipt)) {
+                g.request(a, variant).andExpect(status().is(equal ? 200 : 409));
+            }
+        }
+    }
+
+    private String fingerprint(Game game) {
+        return jdbc.queryForObject("SELECT encode(semantic_payload_hash,'hex') FROM unscored_game_submissions WHERE game_id=?",
+                String.class, game.id);
+    }
+
+    private void postgres(String... command) throws Exception {
+        var result = POSTGRES.execInContainer(command);
+        assertEquals(0, result.getExitCode(), result.getStderr());
+    }
+
+    private String url(String database) {
+        return POSTGRES.getJdbcUrl().replace("/squares", "/" + database);
+    }
+
+    private org.springframework.context.ConfigurableApplicationContext startServer(String database) {
+        var app = new org.springframework.boot.builder.SpringApplicationBuilder(
+                cz.humblej.squares.server.SquaresServerApplication.class, IdentityApiIntegrationTest.TestJwtConfiguration.class)
+                .run("--server.port=0", "--server.address=127.0.0.1",
+                        "--spring.datasource.url=" + url(database), "--spring.datasource.username=squares",
+                        "--spring.datasource.password=" + POSTGRES.getPassword(),
+                        "--humblej.identity.oidc.issuer=" + ISSUER, "--humblej.identity.oidc.audience=squares-api",
+                        "--humblej.identity.oidc.jwk-set-uri=" + ISSUER + "/jwks",
+                        "--humblej.identity.block-expiry-delay=PT1H");
+        jdbc = app.getBean(JdbcTemplate.class);
+        mockMvc = MockMvcBuilders.webAppContextSetup((WebApplicationContext) app).apply(springSecurity()).build();
+        return app;
+    }
+
+    @Test
+    void preV6AndRestoredReceiptsReplayThroughNewServer() throws Exception {
+        jdbc.execute("CREATE DATABASE before_v6");
+        jdbc.execute("CREATE DATABASE after_restore");
+        var source = new org.springframework.jdbc.datasource.DriverManagerDataSource(
+                url("before_v6"), "squares", POSTGRES.getPassword());
+        org.flywaydb.core.Flyway.configure().dataSource(source).target("5").load().migrate();
+        jdbc = new JdbcTemplate(source);
+        UUID owner = UUID.randomUUID();
+        a = new Player("legacy-" + owner, UUID.randomUUID(), UUID.randomUUID());
+        jdbc.update("INSERT INTO accounts VALUES (?,'ACTIVE',now(),now())", owner);
+        jdbc.update("INSERT INTO account_identities VALUES (?,?,?,now())", ISSUER, a.subject, owner);
+        jdbc.update("INSERT INTO player_identities VALUES (?,?,now(),now())", a.id, owner);
+        jdbc.update("INSERT INTO installations VALUES (?,?,'WINDOWS','4.7.0','4.7.0','cs',now(),now(),null)",
+                owner, a.installation);
+        Game old = new Game("NETWORK", 8, 4);
+        String payload = mapper.writeValueAsString(mapper.treeToValue(old.body(a),
+                PutGameSubmissionRequest.class));
+        jdbc.update("""
+                INSERT INTO games VALUES (?,'{}',sha256('old'),'UNVERIFIED',false,
+                    '2026-08-03 12:00Z','2026-08-03 12:02:10Z',now(),now())
+                """, old.id);
+        jdbc.update("INSERT INTO game_players VALUES (?,'RED',?,'PROFILE','Red',8,60,'WIN')", old.id, a.id);
+        jdbc.update("INSERT INTO game_players VALUES (?,'BLUE',null,'PROFILE','Blue',4,70,'LOSS')", old.id);
+        jdbc.update("""
+                INSERT INTO game_submissions VALUES(gen_random_uuid(),?,?,?,?,?::jsonb,
+                    sha256(convert_to(?,'UTF8')),'PENDING_PEER',now(),now())
+                """, old.id, owner, a.id, a.installation, payload, payload);
+        history(a);
+        var baseline = ordinaryRows(old);
+        Game game = new Game("NETWORK", 8, 4);
+        JsonNode firstA;
+        JsonNode firstB;
+        List<String> rows;
+        try (var upgraded = startServer("before_v6")) {
+            createProfile(a);
+            b = player(true);
+            response(old.request(a, old.body(a)), old, 200, true, "PENDING_PEER", "UNVERIFIED");
+            response(read(old, a), old, 200, true, "PENDING_PEER", "UNVERIFIED");
+            assertEquals(baseline, ordinaryRows(old));
+            firstA = response(game.request(a, game.body(a)), game, 201, false, "ACCEPTED", "UNVERIFIED");
+            firstB = response(game.request(b, game.body(b)), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+            standings(WIN, LOSS);
+            rows = allRows(game);
+        }
+        postgres("pg_dump","-U","squares","-Fc","--no-acl","-f","/tmp/receipt.dump","before_v6");
+        postgres("psql","-U","squares","-d","after_restore","-v","ON_ERROR_STOP=1","-c",
+                "ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC");
+        postgres("pg_restore","-U","squares","--role=squares","--no-owner","--single-transaction",
+                "--exit-on-error","-d","after_restore","/tmp/receipt.dump");
+        try (var restored = startServer("after_restore")) {
+            for (Player p : List.of(a,b)) {
+                String state = p == a ? "ACCEPTED" : "PENDING_PEER";
+                JsonNode original = p == a ? firstA : firstB;
+                assertEquals(original, response(read(game, p), game, 200, p == b, state, "UNVERIFIED"));
+                assertEquals(original, response(game.request(p, game.body(p)), game, 200, p == b, state, "UNVERIFIED"));
+                ObjectNode changed = game.body(p).put("coreVersion","4.7.1");
+                assertEquals(original, response(game.request(p, changed), game, 200, p == b, state, "UNVERIFIED"));
+                ((ObjectNode) changed.path("players").get(0)).put("score", 9);
+                error(game.request(p, changed), 409);
+            }
+            assertEquals(rows, allRows(game));
+            assertEquals(baseline, ordinaryRows(old));
+            standings(WIN, LOSS);
+        }
+    }
+
+    @Test
+    void revokedDeviceCannotReplayButGetNeedsNoInstallation() throws Exception {
+        players(true);
+        history(a);
+        Game game = new Game("NETWORK", 8, 4);
+        var original = response(game.request(a, game.body(a)), game, 201, false, "ACCEPTED", "UNVERIFIED");
+        var before = allRows(game);
+        jdbc.update("UPDATE installations SET revoked_at=now() WHERE installation_id=?", a.installation);
+        var call = game.request(a, game.body(a));
+        error(call, 403);
+        call.andExpect(jsonPath("$.code").value("installation-not-registered"));
+        assertEquals(original, response(read(game, a), game, 200, false, "ACCEPTED", "UNVERIFIED"));
+        assertEquals(before, allRows(game));
+    }
+
+    @Test
+    void futureErrorsAreLocalizedAndPrivate() throws Exception {
+        players(true);
+        Game game = new Game("NETWORK", 8, 4);
+        history(a);
+        doReturn(FINISH.minusSeconds(1)).when(decisionClock).now();
+        for (String lang : List.of("en", "cs-CZ")) {
+            var call = mockMvc.perform(put(SUBMISSIONS, game.id).with(identity(a.subject))
+                    .header("X-Squares-Installation-Id", a.installation).header("Accept-Language", lang)
+                    .contentType(MediaType.APPLICATION_JSON).content(game.body(a).toString()));
+            error(call, 429);
+            call.andExpect(jsonPath("$.title").value(lang.equals("en")
+                    ? "Game end time is in the future" : "Čas dokončení hry je v budoucnosti"))
+                    .andExpect(header().string("Retry-After","1"));
+            counts(game, 0, 0);
+        }
+        doReturn(FINISH).when(decisionClock).now();
+        response(game.request(a, game.body(a)), game, 201, false, "ACCEPTED", "UNVERIFIED");
+        counts(game, 0, 1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true,false})
+    void statementFailureLeavesNoPartialRows(boolean unscored) throws Exception {
+        players(true);
+        if (unscored) history(a);
+        Game game = new Game("NETWORK", 8, 4);
+        String table = unscored ? "unscored_game_submissions" : "game_players";
+        jdbc.execute("ALTER TABLE " + table + " ADD CONSTRAINT fail_one_game CHECK (game_id <> '"
+                + game.id + "'" + (unscored ? "" : " OR seat <> 'BLUE'") + ")");
+        try {
+            var failure = org.junit.jupiter.api.Assertions.assertThrows(jakarta.servlet.ServletException.class,
+                    () -> game.request(a, game.body(a)));
+            var cause = org.springframework.core.NestedExceptionUtils.getMostSpecificCause(failure);
+            assertEquals("23514", ((java.sql.SQLException) cause).getSQLState());
+            counts(game, 0, 0);
+            standings(null, null);
+        } finally {
+            jdbc.execute("ALTER TABLE " + table + " DROP CONSTRAINT fail_one_game");
+        }
+        response(game.request(a, game.body(a)), game, 201, !unscored,
+                unscored ? "ACCEPTED" : "PENDING_PEER", "UNVERIFIED");
+        counts(game, unscored ? 0 : 1, unscored ? 1 : 0);
+        standings(unscored ? null : WIN, null);
+    }
+
+    private ObjectNode nonProfileOpponent(Game game, Player owner, String type) {
+        ObjectNode body = game.body(owner);
+        ((ObjectNode) body.path("players").get(owner == a ? 1 : 0)).put("playerType", type);
+        if ("CPU".equals(type)) {
+            body.put("mode", "COMPUTER").put("cpuDifficulty", "MEDIUM");
+        }
+        return body;
+    }
+
+    private List<String> canonicalSnapshot(Game game) {
+        return jdbc.queryForList("""
+                SELECT canonical_payload::text || encode(canonical_payload_hash,'hex') FROM games WHERE game_id=?
+                UNION ALL SELECT (to_jsonb(p)-'player_id')::text FROM game_players p WHERE game_id=? ORDER BY 1
+                """, String.class, game.id, game.id);
+    }
+
+    private void assertOriginalSubmission(Game game, Player owner, ObjectNode body) {
+        String json = mapper.writeValueAsString(mapper.treeToValue(body, PutGameSubmissionRequest.class));
+        assertTrue(jdbc.queryForObject("""
+                SELECT submitted_by_account_id=? AND installation_id=? AND payload=?::jsonb
+                    AND payload_hash=sha256(convert_to(?, 'UTF8')) AND status='CONFLICTED'
+                FROM game_submissions WHERE game_id=? AND submitted_by_player_id=?
+                """, Boolean.class, account(owner), owner.installation, json, json, game.id, owner.id));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"GUEST,true,true", "GUEST,true,false", "GUEST,false,true", "GUEST,false,false",
+            "CPU,true,true", "CPU,true,false"})
+    void conflictingSeatTypesPreserveFirstSnapshot(String type, boolean guestBlue, boolean specialFirst) throws Exception {
+        players(true);
+        Game prior = new Game("LOCAL", 8, 4);
+        prior.send(a, 201, "ACCEPTED", "UNVERIFIED");
+        standings(WIN, null);
+        var independent = allRows(prior);
+
+        Game game = new Game("NETWORK", 8, 4);
+        Player reporter = guestBlue ? a : b;
+        Player opponent = guestBlue ? b : a;
+        Player first = specialFirst ? reporter : opponent;
+        Player second = specialFirst ? opponent : reporter;
+        ObjectNode special = nonProfileOpponent(game, reporter, type);
+        ObjectNode profiles = game.body(opponent);
+        ObjectNode firstBody = specialFirst ? special : profiles;
+        ObjectNode secondBody = specialFirst ? profiles : special;
+        String initial = specialFirst && "CPU".equals(type) ? "ACCEPTED" : "PENDING_PEER";
+        response(game.request(first, firstBody), game, 201, true, initial, "UNVERIFIED");
+        counts(game, 1, 0);
+        standings(first == a ? WIN.plus(WIN) : WIN, first == b ? LOSS : null);
+        var snapshot = canonicalSnapshot(game);
+
+        response(game.request(second, secondBody), game, 201, true, "CONFLICTED", "CONFLICTED");
+        counts(game, 2, 0);
+        assertEquals(snapshot, canonicalSnapshot(game));
+        boolean redSpecial = specialFirst && !guestBlue;
+        boolean blueSpecial = specialFirst && guestBlue;
+        game.assertSeat("RED", redSpecial ? null : a.id, redSpecial ? type : "PROFILE", 8, "WIN");
+        game.assertSeat("BLUE", blueSpecial ? null : b.id, blueSpecial ? type : "PROFILE", 4, "LOSS");
+        assertOriginalSubmission(game, first, firstBody);
+        assertOriginalSubmission(game, second, secondBody);
+        standings(WIN, null);
+        var disputed = allRows(game);
+        for (Player p : List.of(first, second)) {
+            ObjectNode own = p == first ? firstBody : secondBody;
+            JsonNode stored = response(read(game, p), game, 200, true, "CONFLICTED", "CONFLICTED");
+            assertEquals(stored, response(game.request(p, own), game, 200, true, "CONFLICTED", "CONFLICTED"));
+            ObjectNode changed = own.deepCopy();
+            ((ObjectNode) changed.path("players").get(0)).put("score", 9);
+            var rejected = game.request(p, changed);
+            error(rejected, 409);
+            rejected.andExpect(jsonPath("$.code").value("submission-payload-conflict"));
+        }
+        assertEquals(disputed, allRows(game));
+        assertEquals(independent, allRows(prior));
+        standings(WIN, null);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void guestMismatchCannotDisplaceEligiblePeer(boolean eligibleRed, boolean redFirst) throws Exception {
+        players(true);
+        history(eligibleRed ? b : a);
+        Game game = new Game("NETWORK", 8, 4);
+        ObjectNode red = nonProfileOpponent(game, a, "GUEST");
+        ObjectNode blue = game.body(b);
+        boolean scored = false;
+        for (Player p : redFirst ? List.of(a, b) : List.of(b, a)) {
+            boolean eligible = (p == a) == eligibleRed;
+            var before = ordinaryRows(game);
+            response(game.request(p, p == a ? red : blue), game, 201, eligible,
+                    eligible ? "PENDING_PEER" : "ACCEPTED", "UNVERIFIED");
+            if (!eligible) assertEquals(before, ordinaryRows(game));
+            scored |= eligible;
+            standings(scored && eligibleRed ? WIN : null, scored && !eligibleRed ? LOSS : null);
+        }
+        counts(game, 1, 1);
+        game.assertSeat("RED", eligibleRed ? a.id : null, "PROFILE", 8, "WIN");
+        game.assertSeat("BLUE", eligibleRed ? null : b.id, eligibleRed ? "GUEST" : "PROFILE", 4, "LOSS");
+        response(read(game, eligibleRed ? a : b), game, 200, true, "PENDING_PEER", "UNVERIFIED");
+        response(read(game, eligibleRed ? b : a), game, 200, false, "ACCEPTED", "UNVERIFIED");
     }
 
     private final class Game {

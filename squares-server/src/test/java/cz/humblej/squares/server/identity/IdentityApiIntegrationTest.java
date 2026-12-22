@@ -1257,6 +1257,145 @@ class IdentityApiIntegrationTest {
         }
     }
 
+    private void historicalBlock(String subject) {
+        jdbc.update("""
+                INSERT INTO account_blocks(block_id,account_id,blocked_at,unblocked_at,reason,blocked_by,
+                                           unblocked_by,unblock_reason,origin)
+                VALUES (gen_random_uuid(),?,'2026-08-03 12:01Z','2026-08-03 12:03Z','test','test','test','test','ADMIN')
+                """, accountId(subject));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"same", "changed", "mixed", "ordinary", "ordinaryChanged"})
+    void simultaneousSubmissionsSerializeOnRealLocks(String scenario) throws Exception {
+        String first = unique("race");
+        UUID player = resolvePlayerId(first);
+        UUID device = registerInstallation(first);
+        boolean mixed = scenario.equals("mixed");
+        boolean ordinary = scenario.startsWith("ordinary");
+        boolean changed = scenario.equals("changed") || scenario.equals("ordinaryChanged");
+        if (!ordinary) historicalBlock(first);
+        String second = mixed ? unique("peer") : first;
+        UUID peer = resolvePlayerId(second);
+        UUID other = mixed ? registerInstallation(second) : device;
+        if (mixed) putProfile(second, unique("blue").substring(0, 20), "Blue");
+        UUID game = UUID.randomUUID();
+        String original = networkSubmission("RED", player);
+        String retry = mixed ? networkSubmission("BLUE", peer)
+                : changed ? original.replace("score\":8", "score\":9") : original;
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        try (Connection barrier = dataSource.getConnection()) {
+            int pid = backend(barrier);
+            try (var lock = barrier.prepareStatement("SELECT pg_advisory_xact_lock(?)")) {
+                lock.setLong(1, game.getMostSignificantBits() ^ game.getLeastSignificantBits());
+                lock.executeQuery().close();
+                Future<?> writer = workers.submit(() -> {
+                    submit(first, device, game, original, 201);
+                    return null;
+                });
+                int writerPid = waitingBehind(pid, "pg_advisory_xact_lock");
+                Future<?> contender = workers.submit(() -> {
+                    submit(second, other, game, retry, mixed ? 201 : changed ? 409 : 200);
+                    return null;
+                });
+                waitingBehind(writerPid, mixed ? "pg_advisory_xact_lock" : "FROM accounts%FOR UPDATE");
+                var beforeRelease = jdbc.queryForObject("SELECT clock_timestamp()", java.sql.Timestamp.class);
+                barrier.rollback();
+                writer.get(10, TimeUnit.SECONDS);
+                contender.get(10, TimeUnit.SECONDS);
+                String table = ordinary ? "game_submissions" : "unscored_game_submissions";
+                assertEquals(1, count("SELECT count(*) FROM " + table
+                        + " WHERE game_id=? AND submitted_by_player_id=? AND received_at>=?", game, player, beforeRelease));
+            } finally {
+                barrier.rollback();
+            }
+        } finally {
+            workers.shutdownNow();
+        }
+        int normal = mixed || ordinary ? 1 : 0;
+        assertEquals(normal, count("SELECT count(*) FROM game_submissions WHERE game_id=? AND status='PENDING_PEER'", game));
+        assertEquals(normal, count("SELECT count(*) FROM games WHERE game_id=? AND verification_status='UNVERIFIED'", game));
+        assertEquals(2 * normal, count("SELECT count(*) FROM game_players WHERE game_id=?", game));
+        assertEquals(ordinary ? 0 : 1,
+                count("SELECT count(*) FROM unscored_game_submissions WHERE game_id=? AND submitted_by_player_id=?", game, player));
+        if (mixed) {
+            // The pagination fixture in this shared database owns all visible profiles with scores.
+            try {
+                assertEquals(1, count("""
+                        SELECT count(*) FROM casual_leaderboard
+                        WHERE player_id=? AND losses=1 AND games=1 AND total_score=4
+                        """, peer));
+            } finally {
+                jdbc.update("DELETE FROM players WHERE player_id=?", peer);
+            }
+        }
+    }
+
+    @Test
+    void bothDecisionsAndReadsUseLastPoolSlot() throws Exception {
+        String subject = unique("pool");
+        UUID player = resolvePlayerId(subject);
+        UUID device = registerInstallation(subject);
+        historicalBlock(subject);
+        var held = new java.util.ArrayList<Connection>();
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            for (int i = 0; i < 7; i++) held.add(dataSource.getConnection());
+            worker.submit(() -> {
+                for (boolean blocked : List.of(true, false)) {
+                    UUID game = UUID.randomUUID();
+                    String body = localSubmission(player, 8);
+                    if (!blocked) body = body.replace("12:02:00", "12:04:00");
+                    submit(subject, device, game, body, 201);
+                    submit(subject, device, game, body, 200);
+                    mockMvc.perform(get("/api/v1/me/game-submissions/{id}", game).with(identity(subject)))
+                            .andExpect(status().isOk()).andExpect(header().string("X-Squares-Score-Eligibility",
+                                    blocked ? "INELIGIBLE" : "ELIGIBLE"));
+                }
+                return null;
+            }).get(15, TimeUnit.SECONDS);
+        } finally {
+            for (var c : held) c.close();
+            worker.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void commitFailureRollsBackExpiryAndAllGameWrites(boolean unscored) throws Exception {
+        String subject = unique("commit");
+        UUID player = resolvePlayerId(subject);
+        UUID device = registerInstallation(subject);
+        UUID account = accountId(subject);
+        if (unscored) historicalBlock(subject);
+        jdbc.update("UPDATE accounts SET status='BLOCKED' WHERE account_id=?", account);
+        UUID due = dueBlock(account);
+        UUID game = UUID.randomUUID();
+        String table = unscored ? "unscored_game_submissions" : "game_players";
+        jdbc.execute("""
+                CREATE FUNCTION reject_test_game() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'synthetic commit failure'; END; $$
+                """);
+        try {
+            jdbc.execute("CREATE CONSTRAINT TRIGGER fail_game AFTER INSERT ON " + table
+                    + " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.game_id='" + game
+                    + "') EXECUTE FUNCTION reject_test_game()");
+            var failure = org.junit.jupiter.api.Assertions.assertThrows(jakarta.servlet.ServletException.class,
+                    () -> submit(subject, device, game, localSubmission(player, 8), 201));
+            assertTrue(org.springframework.core.NestedExceptionUtils.getMostSpecificCause(failure)
+                    .getMessage().contains("synthetic commit failure"));
+            assertEquals(1, count("SELECT count(*) FROM account_blocks WHERE block_id=? AND unblocked_at IS NULL", due));
+            assertEquals(1, count("SELECT count(*) FROM accounts WHERE account_id=? AND status='BLOCKED'", account));
+            for (String name : List.of("game_players","games","game_submissions","unscored_game_submissions")) {
+                assertEquals(0, count("SELECT count(*) FROM " + name + " WHERE game_id=?", game));
+            }
+        } finally {
+            jdbc.execute("DROP FUNCTION reject_test_game() CASCADE");
+        }
+        submit(subject, device, game, localSubmission(player, 8), 201);
+        assertEquals(1, count("SELECT count(*) FROM account_blocks WHERE block_id=? AND unblocked_at IS NOT NULL", due));
+    }
+
     private UUID accountId(String subject) {
         return jdbc.queryForObject("SELECT account_id FROM account_identities WHERE issuer = ? AND subject = ?",
                 UUID.class, ISSUER, subject);

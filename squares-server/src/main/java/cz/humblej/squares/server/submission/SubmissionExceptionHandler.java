@@ -19,6 +19,25 @@ class SubmissionExceptionHandler {
         this.messages = messages;
     }
 
+    @ExceptionHandler(FutureSubmissionException.class)
+    ResponseEntity<ProblemDetail> future(FutureSubmissionException exception, Locale locale) {
+        boolean deferred = exception.deferred();
+        var response = problem(HttpStatus.TOO_MANY_REQUESTS, "squares.api.future.title",
+                deferred ? "squares.api.future.defer" : "squares.api.future.clock",
+                deferred ? "submission-deferred" : "submission-clock-skew", locale);
+        if (!deferred) {
+            return response;
+        }
+        return ResponseEntity.status(response.getStatusCode())
+                .header("Retry-After", Long.toString(exception.retrySeconds())).body(response.getBody());
+    }
+
+    @ExceptionHandler(InconsistentSubmissionException.class)
+    ResponseEntity<ProblemDetail> inconsistent(InconsistentSubmissionException exception, Locale locale) {
+        return problem(HttpStatus.INTERNAL_SERVER_ERROR, "squares.api.submission-error.title",
+                "squares.api.submission-error.detail", "submission-unavailable", locale);
+    }
+
     @ExceptionHandler(SubmissionPayloadConflictException.class)
     ResponseEntity<ProblemDetail> payloadConflict(
             SubmissionPayloadConflictException exception, Locale locale) {

@@ -10,6 +10,8 @@ import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
+import cz.humblej.identity.server.ResolvedIdentity;
+
 @Repository
 class GameSubmissionRepository {
     private final JdbcTemplate jdbc;
@@ -33,24 +35,51 @@ class GameSubmissionRepository {
         return Boolean.TRUE.equals(exists);
     }
 
-    Optional<SubmissionRecord> find(UUID gameId, UUID playerId) {
+    // One snapshot for GET. Include mismatched rows on either side of the owner pair
+    // so a corrupt receipt cannot be mistaken for an unused game/player key.
+    Optional<SubmissionRecord> find(UUID gameId, ResolvedIdentity owner) {
         List<SubmissionRecord> rows = jdbc.query("""
-                SELECT s.game_id, s.submitted_by_player_id, s.payload_hash, s.status,
-                       s.received_at, s.updated_at, g.verification_status, g.ranked
-                FROM game_submissions s
-                JOIN games g ON g.game_id = s.game_id
-                WHERE s.game_id = ? AND s.submitted_by_player_id = ?
-                """, (result, row) -> new SubmissionRecord(
-                        result.getObject("game_id", UUID.class),
-                        result.getObject("submitted_by_player_id", UUID.class),
-                        result.getBytes("payload_hash"),
-                        result.getString("status"),
-                        result.getTimestamp("received_at").toInstant(),
-                        result.getTimestamp("updated_at").toInstant(),
-                        result.getString("verification_status"),
-                        result.getBoolean("ranked")),
-                gameId, playerId);
+                SELECT s.submitted_by_account_id, s.submitted_by_player_id, s.payload_hash,
+                       NULL::bytea AS semantic_hash, s.status, s.received_at, s.updated_at,
+                       g.verification_status, g.ranked
+                FROM game_submissions s LEFT JOIN games g USING (game_id)
+                WHERE s.game_id=? AND (s.submitted_by_player_id=? OR s.submitted_by_account_id=?)
+                UNION ALL
+                SELECT submitted_by_account_id, submitted_by_player_id, payload_hash, semantic_payload_hash,
+                       'ACCEPTED', received_at, received_at, 'UNVERIFIED', false
+                FROM unscored_game_submissions
+                WHERE game_id=? AND (submitted_by_player_id=? OR submitted_by_account_id=?)
+                """, (result, row) -> {
+                    if (row != 0 || !owner.accountId().equals(result.getObject("submitted_by_account_id"))
+                            || !owner.playerId().equals(result.getObject("submitted_by_player_id"))
+                            || result.getString("verification_status") == null) {
+                        throw new InconsistentSubmissionException();
+                    }
+                    return new SubmissionRecord(gameId, owner.playerId(), result.getBytes("payload_hash"),
+                            result.getBytes("semantic_hash"), result.getString("status"),
+                            result.getTimestamp("received_at").toInstant(),
+                            result.getTimestamp("updated_at").toInstant(),
+                            result.getString("verification_status"), result.getBoolean("ranked"));
+                }, gameId, owner.playerId(), owner.accountId(), gameId, owner.playerId(), owner.accountId());
         return rows.stream().findFirst();
+    }
+
+    boolean blockedAt(UUID account, Instant finish) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS (SELECT FROM account_blocks
+                    WHERE account_id=? AND effective_period @> ?::timestamptz)
+                """, Boolean.class, account, Timestamp.from(finish)));
+    }
+
+    void insertUnscored(UUID game, ResolvedIdentity owner, UUID installation, String seat, boolean network,
+                        Instant finish, Instant received, byte[] payloadHash, byte[] semanticHash) {
+        jdbc.update("""
+                INSERT INTO unscored_game_submissions
+                    (game_id, submitted_by_account_id, submitted_by_player_id, installation_id,
+                     submitted_by_seat, network, finished_at, received_at, payload_hash, semantic_payload_hash)
+                VALUES (?,?,?,?,?,?,?,?,?,?)
+                """, game, owner.accountId(), owner.playerId(), installation, seat, network,
+                Timestamp.from(finish), Timestamp.from(received), payloadHash, semanticHash);
     }
 
     Optional<byte[]> findCanonicalHash(UUID gameId) {
@@ -98,7 +127,9 @@ class GameSubmissionRepository {
                     score, thinking_seconds, outcome
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (game_id, seat) DO UPDATE
-                SET player_id = COALESCE(game_players.player_id, EXCLUDED.player_id)
+                SET player_id = EXCLUDED.player_id
+                WHERE game_players.player_type = 'PROFILE'
+                  AND game_players.player_id IS NULL AND EXCLUDED.player_id IS NOT NULL
                 """, gameId, player.seat().name(), player.playerId(), player.playerType().name(),
                 player.displayNameSnapshot().trim(), player.score(),
                 player.thinkingSeconds(), player.outcome().name());

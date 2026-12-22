@@ -174,11 +174,15 @@ paths:
       tags: [Submissions]
       operationId: getMyGameSubmission
       summary: Vrati stav vlastniho podani vysledku.
+      description: Pouze vlastni rozhodnuti, bez pozadavku na instalaci. Cizi podani samo vede na 404.
       parameters:
         - $ref: '#/components/parameters/GameIdPath'
       responses:
         '200':
           description: Stav podani.
+          headers:
+            X-Squares-Score-Eligibility:
+              $ref: '#/components/headers/ScoreEligibility'
           content:
             application/json:
               schema:
@@ -191,6 +195,8 @@ paths:
           $ref: '#/components/responses/NotFound'
         '429':
           $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/SubmissionUnavailable'
     put:
       tags: [Submissions]
       operationId: putMyGameSubmission
@@ -199,6 +205,10 @@ paths:
         Stejne telo lze bezpecne opakovat i po zmene samotne coreVersion.
         Jiny obsah pro stejne gameId a
         prihlaseneho hrace vraci 409. Tento endpoint nikdy nevytvari ranked hru.
+        Platne vlastni opakovani zachova prvni rozhodnuti i receivedAt.
+        U noveho podani se finishedAt orizne dolu na mikrosekundy UTC a porovna
+        s blokaci odesilatele vcetne zacatku a bez konce. Skutecny okamzik
+        offline hry nelze overit. Budouci vysledek se neulozi.
       parameters:
         - $ref: '#/components/parameters/GameIdPath'
         - $ref: '#/components/parameters/InstallationIdHeader'
@@ -211,6 +221,9 @@ paths:
       responses:
         '200':
           description: Existujici idempotentni podani nebo aktualizovany stav parovani.
+          headers:
+            X-Squares-Score-Eligibility:
+              $ref: '#/components/headers/ScoreEligibility'
           content:
             application/json:
               schema:
@@ -218,6 +231,8 @@ paths:
         '201':
           description: Nove podani bylo ulozeno.
           headers:
+            X-Squares-Score-Eligibility:
+              $ref: '#/components/headers/ScoreEligibility'
             Location:
               schema:
                 type: string
@@ -237,7 +252,19 @@ paths:
         '422':
           $ref: '#/components/responses/UnprocessableContent'
         '429':
-          $ref: '#/components/responses/TooManyRequests'
+          description: >-
+            Limit proxy nebo budouci finishedAt. Do peti minut vcetne kod submission-deferred
+            a Retry-After v sekundach nahoru. Pri vetsi odchylce submission-clock-skew
+            bez Retry-After. Po dosazeni casu lze podani zopakovat.
+          headers:
+            Retry-After:
+              schema: {type: integer, minimum: 1}
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          $ref: '#/components/responses/SubmissionUnavailable'
   /players/{playerId}:
     get:
       tags: [Public]
@@ -281,6 +308,7 @@ paths:
       tags: [Public]
       operationId: getCasualLeaderboard
       summary: Vrati jednu stranku globalniho casual zebricku.
+      description: Spolecny soucet LOCAL, COMPUTER a NETWORK. PENDING_PEER muze bodovat ihned, CONFLICTED se nezapocita.
       security: []
       parameters:
         - name: limit
@@ -329,6 +357,16 @@ paths:
         '429':
           $ref: '#/components/responses/TooManyRequests'
 components:
+  headers:
+    ScoreEligibility:
+      required: true
+      description: >-
+        ELIGIBLE oznacuje bezne vlastni podani vcetne starsich her, nezarucuje body.
+        INELIGIBLE nezabira sedadlo, neovlivni soupere a ma konecny stav ACCEPTED
+        i pro NETWORK, UNVERIFIED, ranked=false a updatedAt rovne receivedAt.
+      schema:
+        type: string
+        enum: [ELIGIBLE, INELIGIBLE]
   securitySchemes:
     bearerAuth:
       type: http
@@ -373,6 +411,12 @@ components:
         type: string
         enum: [casual, ranked]
   responses:
+    SubmissionUnavailable:
+      description: Nesoulad evidence vlastniho podani (submission-unavailable).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
     BadRequest:
       description: Neplatny pozadavek.
       content:

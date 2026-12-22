@@ -170,7 +170,11 @@ HTTP 403 bez úprav historie. To platí i po uplynutí plánovaného konce.
 Pozdější zpracování expirace se skutečným časem nejvýše rovným času
 rozhodnutí je přípustné.
 
-Tato meziverze ještě neposuzuje způsobilost her po odblokování.
+Po odblokování posuzuje server nové podání podle historie vlastního účtu.
+Pod zámkem hry nejdřív hledá stejného vlastníka v obou evidencích. Teprve
+u nového výsledku načte čas PostgreSQL přes `clock_timestamp()`. Účet soupeře
+nezamyká. Výsledek posouzení vrací podle oddílu 5.2. Desktop zatím novou
+hlavičku nevyhodnocuje.
 Klient 4.7.0 může po 403 při odesílání označit položku DEAD.
 Meziverze není určena k nasazení.
 
@@ -181,8 +185,8 @@ Meziverze není určena k nasazení.
 | Typ hry | Overeni | Casual | Ranked |
 | --- | --- | --- | --- |
 | lokalni dva hraci | `UNVERIFIED` | ano | ne |
-| hrac proti CPU | `UNVERIFIED` | ano, samostatna kategorie | ne |
-| soucasna LAN hra, jedna strana | `UNVERIFIED` | cekajici | ne |
+| hrac proti CPU | `UNVERIFIED` | ano, stejny zebricek | ne |
+| soucasna LAN hra, jedna strana | `UNVERIFIED` | ano, ihned pro dolozeneho hrace s profilem | ne |
 | soucasna LAN hra, shodne obe strany | `PEER_CONFIRMED` | ano | ne |
 | budouci serverova online hra | `SERVER_VERIFIED` | ano | ano |
 
@@ -197,12 +201,31 @@ dukaz, ze klienti nebyli upraveni.
 - Skore, outcomes, duvod konce a CPU konfigurace musi byt konzistentni.
 - `submittedBySeat` musi oznacovat prihlaseneho hrace. Server nepripise hru
   jinemu `playerId` pouze podle tela pozadavku.
-- U LAN hry server ceka na podani druheho prihlaseneho hrace. Shodu urcuje
+- U LAN hry `PENDING_PEER` ceka na potvrzeni, body mohou pribyt ihned. Shodu urcuje
   kanonicka herni data bez serverovych metadat a bez `coreVersion`.
-- Dve rozdilna podani stejne LAN hry dostanou stav `CONFLICTED` a nezapoctou se.
+- Rozpor dvou zpusobilych podani stejne LAN hry vede na `CONFLICTED` a odebrani prispevku.
 - `LOCAL`, `COMPUTER` a soucasny `NETWORK` vstup nikdy nevytvori ranked vysledek.
-- Serverovy cas prijeti je autoritativni pro audit; klientsky `finishedAt` se
-  pouziva jen jako udaj o hre.
+- Uspesny vlastni PUT (201 pri vytvoreni, 200 pri opakovani) i GET (200)
+  vraci jedinou hlavicku `X-Squares-Score-Eligibility`. JSON ma stale pole
+  `gameId`, `submissionStatus`, `verificationStatus`, `ranked`, `receivedAt` a `updatedAt`.
+  Chyby ani verejne odpovedi hlavicku neobsahuji. Chybejici nebo neznamou hodnotu
+  nelze povazovat za rozhodnuti. GET nevyzaduje instalaci a bez vlastniho podani vraci 404.
+- `ELIGIBLE` znamena bezne podani vcetne starsich her. Body vyzaduji profil a hru
+  bez konfliktu. I pozdejsi zalozeni profilu muze zpristupnit puvodni vysledek.
+- `INELIGIBLE` znamena konecne vlastni potvrzeni `ACCEPTED` i u NETWORK,
+  `UNVERIFIED`, `ranked=false`, `updatedAt=receivedAt`. Bez bodu, obsazeni sedadla,
+  parovani nebo vlivu na soupere. Samotne ACCEPTED nevypovida o zpusobilosti.
+- Po kontrole aktualniho pristupu, instalace a platnosti PUT ma vlastni opakovani
+  prednost pred novym posouzenim. Aktualni blokace ci smazani brani i GET (403).
+  U nove hry rozhoduje pouze `finishedAt` odesilatele v UTC oriznute dolu na mikrosekundy
+  a jeho efektivni blokace [zacatek, drivejsi z planovaneho a skutecneho konce).
+  LEGACY zacina hranici evidence. Starsi offline hry nemaji limit stari.
+  Server nemuze overit skutecny fyzicky okamzik offline hry.
+- Budouci dokonceni se neuklada. Do peti minut vcetne vraci PUT 429
+  `submission-deferred` a `Retry-After` v sekundach zaokrouhlenych nahoru (nejmene 1).
+  Nad pet minut vraci 429 `submission-clock-skew` bez harmonogramu, overte hodiny zarizeni.
+  Po dosazeni casu lze podani zopakovat. Od limitu proxy rozlisujte tyto chyby podle kodu.
+  Desktop 4.7.0 a dosavadni 4.7.1 pri 429 pouziji vlastni RETRY a ukonci aktualni pruchod.
 
 ### 5.3 Idempotence a outbox
 
@@ -217,8 +240,13 @@ PENDING -> SENDING -> SENT
 ```
 
 Opakovany `PUT` vrati existujici vysledek i pri zmene samotne `coreVersion`.
-Puvodni JSON i jeho hash zustanou ulozene beze zmeny. Server pri rozdilu
-hashu porovna JSON bez `coreVersion`. Verze pravidel `rulesVersion` se stale
+Bezne podani uchovava puvodni JSON a hash. Pri rozdilu hashu porovna JSONB
+bez vrchniho `coreVersion`. Nezapocitane podani uchovava jen otisky a metadata.
+Semanticky otisk SHA-256 vychazi z hodnot DTO v poradi deklarace bez `coreVersion`,
+vcetne poctu hracu a jejich puvodniho poradi, sedadla, ID a plne presnosti Instant.
+Pole jsou UTF-8 s 32bitovou delkou v bajtech (big endian, -1 pro null), enumy pouzivaji
+name(), cas Instant.toString(), UUID standardni zapis, cisla desitkovy zapis a boolean true/false.
+Chybejici volitelne pole odpovida null po nacteni DTO. Verze pravidel `rulesVersion` se stale
 kontroluje. Jiny obsah pro stejne
 `gameId` a prihlaseneho hrace vrati `409` s problem code
 `submission-payload-conflict`.
@@ -275,11 +303,17 @@ vyzaduje znovuovereni obou identit.
 
 - `submission_id uuid primary key`
 - `game_id uuid`
-- `submitted_by_player_id uuid references players`
+- `submitted_by_player_id uuid references player_identities`
 - `installation_id uuid`
 - `payload jsonb`, `payload_hash bytea`
 - `status`, `received_at`, `updated_at`
 - unique (`game_id`, `submitted_by_player_id`)
+
+### `unscored_game_submissions`
+
+V6 uklada vlastni rozhodnuti podle dvojice hry a hrace, ucet, instalaci, sedadlo,
+priznak NETWORK, cas dokonceni a prvniho prijeti a oba otisky. Bez JSON a vazby na hru.
+Pri nesouladu vlastnika nebo dvojim rozhodnuti server vraci 500 `submission-unavailable`.
 
 ### `games` a `game_players`
 
@@ -301,7 +335,7 @@ serverove rizenou online hrou.
 - `404` - zdroj neexistuje nebo k nemu uzivatel nema pristup.
 - `409` - obsazeny handle nebo konflikt idempotentniho podani.
 - `422` - JSON odpovida schematu, ale porusuje herni invariant.
-- `429` - omezeni frekvence; odpoved obsahuje `Retry-After`.
+- `429` - omezeni frekvence nebo budouci cas hry podle oddilu 5.2.
 
 Problem Details obsahuje stabilni strojovy `code`; klient nesmi rozhodovat podle
 lokalizovaneho `detail`.

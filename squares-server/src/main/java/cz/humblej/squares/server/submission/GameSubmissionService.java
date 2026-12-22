@@ -1,10 +1,8 @@
 package cz.humblej.squares.server.submission;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -32,13 +30,13 @@ class GameSubmissionService {
     private final GameSubmissionRepository repository;
     private final IdentityService identityService;
     private final ObjectMapper mapper;
-    private final Clock clock;
+    private final SubmissionClock clock;
     private final MetadataProperties metadata;
 
     GameSubmissionService(GameSubmissionRepository repository,
                           IdentityService identityService,
                           ObjectMapper mapper,
-                          Clock clock,
+                          SubmissionClock clock,
                           MetadataProperties metadata) {
         this.repository = repository;
         this.identityService = identityService;
@@ -47,9 +45,9 @@ class GameSubmissionService {
         this.metadata = metadata;
     }
 
-    GameSubmissionStatusResponse get(Jwt jwt, UUID gameId) {
-        return identityService.withIdentity(jwt, identity -> repository.find(gameId, identity.playerId())
-                .map(SubmissionRecord::response).orElseThrow(SubmissionNotFoundException::new));
+    SubmissionMutation get(Jwt jwt, UUID gameId) {
+        return identityService.withIdentity(jwt, identity -> repository.find(gameId, identity)
+                .map(record -> record.result(false)).orElseThrow(SubmissionNotFoundException::new));
     }
 
     SubmissionMutation put(Jwt jwt, UUID gameId, UUID installationId,
@@ -65,28 +63,40 @@ class GameSubmissionService {
 
         validate(gameId, identity.playerId(), request);
         String payload = json(request);
-        byte[] payloadHash = hash(payload);
-        String canonicalPayload = canonicalJson(request);
-        byte[] canonicalHash = hash(canonicalPayload);
-
+        byte[] payloadHash = SubmissionFingerprint.hash(payload);
         repository.lockGame(gameId);
-        SubmissionRecord existing = repository.find(gameId, identity.playerId()).orElse(null);
+        SubmissionRecord existing = repository.find(gameId, identity).orElse(null);
         if (existing != null) {
-            if (!Arrays.equals(existing.payloadHash(), payloadHash)
-                    && !repository.sameSubmissionData(gameId, identity.playerId(), payload)) {
+            boolean same = existing.semanticHash() != null
+                    ? Arrays.equals(existing.semanticHash(), SubmissionFingerprint.semantic(request))
+                    : Arrays.equals(existing.payloadHash(), payloadHash)
+                        || repository.sameSubmissionData(gameId, identity.playerId(), payload);
+            if (!same) {
                 throw new SubmissionPayloadConflictException();
             }
-            return new SubmissionMutation(existing.response(), false);
+            return existing.result(false);
         }
 
-        Instant now = Instant.now(clock);
+        Instant now = clock.now();
+        Instant finish = request.finishedAt().truncatedTo(ChronoUnit.MICROS);
+        if (finish.isAfter(now)) {
+            throw new FutureSubmissionException(Duration.between(now, finish));
+        }
+        boolean network = request.mode() == GameResult.Mode.NETWORK;
+        if (repository.blockedAt(identity.accountId(), finish)) {
+            repository.insertUnscored(gameId, identity, installationId, request.submittedBySeat().name(),
+                    network, finish, now, payloadHash, SubmissionFingerprint.semantic(request));
+            return repository.find(gameId, identity).orElseThrow().result(true);
+        }
+
+        String canonicalPayload = canonicalJson(request);
+        byte[] canonicalHash = SubmissionFingerprint.hash(canonicalPayload);
         byte[] storedCanonicalHash = repository.findCanonicalHash(gameId).orElse(null);
         if (storedCanonicalHash == null) {
             repository.insertGame(gameId, canonicalPayload, canonicalHash,
-                    "UNVERIFIED", request.startedAt(), request.finishedAt(), now);
+                    "UNVERIFIED", request.startedAt().truncatedTo(ChronoUnit.MICROS), finish, now);
         }
 
-        boolean network = request.mode() == GameResult.Mode.NETWORK;
         int peerSubmissionCount = repository.countOtherSubmissions(gameId, identity.playerId());
         boolean peerAlreadySubmitted = peerSubmissionCount > 0;
         if (peerAlreadySubmitted) {
@@ -121,9 +131,9 @@ class GameSubmissionService {
             }
         }
 
-        SubmissionRecord created = repository.find(gameId, identity.playerId())
+        SubmissionRecord created = repository.find(gameId, identity)
                 .orElseThrow(IllegalStateException::new);
-        return new SubmissionMutation(created.response(), true);
+        return created.result(true);
     }
 
     private void validate(UUID gameId, UUID authenticatedPlayerId,
@@ -223,14 +233,5 @@ class GameSubmissionService {
         players.removeAll();
         ordered.forEach(players::add);
         return json(canonical);
-    }
-
-    private static byte[] hash(String value) {
-        try {
-            return MessageDigest.getInstance("SHA-256")
-                    .digest(value.getBytes(StandardCharsets.UTF_8));
-        } catch (NoSuchAlgorithmException exception) {
-            throw new IllegalStateException("SHA-256 is unavailable.", exception);
-        }
     }
 }

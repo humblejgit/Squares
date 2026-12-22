@@ -224,6 +224,40 @@ class BearerJwtIntegrationTest {
             {"platform":"ANDROID","appVersion":"1.0.0","coreVersion":"4.7.1","locale":"en"}
             """;
 
+    @Test
+    void bearerReceiptIsPrivateEvenForNetwork() throws Exception {
+        String token = sign(claims(), SIGNER);
+        String name = handle();
+        authenticated(profile(name), token).andExpect(status().isCreated());
+        UUID player = jdbc.queryForObject("SELECT player_id FROM players WHERE handle=?", UUID.class, name);
+        UUID device = UUID.randomUUID();
+        authenticated(put(INSTALL + device).contentType(MediaType.APPLICATION_JSON).content(DEVICE), token)
+                .andExpect(status().isCreated());
+        jdbc.update("""
+                INSERT INTO account_blocks(block_id, account_id, blocked_at, unblocked_at, reason, blocked_by,
+                    unblocked_by, unblock_reason, origin)
+                SELECT gen_random_uuid(),account_id,'2026-08-03 12:01Z','2026-08-03 12:03Z',
+                    'private reason','admin','admin','test','ADMIN' FROM player_identities WHERE player_id=?
+                """, player);
+        String headerName = "X-Squares-Score-Eligibility";
+        UUID game = UUID.randomUUID();
+        String body = localSubmission(player, 8).replace("LOCAL","NETWORK").replace("GUEST","PROFILE");
+        authenticated(put(GAMES + game).header("X-Squares-Installation-Id", device)
+                .contentType(MediaType.APPLICATION_JSON).content(body), "invalid")
+                .andExpect(status().isUnauthorized()).andExpect(header().doesNotExist(headerName));
+        authenticated(put(GAMES + game).header("X-Squares-Installation-Id", device)
+                .contentType(MediaType.APPLICATION_JSON).content(body), token)
+                .andExpect(status().isCreated()).andExpect(header().string(headerName, "INELIGIBLE"))
+                .andExpect(jsonPath("$.submissionStatus").value("ACCEPTED"));
+        authenticated(get(GAMES + game), token).andExpect(status().isOk())
+                .andExpect(header().string(headerName, "INELIGIBLE"));
+        authenticated(get(GAMES + game), sign(claims(), SIGNER)).andExpect(status().isNotFound())
+                .andExpect(header().doesNotExist(headerName));
+        mvc.perform(get("/api/v1/leaderboards/casual")).andExpect(status().isOk())
+                .andExpect(header().doesNotExist(headerName));
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM games WHERE game_id=?", Integer.class, game));
+    }
+
     private String handle() {
         return "p" + UUID.randomUUID().toString().substring(0, 8);
     }

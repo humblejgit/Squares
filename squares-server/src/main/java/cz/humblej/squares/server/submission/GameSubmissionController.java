@@ -19,6 +19,7 @@ import org.springframework.web.bind.annotation.RestController;
 @RestController
 @RequestMapping("/api/v1/me/game-submissions/{gameId}")
 public class GameSubmissionController {
+    private static final String ELIGIBILITY = "X-Squares-Score-Eligibility";
     private final GameSubmissionService service;
 
     GameSubmissionController(GameSubmissionService service) {
@@ -26,10 +27,11 @@ public class GameSubmissionController {
     }
 
     @GetMapping
-    public GameSubmissionStatusResponse get(
+    public ResponseEntity<GameSubmissionStatusResponse> get(
             @AuthenticationPrincipal Jwt jwt,
             @PathVariable("gameId") UUID gameId) {
-        return service.get(jwt, gameId);
+        SubmissionMutation result = service.get(jwt, gameId);
+        return ResponseEntity.ok().header(ELIGIBILITY, result.eligibility()).body(result.status());
     }
 
     @PutMapping
@@ -39,10 +41,9 @@ public class GameSubmissionController {
             @RequestHeader("X-Squares-Installation-Id") UUID installationId,
             @Valid @RequestBody PutGameSubmissionRequest request) {
         SubmissionMutation mutation = service.put(jwt, gameId, installationId, request);
-        if (mutation.created()) {
-            return ResponseEntity.created(URI.create(
-                    "/api/v1/me/game-submissions/" + gameId)).body(mutation.status());
-        }
-        return ResponseEntity.ok(mutation.status());
+        var response = mutation.created()
+                ? ResponseEntity.created(URI.create("/api/v1/me/game-submissions/" + gameId))
+                : ResponseEntity.ok();
+        return response.header(ELIGIBILITY, mutation.eligibility()).body(mutation.status());
     }
 }
