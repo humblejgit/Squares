@@ -206,13 +206,80 @@ Databáze odmítá překryv u téhož účtu, nekonečné časové hodnoty a ne�
 o uzavření. Částečný unikátní index vyžaduje uzavření předchozího řádku i po
 plánovaném konci. Při odstranění účtu se historie kaskádově nemaže.
 
+### Místní správa účtů přes SSH
+
+Vývojová verze není připravená k nasazení. Posuzování her podle času blokace
+(varianta B) čeká na R4B.2c. Nástroj nepřepočítává výsledky ani pořadí.
+Po samostatném schválení používejte jen důvěryhodnou instalaci v soukromém
+adresáři admin (0700), přes SSH v Tailscale. Spouštěč account-admin.sh (0700)
+a modul account-admin.py (0600) vlastní admin. Potřebují Bash, Python 3.9+
+a existující Compose projekt se službou db a psql 18. Zkontrolujte místní
+Docker kontext, projekt a .env podle pravidel výše. Nástroj nic nestartuje.
+
+Příklady v Bash se syntetickými identifikátory. Před změnou porovnejte
+account_id s výsledkem find a status. player_id označuje hráče, block_id
+jedinou konkrétní blokaci. Používejte UUID ve formátu 8-4-4-4-12.
+
+```bash
+./account-admin.sh help
+./account-admin.sh find Hra_42
+./account-admin.sh status 11111111-1111-4111-8111-111111111111
+./account-admin.sh history 11111111-1111-4111-8111-111111111111
+./account-admin.sh history 11111111-1111-4111-8111-111111111111 --before 22222222-2222-4222-8222-222222222222
+./account-admin.sh block 11111111-1111-4111-8111-111111111111 --duration 7d
+./account-admin.sh block 11111111-1111-4111-8111-111111111111
+./account-admin.sh unblock 11111111-1111-4111-8111-111111111111 22222222-2222-4222-8222-222222222222
+```
+
+- find porovná celý handle po převodu ASCII na malá písmena. Účet bez
+  profilu lze zkontrolovat podle account_id. Čtení běží v READ ONLY, vždy UTC.
+  EFFECTIVE je účinná blokace, EXPIRED_PENDING čeká po plánovaném konci na
+  uzavření, NONE znamená bez otevřené blokace. INCONSISTENT vyžaduje šetření.
+  history vypíše nejvýše 20 řádků od nejnovějšího a příkaz pro další stránku.
+- Délka je kladné celé číslo bez úvodních nul a m, h nebo d (60, 3600 nebo
+  86400 sekund). Maximum je 2147483647 sekund. Vynechání znamená neurčito.
+  Pro block nástroj přidělí a před zápisem ukáže nové block_id.
+- Zadejte deklarované jméno (1–100 znaků), důvod (1–500 znaků) a přesně
+  BLOCK nebo UNBLOCK. Prázdné, čistě bílé a řídicí vstupy nejsou přípustné.
+  Okolní mezery jména se odstraní. Prefixy `system:` a `migration:` jsou
+  vyhrazené interním operacím bez ohledu na velikost písmen. Nástroj je odmítne
+  před zápisem (kód 2). V textu důvodu jsou povolené.
+  Důvod na terminálu se nezobrazuje. Při automatizovaném testu čte nástroj
+  tři řádky UTF-8 ze stdin. Nepište důvod do příkazu ani prostředí. Sdílený
+  účet admin neprokazuje totožnost operátora. Jméno je vlastní prohlášení.
+- Při potvrzení nečeká otevřená transakce. Po něm se pod zámkem účtu porovná
+  verze účtu, hráč a otevřená blokace. Při změně ověřte nový stav. Rozhodnutí
+  o skutečném čase přechodu náleží funkcím V5. Při překročení plánovaného konce
+  může ruční uzavření vrátit EXPIRED.
+- Úspěch block potvrzuje pouze CREATED nebo UNCHANGED, úspěch unblock pouze
+  UNBLOCKED nebo EXPIRED. Pro obě operace jsou přípustná odmítnutí STALE,
+  MISSING, DELETED a INCONSISTENT, pro block navíc BLOCKED. ACTIVE náleží
+  pouze kontrole expirace. Nepřípustná kombinace, neznámá či nečitelná
+  odpověď a timeout znamenají nejistý výsledek (kód 6).
+- Kódy jsou 0 dokončeno, 2 chybný vstup, 3 nenalezeno, 4 odmítnuto,
+  5 zrušeno nebo EOF, 6 selhání či neznámý výsledek. Po přerušení zápisu
+  neopakujte block naslepo. Ověřte status a history podle vypsaných UUID,
+  případně projděte starší stránky. Nástroj neopakuje zápis.
+- Nástroj používá docker compose exec -T a nesuperuživatelskou roli squares.
+  Zapisuje pouze přes V5. Parametry předává přes stdin pomocí psql `\bind`.
+  Při riziku standardního logování hodnot parametrů odmítne změnu. Důvody
+  zůstávají dostupné v DB, zálohách a výstupu history. Chraňte terminál,
+  nepřesměrovávejte historii do logů a prověřte případné auditní moduly,
+  nahrávání SSH a diagnostiku. Přístup k Dockeru i vlastnictví DB poskytují
+  širší práva než tento nástroj.
+
+Po sestavení spusťte z kořene repozitáře `python3 deploy/dev01/test-deployment.py --archives`
+a `python3 deploy/dev01/test-account-admin.py`. Druhý test rozbalí obě části
+nástroje do dočasného adresáře a používá jedinečný izolovaný Compose projekt,
+PostgreSQL 18.4 bez sítě a jen syntetická data. Po testu svůj projekt odstraní.
+
 ### Přechody a expirace V5
 
 Flyway V5 patří do identity-server. Nad historií V4 přidává částečné indexy
 pro naplánované konce a kontrolu skutečného odblokování podle účtu a času
 a funkce s právy volajícího (SECURITY INVOKER).
 Při přechodu z V3 se nejprve provede V4 včetně převzetí LEGACY. V5 nemění
-dříve uložené řádky. Veřejná administrace ani správcovský nástroj nejsou součástí této části.
+dříve uložené řádky. Správa je dostupná jen místně, bez veřejné administrace.
 
 - `block_account(account_id, block_id, actor, reason, seconds)` očekává nové UUID
   intervalu od volajícího. NULL nebo vynechání délky znamená dobu neurčitou.
@@ -378,13 +445,19 @@ externí kontrolu, nejprve porovnat aktuální hash a rozlišit verzi podle ově
 manifestu a konfigurace. Neznámou nebo neúplnou variantu odmítnout.
 
 - Starší snapshot musí obsahovat původních 16 distribuovaných souborů a povinný
-  identity_admin. Nová distribuce má 20 souborů včetně compose.bootstrap.yaml,
-  start.sh, identity-check.sh a keycloak.sh. Ověřte také TRAEFIK_TRUSTED_IP.
+  identity_admin. Další generace má 20 souborů včetně compose.bootstrap.yaml,
+  start.sh, identity-check.sh a keycloak.sh. Část 3 má 22 souborů. Před nasazením
+  doplňte mimo repo inventář a test obnovy o account-admin.sh a account-admin.py,
+  kontrolu vlastníka admin, režimů 0700 a 0600, LF, neprázdnosti, běžných souborů
+  bez symlinků a shody s důvěryhodným manifestem. Ověřte také TRAEFIK_TRUSTED_IP.
+  Zachovejte samostatné seznamy pro 16, 20 a 22 souborů. Pro databáze ověřte
+  historickou V3, V4 a V5 včetně funkcí, práv a skutečných přechodů po obnově
+  bez ACL. Záloha nesmí být zdrojem spouštěného administrátorského kódu.
 - Pouze u nové varianty může být po schválení identity_admin volitelný. Je-li přítomen,
   vždy ověřte běžný soubor bez symlinků, neprázdnost, očekávaného vlastníka a 0444.
   Neoslabujte žádnou jinou kontrolu. Zachovejte ochranu historických kopií.
 - Nespouštějte skripty ze snapshotu jako root. Použijte důvěryhodný živý skript jako
-  admin s omezeným prostředím a lokálním .env. Ověřte obě generace izolovaně a po změně
+  admin s omezeným prostředím a lokálním .env. Ověřte všechny generace izolovaně a po změně
   čerstvý vzdálený snapshot. Až poté rozhodněte samostatně o vyřazení souboru.
 
 ```bash

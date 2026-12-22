@@ -6,6 +6,9 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import sys
+import tarfile
+import zipfile
 import uuid
 
 
@@ -197,11 +200,44 @@ def check():
     assert not missing.exists()
 
 
+def check_archives():
+    root = SOURCE.parents[1]
+    target = root / 'target'
+    with zipfile.ZipFile(target / 'squares.jar') as jar:
+        version = jar.read('squares-version.txt').decode().strip()
+    expected = set("""application.jar compose.yaml compose.bootstrap.yaml squares-realm.json env.example
+        squares@.service squares-backup.timer squares-check.timer squares-restore-test.timer README.md
+        init-db.sh init.sh start.sh keycloak.sh identity-check.sh smtp.sh job.sh backup.sh check.sh
+        restore-test.sh account-admin.sh account-admin.py""".split())
+    with tarfile.open(target / f'squares-dev01-{version}.tar.gz') as server:
+        assert len(server.getmembers()) == len(expected) and set(server.getnames()) == expected
+        for member in server:
+            name = member.name
+            mode = {'account-admin.sh': 0o700, 'account-admin.py': 0o600}.get(
+                name, 0o755 if name.endswith('.sh') else 0o644)
+            assert member.isfile() and member.mode == mode and member.size, name
+            original = (root / f'squares-server/target/squares-server-{version}.jar'
+                        if name == 'application.jar' else SOURCE / name)
+            data = server.extractfile(member).read()
+            if name.endswith(('.py', '.sh')):
+                assert data == original.read_bytes().replace(b'\r\n', b'\n'), name
+                assert b'\r' not in data and data.endswith(b'\n'), name
+            else:
+                assert data == original.read_bytes(), name
+    with zipfile.ZipFile(target / f'squares-dev01-client-{version}.zip') as client:
+        assert sorted(client.namelist()) == ['LICENSE.txt', 'squares.jar', 'start-dev01.bat']
+        assert client.testzip() is None
+    print('Server and client package inventories and server file modes passed.')
+
+
 if __name__ == '__main__':
     if os.name == 'nt':
         print('Windows: POSIX mode checks require a separate Linux run.')
     if not __debug__:
         raise RuntimeError('Run without -O')
+    if sys.argv[1:] == ['--archives']:
+        check_archives()
+        sys.exit(0)
     original_dir = Path.cwd()
     with tempfile.TemporaryDirectory(prefix=PROJECT) as tmp:
         try:
