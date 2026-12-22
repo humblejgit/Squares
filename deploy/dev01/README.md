@@ -206,9 +206,52 @@ Databáze odmítá překryv u téhož účtu, nekonečné časové hodnoty a ne�
 o uzavření. Částečný unikátní index vyžaduje uzavření předchozího řádku i po
 plánovaném konci. Při odstranění účtu se historie kaskádově nemaže.
 
-Nadále rozhoduje accounts.status. Přechody stavu, konzistence s historií
-a automatické ukončení patří do části 2. Aplikační rozhraní pro změny historie
-zatím neexistuje. Staré uzavřené intervaly nesmí budoucí nástroj měnit ani mazat.
+### Přechody a expirace V5
+
+Flyway V5 patří do identity-server. Nad historií V4 přidává částečné indexy
+pro naplánované konce a kontrolu skutečného odblokování podle účtu a času
+a funkce s právy volajícího (SECURITY INVOKER).
+Při přechodu z V3 se nejprve provede V4 včetně převzetí LEGACY. V5 nemění
+dříve uložené řádky. Veřejná administrace ani správcovský nástroj nejsou součástí této části.
+
+- `block_account(account_id, block_id, actor, reason, seconds)` očekává nové UUID
+  intervalu od volajícího. NULL nebo vynechání délky znamená dobu neurčitou.
+  Délka je celé číslo od 1 do 2 147 483 647 sekund. Den je 86 400 sekund v UTC.
+  Začátek určuje databáze. Stejná žádost o otevřený interval vrátí UNCHANGED,
+  jiné parametry téhož ID nebo již uzavřené ID vrátí STALE. Jiná žádost za trvání
+  blokace vrátí BLOCKED. Nový interval vzniká pouze při CREATED. Po termínu
+  lze v jedné transakci uzavřít starou blokaci a zahájit novou.
+- `unblock_account(account_id, block_id, actor, reason)` uzavře pouze uvedenou
+  otevřenou blokaci (UNBLOCKED). Chybné nebo staré ID vrátí STALE. Po uplynutí
+  termínu se zapíše EXPIRED s původcem system:expiry i při ruční kontrole.
+- `expire_account(account_id)` vrací ACTIVE, BLOCKED nebo EXPIRED. Všechny
+  tři cesty používají account_block_transition. Chybějící účet vrací MISSING,
+  odstraněný DELETED. Nesoulad ACTIVE s otevřeným intervalem, BLOCKED bez něj
+  nebo začátek či skutečné odblokování v budoucnosti znamená INCONSISTENT.
+  Kontrola zahrnuje i uzavřené řádky s již uplynulým plánovaným koncem.
+  Opožděné zpracování je v pořádku, pokud skutečný konec není v budoucnosti.
+  Při rozporu server zamítne osobní přístup a hlášení neobsahuje identitu
+  ani důvod. Rozpor musí prověřit správce.
+  Neplatné parametry vyvolají SQLSTATE 22023. Důvody ani údaje o správci
+  nepatří do logů. Vstupy se mají předávat vázanými parametry.
+
+Funkce zamkne nejprve účet, poté otevřenou blokaci. Po získání zámků odečte
+clock_timestamp() jednou pro celé rozhodnutí. Změny stavu, updated_at a historie
+se potvrzují spolu. Osobní operace drží zámek účtu až do konce transakce.
+Po expiraci umožňuje bod návratu vrátit jen následné neúspěšné změny.
+Založení účtu a vazby probíhá před transakcí operace, takže ani při osmi
+souběžných požadavcích nepotřebuje žádný druhé současné připojení.
+
+Každá instance po minutě od startu a poté minutu po dokončení předchozí
+kontroly vybere nejvýše 32 účtů podle termínu a UUID. Nastavení Spring
+`humblej.identity.block-expiry-delay` přijímá kladnou dobu ISO 8601, výchozí
+`PT1M`. Zamčené účty přeskočí pomocí FOR UPDATE OF a SKIP LOCKED. Termín
+znovu ověří pod zámkem. Po chybě celé dávky následuje další pravidelný pokus.
+Osobní požadavky kontrolují termín nezávisle na dostupnosti a vytížení dávky.
+
+EXECUTE je ve V5 odebráno PUBLIC u všech čtyř funkcí. Oprávnění vlastníka
+squares zůstávají. Role identity_app nemá přístup k aplikační databázi.
+Staré uzavřené intervaly nesmí budoucí nástroj měnit ani mazat.
 Vlastník DB může řádky přímo změnit či odstranit a upravit ochranná omezení.
 Historie proto není nezměnitelný audit. Pro pozdější čtení v R4B.2c se počítá
 s dotazem na existenci řádku podle account_id a `effective_period @> finishedAt`
@@ -221,11 +264,22 @@ do čistého izolovaného PostgreSQL jako squares a identity_app. Záloha musí
 pocházet z důvěryhodného zdroje. Kontrolní součet sám původ nedokazuje.
 Čistá obnova nepotřebuje předinstalovat rozšíření. pg_restore ho vytvoří
 pod rolí squares včetně komentáře. Ponechte oddělená práva CONNECT.
-Test přijme přesnou úspěšnou historii V1–V3 nebo V1–V4 včetně názvů a
+Test přijme přesnou úspěšnou historii V1–V3, V1–V4 nebo V1–V5 včetně názvů a
 kontrolních součtů. Prostá obnova V3 nespouští Flyway ani sondy pro V4.
 Upgrade z obnovené V3 ověřujte zvlášť. Při další migraci aktualizujte kontrolu.
 
-U V4 skript prověří hranici evidence, rozšíření, klíče, povinné sloupce obou
+Záloha s --no-acl neobsahuje REVOKE funkcí. Před obnovou čisté databáze
+squares nastavte výchozí oprávnění vlastníka podle příkladu nouzové obnovy níže.
+Bez tohoto kroku by nově vytvořené funkce mohly být spustitelné pro PUBLIC.
+Nastavení platí i pro další funkce vytvořené rolí squares v této databázi.
+Skript je nastavuje před pg_restore. U V5 ověří podpisy, vlastníka, režim
+SECURITY INVOKER, efektivní EXECUTE a nepřítomnost cizích grantů a oba indexy.
+V transakci s rollbackem provede blokaci, ruční ukončení a expiraci. Po blokaci
+a ručním ukončení ověří také stav účtu a čas změny, identifikátory, původce,
+důvody, plán na 86 400 sekund, hranice účinnosti a zachování staršího záznamu.
+Při chybě nastavení nepřipojujte aplikaci. Starší zálohy se při testu nepovyšují.
+
+U V4 a V5 skript prověří hranici evidence, rozšíření, klíče, povinné sloupce obou
 nových tabulek, generovaný rozsah, omezení a index. V PostgreSQL 18 vyžaduje
 u omezení současně vynucování (`conenforced`) a dokončenou validaci
 (`convalidated`). Samotné `attnotnull` může označovat i dosud nevalidované
@@ -390,6 +444,7 @@ docker compose up -d --wait db
 tmp=$(mktemp -d)
 tar -xf backups/current.tar -C "$tmp" squares.dump identity_db.dump SHA256SUMS
 (cd "$tmp" && sha256sum -c SHA256SUMS)
+docker compose exec -T db psql -X -U postgres -d squares -v ON_ERROR_STOP=1 -c 'ALTER DEFAULT PRIVILEGES FOR ROLE squares REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC'
 docker compose exec -T db pg_restore -U postgres -d squares --role=squares --no-owner --single-transaction --exit-on-error < "$tmp/squares.dump"
 docker compose exec -T db pg_restore -U postgres -d identity_db --role=identity_app --no-owner --single-transaction --exit-on-error < "$tmp/identity_db.dump"
 rm -f "$tmp/squares.dump" "$tmp/identity_db.dump" "$tmp/SHA256SUMS"

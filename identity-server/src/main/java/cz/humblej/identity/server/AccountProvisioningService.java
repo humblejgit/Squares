@@ -6,7 +6,6 @@ import java.util.UUID;
 
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
@@ -19,7 +18,7 @@ class AccountProvisioningService {
         this.clock = clock;
     }
 
-    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    @Transactional
     AccountRecord resolveAccount(Jwt jwt) {
         String issuer = jwt.getIssuer().toString();
         String subject = jwt.getSubject();

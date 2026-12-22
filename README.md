@@ -16,7 +16,10 @@ pomoci vlastnosti `squares.dataDir`.
 
 **Vývojová meziverze R4B.2b není určena k nasazení.**
 Při přechodu z verze 4.6.1, 4.6.2 nebo 4.7.0 se místní SQLite nemění.
-Server při startu použije novou migraci Flyway V4 pro historii blokací v PostgreSQL.
+Server při startu použije migraci Flyway V4 pro historii blokací v PostgreSQL
+a V5 pro přechody stavu účtu. Plánované ukončení se vyhodnotí při každém
+osobním požadavku i v pravidelných dávkách. Správcovský nástroj a posuzování
+jednotlivých her podle doby blokace dosud nejsou součástí této verze.
 Před upgradem je nutná ověřená párová záloha a odstavení starých zápisů.
 Podrobnosti uvádí [postup přechodu a obnovy](deploy/dev01/README.md#historie-blokací-v4).
 

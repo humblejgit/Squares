@@ -8,7 +8,6 @@ import java.util.Objects;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 import cz.humblej.identity.server.IdentityService;
 import cz.humblej.identity.server.ResolvedIdentity;
@@ -25,17 +24,16 @@ class ProfileService {
         this.clock = clock;
     }
 
-    @Transactional
     PublicPlayerResponse getProfile(Jwt jwt) {
-        ResolvedIdentity identity = identityService.resolveIdentity(jwt);
-        return repository.findPlayer(identity.playerId())
-                .map(PublicPlayerResponse::from)
-                .orElse(null);
+        return identityService.withIdentity(jwt, identity -> repository.findPlayer(identity.playerId())
+                .map(PublicPlayerResponse::from).orElse(null));
     }
 
-    @Transactional
     ProfileMutation putProfile(Jwt jwt, PutProfileRequest request) {
-        ResolvedIdentity identity = identityService.resolveIdentityForUpdate(jwt);
+        return identityService.withIdentity(jwt, identity -> putProfile(identity, request));
+    }
+
+    private ProfileMutation putProfile(ResolvedIdentity identity, PutProfileRequest request) {
         String handle = request.handle().toLowerCase(Locale.ROOT);
         PlayerRecord existing = repository.findPlayer(identity.playerId()).orElse(null);
 

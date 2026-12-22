@@ -152,13 +152,25 @@ může MVC odmítnout vadné UUID, chybějící hlavičku, nečitelný JSON nebo
 neplatná pole ještě před kontrolou účtu. Kontrola účtu předchází hledání
 osobního zdroje, kontrole instalace, kolizím profilu a porovnání podání.
 
-Samostatná transakce zajišťuje existenci účtu a vazby OIDC. Vnější transakce
-načte řádek účtu znovu pomocí SELECT FOR UPDATE. V tomto okamžiku rozhodne
-o přístupu před případným vznikem hráče. Zámek drží až do potvrzení nebo
-vrácení této operace. Při podání následuje kontrola instalace a zámek hry.
+První transakce zajišťuje existenci účtu a vazby OIDC. Až po jejím ukončení
+začne transakce osobní operace. Obě mohou postupně použít stejné připojení.
+Druhá transakce načte účet pomocí SELECT FOR UPDATE, pod zámkem vyhodnotí
+konec blokace a rozhodne o přístupu před případným vznikem hráče. Zámek drží
+do konce operace. Při podání následuje kontrola instalace a zámek hry.
 Osobní čtení stejného účtu se proto mohou navzájem zdržet.
 
-Tato meziverze neřeší časové intervaly blokace ani způsobilost her po odblokování.
+Jakmile uplyne plánovaný konec platné blokace, požadavek může pokračovat
+bez čekání na pravidelnou dávku. Po expiraci vytvoří server bod návratu.
+Při následné chybě osobní operace vrátí změny od tohoto bodu včetně případně
+založeného hráče, potvrdí expiraci a předá původní chybu obsluze API.
+Při selhání celé transakce se konec znovu vyhodnotí při další kontrole.
+DELETED se automaticky neobnovuje. Při rozporu stavu s otevřeným intervalem
+nebo při skutečném odblokování zaznamenaném v budoucnosti vrátí server
+HTTP 403 bez úprav historie. To platí i po uplynutí plánovaného konce.
+Pozdější zpracování expirace se skutečným časem nejvýše rovným času
+rozhodnutí je přípustné.
+
+Tato meziverze ještě neposuzuje způsobilost her po odblokování.
 Klient 4.7.0 může po 403 při odesílání označit položku DEAD.
 Meziverze není určena k nasazení.
 

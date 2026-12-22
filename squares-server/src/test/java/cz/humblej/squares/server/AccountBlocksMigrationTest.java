@@ -395,5 +395,100 @@ class AccountBlocksMigrationTest {
                 """, Boolean.class, START, END));
         block(restored, owner, END, null, "2022-01-03 19:00Z");
         rejects("23P01", () -> block(restored, owner, START, null, END));
+
+        assertEquals(1, flyway(db, "5").migrate().migrationsExecuted);
+        verifyV5(db);
+        assertEquals(before, snapshot(db));
+        assertEquals(blocks, db.queryForList("SELECT row_to_json(b)::text FROM account_blocks b ORDER BY block_id",
+                String.class));
+        pair("v5");
+        var latest = database("restored_v5");
+        latest.execute("ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC");
+        restore("v5", "squares", "restored_v5", "squares");
+        verifyV5(latest);
+        assertEquals(before, snapshot(latest));
+        assertEquals(blocks, latest.queryForList(
+                "SELECT row_to_json(b)::text FROM account_blocks b ORDER BY block_id", String.class));
+        UUID id = account(latest, "ACTIVE");
+        UUID blockId = UUID.randomUUID();
+        assertEquals("CREATED", latest.queryForObject("SELECT block_account(?,?,'test','probe')",
+                String.class, id, blockId));
+        assertEquals("BLOCKED", latest.queryForObject("SELECT expire_account(?)", String.class, id));
+        assertEquals("UNBLOCKED", latest.queryForObject("SELECT unblock_account(?,?,'test','probe')",
+                String.class, id, blockId));
+    }
+
+    private void verifyV5(JdbcTemplate db) {
+        Flyway flyway = flyway(db, "5");
+        flyway.validate();
+        assertEquals(0, flyway.migrate().migrationsExecuted);
+        assertEquals(List.of("1", "2", "3", "4", "5"), db.queryForList(
+                "SELECT version FROM flyway_schema_history WHERE success ORDER BY installed_rank", String.class));
+        assertEquals(1430792551, db.queryForObject(
+                "SELECT checksum FROM flyway_schema_history WHERE version='5'", Integer.class));
+        assertEquals(4, db.queryForObject("""
+                SELECT count(*) FROM pg_proc p WHERE pronamespace='public'::regnamespace
+                AND proname IN ('account_block_transition','block_account','unblock_account','expire_account')
+                AND NOT prosecdef AND proowner='squares'::regrole
+                AND has_function_privilege('squares',p.oid,'EXECUTE')
+                AND NOT has_function_privilege('identity_app',p.oid,'EXECUTE')
+                AND NOT EXISTS (SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) acl
+                                WHERE acl.grantee <> p.proowner AND acl.privilege_type = 'EXECUTE')
+                """, Integer.class));
+        assertTrue(db.queryForObject("SELECT to_regclass('account_blocks_due') IS NOT NULL", Boolean.class));
+    }
+
+    @Test
+    void upgradeV3DirectlyToV5() {
+        var db = database("direct_upgrade");
+        flyway(db, "3").migrate();
+        UUID owner = seed(db);
+        var before = snapshot(db);
+        assertEquals(2, flyway(db, "5").migrate().migrationsExecuted);
+        verifyV5(db);
+        assertEquals(before, snapshot(db));
+        assertEquals("BLOCKED", db.queryForObject("SELECT expire_account(?)", String.class, owner));
+        UUID legacy = db.queryForObject("SELECT block_id FROM account_blocks WHERE account_id=? AND origin='LEGACY'",
+                UUID.class, owner);
+        assertEquals("UNBLOCKED", db.queryForObject(
+                "SELECT unblock_account(?,?,'test','end')", String.class, owner, legacy));
+    }
+
+    @Test
+    void freshV5RejectsInvalidTransitionsAndNeverExtendsOrReplaysBlocks() {
+        var db = database("fresh_v5");
+        assertEquals(5, flyway(db, "5").migrate().migrationsExecuted);
+        verifyV5(db);
+        UUID id = account(db, "ACTIVE");
+        UUID first = UUID.randomUUID();
+        UUID second = UUID.randomUUID();
+        String create = "SELECT block_account(?,?,'operator','test',?)";
+        String close = "SELECT unblock_account(?,?,'operator','closed')";
+        for (long invalid : new long[]{0, -1, 2147483648L}) {
+            rejects("22023", () -> db.queryForObject(create, String.class, id, first, invalid));
+        }
+        rejects("22023", () -> db.queryForObject("SELECT block_account(?,?,' ','reason')", String.class, id, first));
+        rejects("22023", () -> db.queryForObject("SELECT block_account(?,?,'op','')", String.class, id, first));
+        rejects("22023", () -> db.queryForObject(close, String.class, id, null));
+        assertEquals("MISSING", db.queryForObject(create, String.class, UUID.randomUUID(), first, 60));
+        assertEquals("DELETED", db.queryForObject(create, String.class, account(db, "DELETED"), first, 60));
+        assertEquals("INCONSISTENT", db.queryForObject(create, String.class, account(db, "BLOCKED"), first, 60));
+        assertEquals("CREATED", db.queryForObject(create, String.class, id, first, 86400));
+        assertEquals("UNCHANGED", db.queryForObject(create, String.class, id, first, 86400));
+        assertEquals("STALE", db.queryForObject(create, String.class, id, first, 90000));
+        assertEquals("BLOCKED", db.queryForObject(create, String.class, id, second, 90000));
+        assertTrue(db.queryForObject("""
+                SELECT scheduled_end_at-blocked_at=interval '24 hours' AND blocked_at=updated_at
+                FROM account_blocks JOIN accounts USING(account_id) WHERE block_id=?
+                """, Boolean.class, first));
+        assertEquals("UNBLOCKED", db.queryForObject(close, String.class, id, first));
+        assertEquals("STALE", db.queryForObject(close, String.class, id, first));
+        assertEquals("STALE", db.queryForObject(create, String.class, id, first, 86400));
+        assertEquals("CREATED", db.queryForObject(create, String.class, id, second, null));
+        assertEquals("STALE", db.queryForObject(close, String.class, id, first));
+        assertEquals("BLOCKED", db.queryForObject("SELECT expire_account(?)", String.class, id));
+        assertEquals(2, db.queryForObject("SELECT count(*) FROM account_blocks WHERE account_id=?", Integer.class, id));
+        assertTrue(db.queryForObject("SELECT upper_inf(effective_period) FROM account_blocks WHERE block_id=?",
+                Boolean.class, second));
     }
 }

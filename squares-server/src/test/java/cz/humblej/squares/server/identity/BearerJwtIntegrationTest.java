@@ -57,7 +57,8 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static cz.humblej.squares.server.identity.IdentityApiIntegrationTest.localSubmission;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = "server.address=127.0.0.1")
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "server.address=127.0.0.1", "humblej.identity.block-expiry-delay=PT1S"})
 @Testcontainers
 @ExtendWith(OutputCaptureExtension.class)
 class BearerJwtIntegrationTest {
@@ -178,6 +179,7 @@ class BearerJwtIntegrationTest {
     private List<String> snapshot() {
         return jdbc.queryForList("""
                 SELECT row_to_json(a)::text FROM accounts a
+                UNION ALL SELECT row_to_json(b)::text FROM account_blocks b
                 UNION ALL SELECT row_to_json(i)::text FROM account_identities i
                 UNION ALL SELECT row_to_json(p)::text FROM player_identities p
                 UNION ALL SELECT row_to_json(s)::text FROM players s
@@ -300,7 +302,8 @@ class BearerJwtIntegrationTest {
             UUID player = UUID.randomUUID();
             UUID installation = UUID.randomUUID();
             UUID game = UUID.randomUUID();
-            jdbc.update("INSERT INTO accounts VALUES (?, ?, now(), now())", account, populated ? "ACTIVE" : state);
+            jdbc.update("INSERT INTO accounts VALUES (?, 'ACTIVE', now(), now())", account);
+            UUID block = UUID.randomUUID();
             jdbc.update("INSERT INTO account_identities VALUES (?, ?, ?, now())", ISSUER, claims.get("sub"), account);
             List<String> reads = List.of(ME, PROFILE, ME + "/leaderboards/casual", GAMES + game);
             if (populated) {
@@ -319,7 +322,12 @@ class BearerJwtIntegrationTest {
                     headOnWire(path, token, 200);
                 }
                 authenticated(get(GAMES + game), otherToken).andExpect(status().isNotFound());
-                jdbc.update("UPDATE accounts SET status=? WHERE account_id=?", state, account);
+            }
+            if (state.equals("BLOCKED")) {
+                assertEquals("CREATED", jdbc.queryForObject(
+                        "SELECT block_account(?,?,'test','test')", String.class, account, block));
+            } else {
+                jdbc.update("UPDATE accounts SET status='DELETED' WHERE account_id=?", account);
             }
             UUID revoked = UUID.randomUUID();
             if (populated) {
@@ -365,11 +373,31 @@ class BearerJwtIntegrationTest {
             }
             assertEquals(before, snapshot());
             if (populated && state.equals("BLOCKED")) {
-                jdbc.update("UPDATE accounts SET status='ACTIVE' WHERE account_id=?", account);
+                assertEquals("UNBLOCKED", jdbc.queryForObject(
+                        "SELECT unblock_account(?,?,'test','end')", String.class, account, block));
                 authenticated(submit(game, installation, player), token).andExpect(status().isOk());
                 request(token, null, output).andExpect(status().isOk())
                         .andExpect(jsonPath("$.playerId").value(player.toString()));
             }
+        }
+    }
+
+    @Test
+    void schedulerClosesDueBlockWithoutPersonalRequest() throws Exception {
+        UUID id = UUID.randomUUID();
+        jdbc.update("INSERT INTO accounts VALUES (?, 'BLOCKED', now(), now())", id);
+        jdbc.update("""
+                INSERT INTO account_blocks (block_id,account_id,blocked_at,scheduled_end_at,reason,blocked_by,origin)
+                VALUES (gen_random_uuid(),?,now()-interval '2 hours',now()-interval '1 hour','test','test','ADMIN')
+                """, id);
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(15);
+        while (!jdbc.queryForObject("""
+                SELECT status='ACTIVE' AND unblocked_by='system:expiry' AND updated_at=unblocked_at
+                  AND unblocked_at > scheduled_end_at AND upper(effective_period)=scheduled_end_at
+                FROM accounts JOIN account_blocks USING(account_id) WHERE account_id=?
+                """, Boolean.class, id)) {
+            assertTrue(System.nanoTime() < deadline, "Scheduled expiry did not run");
+            java.util.concurrent.TimeUnit.MILLISECONDS.sleep(50);
         }
     }
 

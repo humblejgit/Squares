@@ -18,7 +18,6 @@ import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.ObjectNode;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 import cz.humblej.identity.server.IdentityService;
 import cz.humblej.identity.server.ResolvedIdentity;
@@ -48,18 +47,18 @@ class GameSubmissionService {
         this.metadata = metadata;
     }
 
-    @Transactional
     GameSubmissionStatusResponse get(Jwt jwt, UUID gameId) {
-        ResolvedIdentity identity = identityService.resolveIdentity(jwt);
-        return repository.find(gameId, identity.playerId())
-                .map(SubmissionRecord::response)
-                .orElseThrow(SubmissionNotFoundException::new);
+        return identityService.withIdentity(jwt, identity -> repository.find(gameId, identity.playerId())
+                .map(SubmissionRecord::response).orElseThrow(SubmissionNotFoundException::new));
     }
 
-    @Transactional
     SubmissionMutation put(Jwt jwt, UUID gameId, UUID installationId,
                            PutGameSubmissionRequest request) {
-        ResolvedIdentity identity = identityService.resolveIdentityForUpdate(jwt);
+        return identityService.withIdentity(jwt, identity -> put(identity, gameId, installationId, request));
+    }
+
+    private SubmissionMutation put(ResolvedIdentity identity, UUID gameId, UUID installationId,
+                                   PutGameSubmissionRequest request) {
         if (!repository.installationExists(identity.accountId(), installationId)) {
             throw new InstallationNotRegisteredException();
         }

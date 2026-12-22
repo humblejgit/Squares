@@ -34,6 +34,9 @@ CREATE DATABASE squares OWNER squares;
 CREATE DATABASE identity_db OWNER identity_app;
 REVOKE ALL ON DATABASE squares FROM PUBLIC;
 REVOKE ALL ON DATABASE identity_db FROM PUBLIC;
+-- Dumps omit ACLs. Secure function creation before pg_restore switches to squares.
+\connect squares
+ALTER DEFAULT PRIVILEGES FOR ROLE squares REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
 SQL
 for db in squares identity_db; do
     role=squares
@@ -48,6 +51,8 @@ SET LOCAL TIME ZONE 'UTC';
 DO $check$
 DECLARE
     history text[];
+    signature text;
+    fn regprocedure;
     test_account uuid := gen_random_uuid();
     test_block uuid := gen_random_uuid();
     start_time constant timestamptz := '2026-01-03 15:00Z';
@@ -55,12 +60,18 @@ DECLARE
     early_end constant timestamptz := '2026-01-03 17:40Z';
     period tstzrange;
     probe record;
+    previous_block uuid := gen_random_uuid();
+    previous_row jsonb;
+    created_at_probe timestamptz;
+    probe_time timestamptz;
     failed_constraint text;
     v3 constant text[] := ARRAY[
         '1:V1__create_identities.sql:978026197',
         '2:V2__create_games.sql:-475367721',
         '3:V3__create_casual_leaderboard.sql:-2099425115'
     ];
+    v4 constant text[] := array_append(v3, '4:V4__create_account_blocks.sql:1251638628');
+    v5 constant text[] := array_append(v4, '5:V5__account_block_transitions.sql:1430792551');
 BEGIN
     SELECT array_agg(CASE WHEN success AND type = 'SQL' THEN
         version || ':' || script || ':' || checksum END ORDER BY installed_rank)
@@ -81,7 +92,7 @@ BEGIN
             RAISE EXCEPTION 'Unexpected V4 objects in V3';
         END IF;
         RAISE NOTICE 'Validated historical V3 without upgrade';
-    ELSIF history = array_append(v3, '4:V4__create_account_blocks.sql:1251638628') THEN
+    ELSIF history = v4 OR history = v5 THEN
         PERFORM block_id, account_id, blocked_at, scheduled_end_at, unblocked_at,
                 reason, blocked_by, unblocked_by, unblock_reason, origin, effective_period
         FROM account_blocks LIMIT 0;
@@ -214,6 +225,86 @@ BEGIN
             RAISE EXCEPTION 'V4 invalid manual period';
         END IF;
         RAISE NOTICE 'Validated V4 account block history';
+        IF history = v5 THEN
+            FOREACH signature IN ARRAY ARRAY[
+                'public.account_block_transition(text,uuid,uuid,text,text,bigint)',
+                'public.block_account(uuid,uuid,text,text,bigint)',
+                'public.unblock_account(uuid,uuid,text,text)',
+                'public.expire_account(uuid)'
+            ] LOOP
+                fn := to_regprocedure(signature);
+                IF fn IS NULL OR NOT EXISTS (
+                    SELECT FROM pg_proc p WHERE p.oid = fn AND p.proowner = 'squares'::regrole
+                    AND NOT p.prosecdef AND p.prorettype = 'text'::regtype
+                    AND has_function_privilege('squares', p.oid, 'EXECUTE')
+                    AND NOT has_function_privilege('identity_app', p.oid, 'EXECUTE')
+                    AND NOT EXISTS (SELECT FROM aclexplode(coalesce(p.proacl, acldefault('f',p.proowner))) acl
+                                    WHERE acl.grantee <> p.proowner AND acl.privilege_type = 'EXECUTE')
+                ) THEN
+                    RAISE EXCEPTION 'Invalid V5 function or permissions: %', signature;
+                END IF;
+            END LOOP;
+            IF to_regclass('public.account_blocks_due') IS NULL THEN
+                RAISE EXCEPTION 'Missing V5 expiry index';
+            END IF;
+            IF to_regclass('public.account_blocks_closed_at') IS NULL THEN
+                RAISE EXCEPTION 'Missing V5 closure index';
+            END IF;
+            test_account := gen_random_uuid();
+            test_block := gen_random_uuid();
+            INSERT INTO accounts VALUES (test_account,'ACTIVE',now(),now());
+            INSERT INTO account_blocks AS b (block_id,account_id,blocked_at,unblocked_at,
+                reason,blocked_by,unblocked_by,unblock_reason,origin)
+            VALUES (previous_block,test_account,now()-interval '2 days',now()-interval '1 day',
+                'prior','first','second','closed','ADMIN') RETURNING to_jsonb(b) INTO previous_row;
+            probe_time := clock_timestamp();
+            IF block_account(test_account,test_block,'probe','test',86400) IS DISTINCT FROM 'CREATED' THEN
+                RAISE EXCEPTION 'V5 block failed';
+            END IF;
+            SELECT blocked_at INTO created_at_probe
+            FROM accounts JOIN account_blocks USING (account_id)
+            WHERE account_id=test_account AND block_id=test_block AND status='BLOCKED'
+                AND updated_at=blocked_at AND blocked_at BETWEEN probe_time AND clock_timestamp()
+                AND origin='ADMIN' AND blocked_by='probe' AND reason='test'
+                AND unblocked_at IS NULL AND unblocked_by IS NULL AND unblock_reason IS NULL
+                AND scheduled_end_at=blocked_at+interval '86400 seconds'
+                AND effective_period=tstzrange(blocked_at,scheduled_end_at,'[)');
+            IF NOT FOUND OR (SELECT count(*) FROM account_blocks WHERE account_id=test_account) <> 2
+                OR NOT EXISTS (SELECT FROM account_blocks b WHERE block_id=previous_block
+                               AND to_jsonb(b)=previous_row) THEN
+                RAISE EXCEPTION 'V5 inconsistent block';
+            END IF;
+            probe_time := clock_timestamp();
+            IF unblock_account(test_account,test_block,'closer','end') IS DISTINCT FROM 'UNBLOCKED' THEN
+                RAISE EXCEPTION 'V5 unblock failed';
+            END IF;
+            IF NOT EXISTS (
+                SELECT FROM accounts JOIN account_blocks USING (account_id)
+                WHERE account_id=test_account AND block_id=test_block AND status='ACTIVE'
+                    AND blocked_at=created_at_probe AND scheduled_end_at=blocked_at+interval '86400 seconds'
+                    AND origin='ADMIN' AND blocked_by='probe' AND reason='test'
+                    AND updated_at=unblocked_at AND unblocked_at BETWEEN probe_time AND clock_timestamp()
+                    AND unblocked_at<scheduled_end_at AND unblocked_by='closer' AND unblock_reason='end'
+                    AND effective_period=tstzrange(blocked_at,unblocked_at,'[)')
+            ) OR (SELECT count(*) FROM account_blocks WHERE account_id=test_account) <> 2
+                OR NOT EXISTS (SELECT FROM account_blocks b WHERE block_id=previous_block
+                               AND to_jsonb(b)=previous_row) THEN
+                RAISE EXCEPTION 'V5 inconsistent unblock';
+            END IF;
+            test_account := gen_random_uuid();
+            INSERT INTO accounts VALUES (test_account,'BLOCKED',now(),now());
+            INSERT INTO account_blocks (block_id,account_id,blocked_at,scheduled_end_at,reason,blocked_by,origin)
+            VALUES (gen_random_uuid(),test_account,now()-interval '2 hours',now()-interval '1 hour','probe','test','ADMIN');
+            IF expire_account(test_account) IS DISTINCT FROM 'EXPIRED' THEN
+                RAISE EXCEPTION 'V5 expiry failed';
+            END IF;
+            IF NOT EXISTS (SELECT FROM accounts JOIN account_blocks USING (account_id)
+                           WHERE account_id=test_account AND status='ACTIVE' AND unblocked_by='system:expiry'
+                           AND updated_at=unblocked_at AND upper(effective_period)=scheduled_end_at) THEN
+                RAISE EXCEPTION 'V5 inconsistent expiry';
+            END IF;
+            RAISE NOTICE 'Validated V5 transitions and privileges';
+        END IF;
     ELSE
         RAISE EXCEPTION 'Unexpected Flyway history';
     END IF;

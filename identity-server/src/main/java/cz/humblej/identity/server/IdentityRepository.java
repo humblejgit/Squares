@@ -61,6 +61,10 @@ class IdentityRepository {
                 accountId).stream().findFirst();
     }
 
+    String expireAccount(UUID accountId) {
+        return jdbc.queryForObject("SELECT public.expire_account(?)", String.class, accountId);
+    }
+
     Optional<PlayerIdentityRecord> findPlayerIdentity(UUID accountId) {
         List<PlayerIdentityRecord> identities = jdbc.query("""
                 SELECT player_id, account_id, created_at

@@ -48,11 +48,9 @@ class LeaderboardService {
                 nextCursor, Instant.now(clock));
     }
 
-    // Resolving a personal request locks the account and may create its player.
-    @Transactional
     Optional<LeaderboardEntryResponse> getMyCasualEntry(Jwt jwt) {
-        return repository.findCasualPlayer(
-                identities.resolveIdentity(jwt).playerId()).map(LeaderboardRow::response);
+        return identities.withIdentity(jwt, identity ->
+                repository.findCasualPlayer(identity.playerId()).map(LeaderboardRow::response));
     }
 
     private static String encodeCursor(long rank) {

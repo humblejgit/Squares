@@ -106,4 +106,27 @@ CREATE TEMP TABLE flags(n integer, CONSTRAINT disabled CHECK(n > 0) NOT ENFORCED
 ALTER TABLE flags ADD CONSTRAINT pending CHECK(n > 0) NOT VALID;
 SELECT conname,conenforced,convalidated FROM pg_constraint WHERE conrelid='flags'::regclass ORDER BY conname;
 SQL
+sql postgres <<< 'CREATE DATABASE v4_source TEMPLATE pristine OWNER squares;'
+{
+    echo 'SET ROLE squares; BEGIN;'
+    cat "$identity/V5__account_block_transitions.sql"
+    echo "INSERT INTO flyway_schema_history VALUES (5,'5','SQL','V5__account_block_transitions.sql',1430792551,true); COMMIT;"
+} | sql v4_source
+sql postgres <<< 'DROP DATABASE squares; ALTER DATABASE v4_source RENAME TO squares; REVOKE ALL ON DATABASE squares FROM PUBLIC;'
+check_archive V5 file pass
+# Preserve signatures, ownership and ACLs. Simulate success without changing either table.
+sql squares <<'SQL'
+SET ROLE squares;
+CREATE OR REPLACE FUNCTION unblock_account(uuid,uuid,text,text)
+RETURNS text LANGUAGE sql SECURITY INVOKER AS $$ SELECT 'UNBLOCKED'::text $$;
+SQL
+check_archive noopUnblock stdin 'V5 inconsistent unblock'
+sql squares <<'SQL'
+SET ROLE squares;
+CREATE OR REPLACE FUNCTION block_account(uuid,uuid,text,text,bigint DEFAULT NULL)
+RETURNS text LANGUAGE sql SECURITY INVOKER AS $$ SELECT 'CREATED'::text $$;
+SQL
+check_archive noopBoth file 'V5 inconsistent block'
+sql squares <<< 'SET ROLE squares; ALTER FUNCTION expire_account(uuid) SECURITY DEFINER;'
+check_archive unsafeV5 stdin 'Invalid V5 function or permissions'
 if ((failures)); then echo "$failures unexpected restore results" >&2; exit 1; fi

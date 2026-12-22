@@ -57,7 +57,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = "server.address=127.0.0.1")
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "server.address=127.0.0.1", "spring.datasource.hikari.maximum-pool-size=8",
+        "humblej.identity.block-expiry-delay=PT1H"})
 @Testcontainers
 @Import({IdentityApiIntegrationTest.TestJwtConfiguration.class, IdentityApiIntegrationTest.TestLeaderboard.class})
 class IdentityApiIntegrationTest {
@@ -759,6 +761,7 @@ class IdentityApiIntegrationTest {
                 original));
     }
 
+    // Direct BLOCKED fixtures deliberately exercise a missing history row (fail closed).
     private String mappedAccount(String state) {
         String subject = unique("mapped");
         UUID account = UUID.randomUUID();
@@ -933,6 +936,324 @@ class IdentityApiIntegrationTest {
             }
         } finally {
             workers.shutdownNow();
+        }
+    }
+
+    @Autowired private cz.humblej.identity.server.AccountBlockExpiry expiry;
+
+    @ParameterizedTest
+    @ValueSource(strings = {"effective", "pastPlan", "futureStart"})
+    void futureClosureDeniesAccessAndPreservesHistory(String scenario) throws Exception {
+        String subject = mappedAccount("ACTIVE");
+        UUID account = accountId(subject);
+        UUID block = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO account_blocks (block_id,account_id,blocked_at,scheduled_end_at,unblocked_at,
+                    reason,blocked_by,unblocked_by,unblock_reason,origin)
+                VALUES (?,?,now()+CASE WHEN ? THEN interval '1 hour' ELSE interval '-2 hours' END,
+                    CASE WHEN ? THEN now()-interval '1 hour' END,now()+interval '2 hours',
+                    'original','owner','operator','closed','ADMIN')
+                """, block, account, scenario.equals("futureStart"), scenario.equals("pastPlan"));
+        assertEquals(scenario.equals("effective"), jdbc.queryForObject(
+                "SELECT effective_period @> now() FROM account_blocks WHERE block_id=?", Boolean.class, block));
+        String snapshot = """
+                SELECT to_jsonb(a)::text, to_jsonb(b)::text AS history
+                FROM accounts a JOIN account_blocks b USING(account_id) WHERE account_id=?
+                """;
+        var before = jdbc.queryForList(snapshot, account);
+        String expiry = jdbc.queryForObject("SELECT expire_account(?)", String.class, account);
+        int response = mockMvc.perform(get("/api/v1/me").with(identity(subject))).andReturn().getResponse().getStatus();
+        assertEquals(List.of("INCONSISTENT", 403), List.of(expiry, response));
+        assertEquals("INCONSISTENT", jdbc.queryForObject(
+                "SELECT unblock_account(?,?,'test','end')", String.class, account, block));
+        assertEquals("INCONSISTENT", jdbc.queryForObject(
+                "SELECT block_account(?,gen_random_uuid(),'test','new')", String.class, account));
+        assertEquals(before, jdbc.queryForList(snapshot, account));
+        assertEquals(account, accountId(subject));
+        assertEquals(0, count("SELECT count(*) FROM player_identities WHERE account_id=?", account));
+    }
+
+    @Test
+    void delayedClosureInThePastAllowsAccessAndNewBlock() throws Exception {
+        String subject = mappedAccount("ACTIVE");
+        UUID account = accountId(subject);
+        UUID block = dueBlock(account);
+        jdbc.update("""
+                UPDATE account_blocks SET unblocked_at=now()-interval '10 minutes',
+                    unblocked_by='system:expiry',unblock_reason='late' WHERE block_id=?
+                """, block);
+        assertEquals("ACTIVE", jdbc.queryForObject("SELECT expire_account(?)", String.class, account));
+        mockMvc.perform(get("/api/v1/me").with(identity(subject))).andExpect(status().isOk());
+        assertEquals("CREATED", jdbc.queryForObject(
+                "SELECT block_account(?,gen_random_uuid(),'test','new')", String.class, account));
+        assertTrue(jdbc.queryForObject("""
+                SELECT upper(effective_period)=scheduled_end_at AND unblocked_at>scheduled_end_at
+                FROM account_blocks WHERE block_id=?
+                """, Boolean.class, block));
+    }
+
+    private UUID dueBlock(UUID account) {
+        UUID id = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO account_blocks (block_id,account_id,blocked_at,scheduled_end_at,reason,blocked_by,origin)
+                VALUES (?,?,now()-interval '2 hours',now()-interval '1 hour','test','test','ADMIN')
+                """, id, account);
+        return id;
+    }
+
+    @Test
+    void requestExpiresBeforePlayerCreationAndSurvivesBusinessRollback() throws Exception {
+        String subject = mappedAccount("BLOCKED");
+        UUID account = accountId(subject);
+        dueBlock(account);
+        UUID game = UUID.randomUUID();
+        submit(subject, UUID.randomUUID(), game, localSubmission(UUID.randomUUID(), 8), 403);
+        assertTrue(jdbc.queryForObject("""
+                SELECT status='ACTIVE' AND updated_at=unblocked_at AND unblocked_by='system:expiry'
+                    AND unblocked_at>scheduled_end_at AND upper(effective_period)=scheduled_end_at
+                FROM accounts JOIN account_blocks USING(account_id) WHERE account_id=?
+                """, Boolean.class, account));
+        assertEquals(0, count("SELECT count(*) FROM player_identities WHERE account_id=?", account));
+        assertEquals(0, count("SELECT count(*) FROM games WHERE game_id=?", game));
+        resolvePlayerId(subject);
+        String direct = mappedAccount("BLOCKED");
+        dueBlock(accountId(direct));
+        registerAndroid(direct, UUID.randomUUID(), 201);
+    }
+
+    @Test
+    void failedSqlAfterExpiryRollsBackPlayerButKeepsClosure() throws Exception {
+        String handle = unique("reserved").substring(0, 20);
+        putProfile(unique("holder"), handle, "Owner");
+        String subject = mappedAccount("BLOCKED");
+        UUID account = accountId(subject);
+        dueBlock(account);
+        mockMvc.perform(put("/api/v1/me/profile").with(identity(subject))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"handle":"%s","displayName":"Second"}
+                                """.formatted(handle)))
+                .andExpect(status().isConflict());
+        assertEquals(0, count("SELECT count(*) FROM player_identities WHERE account_id=?", account));
+        assertEquals(1, count("""
+                SELECT count(*) FROM accounts JOIN account_blocks USING(account_id)
+                WHERE account_id=? AND status='ACTIVE' AND updated_at=unblocked_at
+                """, account));
+    }
+
+    @Test
+    void mismatchAndDeletedNeverGrantAccessOrRewriteHistory() throws Exception {
+        for (String state : List.of("ACTIVE", "DELETED")) {
+            String subject = mappedAccount(state);
+            UUID account = accountId(subject);
+            UUID block = dueBlock(account);
+            mockMvc.perform(get("/api/v1/me").with(identity(subject))).andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.code").value(state.equals("ACTIVE") ? "forbidden" : "account-deleted"));
+            expiry.expireBatch();
+            assertEquals(state, jdbc.queryForObject("SELECT status FROM accounts WHERE account_id=?", String.class, account));
+            assertEquals(1, count("SELECT count(*) FROM account_blocks WHERE block_id=? AND unblocked_at IS NULL", block));
+            assertEquals(0, count("SELECT count(*) FROM player_identities WHERE account_id=?", account));
+        }
+    }
+
+    @Test
+    void boundedSweepsSkipLockedAccountAndResumeLater() throws Exception {
+        UUID locked = accountId(mappedAccount("BLOCKED"));
+        dueBlock(locked);
+        for (int n = 0; n < 33; n++) {
+            dueBlock(accountId(mappedAccount("BLOCKED")));
+        }
+        try (Connection first = dataSource.getConnection()) {
+            backend(first);
+            try (var lock = first.prepareStatement("SELECT 1 FROM accounts WHERE account_id=? FOR UPDATE")) {
+                lock.setObject(1, locked);
+                lock.executeQuery().close();
+                assertEquals(32, expiry.expireBatch());
+                assertEquals(1, expiry.expireBatch());
+                assertEquals(0, expiry.expireBatch());
+                assertEquals("BLOCKED", jdbc.queryForObject("SELECT status FROM accounts WHERE account_id=?",
+                        String.class, locked));
+            } finally {
+                first.rollback();
+            }
+        }
+        assertEquals(1, expiry.expireBatch());
+        assertEquals(0, expiry.expireBatch());
+    }
+
+    @Test
+    void twoSweepTransactionsShareWorkWithoutWaiting() throws Exception {
+        for (int n = 0; n < 34; n++) {
+            dueBlock(accountId(mappedAccount("BLOCKED")));
+        }
+        var tx = new org.springframework.transaction.support.TransactionTemplate(
+                applicationContext.getBean(org.springframework.transaction.PlatformTransactionManager.class));
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            tx.executeWithoutResult(status -> {
+                assertEquals(32, expiry.expireBatch());
+                Future<Integer> second = worker.submit(expiry::expireBatch);
+                try {
+                    assertEquals(2, second.get(10, TimeUnit.SECONDS));
+                } catch (Exception failure) {
+                    throw new AssertionError("Second sweep did not skip locked accounts", failure);
+                }
+                status.setRollbackOnly();
+            });
+            assertEquals(32, expiry.expireBatch());
+            assertEquals(0, expiry.expireBatch());
+        } finally {
+            worker.shutdownNow();
+        }
+    }
+
+    @Test
+    void gameWriteWaitsForBlockAndDoesNotSaveAfterCommit() throws Exception {
+        String subject = mappedAccount("ACTIVE");
+        UUID account = accountId(subject);
+        UUID player = resolvePlayerId(subject);
+        UUID device = registerInstallation(subject);
+        UUID game = UUID.randomUUID();
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try (Connection first = dataSource.getConnection()) {
+            int pid = backend(first);
+            try (var block = first.prepareStatement("SELECT block_account(?,gen_random_uuid(),'test','test')")) {
+                block.setObject(1, account);
+                try (var result = block.executeQuery()) {
+                    assertTrue(result.next());
+                    assertEquals("CREATED", result.getString(1));
+                }
+                Future<?> writer = worker.submit(() -> {
+                    submit(subject, device, game, localSubmission(player, 8), 403);
+                    return null;
+                });
+                waitingBehind(pid, "FROM accounts%FOR UPDATE");
+                first.commit();
+                writer.get(10, TimeUnit.SECONDS);
+                assertEquals(0, count("SELECT count(*) FROM game_submissions WHERE game_id=?", game));
+                assertEquals(0, count("SELECT count(*) FROM games WHERE game_id=?", game));
+            } finally {
+                first.rollback();
+            }
+        } finally {
+            worker.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"block", "expire", "replace", "delete"})
+    void competingTransitionsRecheckLockedState(String action) throws Exception {
+        boolean create = action.equals("block");
+        UUID account = accountId(mappedAccount(create ? "ACTIVE" : "BLOCKED"));
+        UUID old = create ? UUID.randomUUID() : dueBlock(account);
+        UUID next = UUID.randomUUID();
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try (Connection first = dataSource.getConnection()) {
+            int pid = backend(first);
+            String firstSql = switch (action) {
+                case "delete" -> "UPDATE accounts SET status='DELETED' WHERE account_id=? RETURNING status";
+                case "expire" -> "SELECT expire_account(?)";
+                default -> "SELECT block_account(?,?,'test','first')";
+            };
+            try (var command = first.prepareStatement(firstSql)) {
+                command.setObject(1, account);
+                if (create || action.equals("replace")) {
+                    command.setObject(2, next);
+                }
+                try (var result = command.executeQuery()) {
+                    assertTrue(result.next());
+                    assertEquals(switch (action) {
+                        case "delete" -> "DELETED";
+                        case "expire" -> "EXPIRED";
+                        default -> "CREATED";
+                    }, result.getString(1));
+                }
+                String operation = switch (action) {
+                    case "delete" -> "expire_account";
+                    case "block" -> "block_account";
+                    default -> "unblock_account";
+                };
+                Future<String> concurrent = worker.submit(() -> switch (action) {
+                    case "delete" -> jdbc.queryForObject("SELECT expire_account(?)", String.class, account);
+                    case "block" -> jdbc.queryForObject("SELECT block_account(?,?,'test','second')",
+                            String.class, account, old);
+                    default -> jdbc.queryForObject("SELECT unblock_account(?,?,'test','late')",
+                            String.class, account, old);
+                });
+                waitingBehind(pid, "SELECT " + operation);
+                first.commit();
+                assertEquals(switch (action) {
+                    case "delete" -> "DELETED";
+                    case "block" -> "BLOCKED";
+                    default -> "STALE";
+                }, concurrent.get(10, TimeUnit.SECONDS));
+                if (create || action.equals("replace")) {
+                    assertEquals(next, jdbc.queryForObject(
+                            "SELECT block_id FROM account_blocks WHERE account_id=? AND unblocked_at IS NULL",
+                            UUID.class, account));
+                }
+                if (!create) {
+                    assertEquals(action.equals("delete") ? null : "system:expiry", jdbc.queryForObject(
+                            "SELECT unblocked_by FROM account_blocks WHERE block_id=?", String.class, old));
+                }
+            } finally {
+                first.rollback();
+            }
+        } finally {
+            worker.shutdownNow();
+        }
+    }
+
+    @Test
+    void gameHoldingAccountLockCommitsBeforeBlock() throws Exception {
+        String subject = mappedAccount("ACTIVE");
+        UUID account = accountId(subject);
+        UUID player = resolvePlayerId(subject);
+        UUID device = registerInstallation(subject);
+        UUID game = UUID.randomUUID();
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        try (Connection barrier = dataSource.getConnection()) {
+            int pid = backend(barrier);
+            try (var lock = barrier.prepareStatement("SELECT pg_advisory_xact_lock(?)")) {
+                lock.setLong(1, game.getMostSignificantBits() ^ game.getLeastSignificantBits());
+                lock.executeQuery().close();
+                Future<?> writer = workers.submit(() -> {
+                    submit(subject, device, game, localSubmission(player, 8), 201);
+                    return null;
+                });
+                int writerPid = waitingBehind(pid, "pg_advisory_xact_lock");
+                Future<String> block = workers.submit(() -> jdbc.queryForObject(
+                        "SELECT block_account(?,gen_random_uuid(),'test','test')", String.class, account));
+                waitingBehind(writerPid, "SELECT block_account");
+                barrier.rollback();
+                writer.get(10, TimeUnit.SECONDS);
+                assertEquals("CREATED", block.get(10, TimeUnit.SECONDS));
+                submit(subject, device, game, localSubmission(player, 8), 403);
+                assertEquals(1, count("SELECT count(*) FROM game_submissions WHERE game_id=?", game));
+            } finally {
+                barrier.rollback();
+            }
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    void allPoolSlotsCanBeUsedWithoutNestedBorrowing() throws Exception {
+        assertEquals(8, dataSource.unwrap(com.zaxxer.hikari.HikariDataSource.class).getMaximumPoolSize());
+        var held = new java.util.ArrayList<Connection>();
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            for (int n = 0; n < 7; n++) {
+                held.add(dataSource.getConnection());
+            }
+            Future<?> firstLogin = worker.submit(() -> resolvePlayerId(unique("last-slot")));
+            firstLogin.get(10, TimeUnit.SECONDS);
+        } finally {
+            for (var connection : held) {
+                connection.close();
+            }
+            worker.shutdownNow();
         }
     }
 
