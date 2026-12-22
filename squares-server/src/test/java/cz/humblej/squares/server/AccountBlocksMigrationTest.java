@@ -313,10 +313,16 @@ class AccountBlocksMigrationTest {
     }
 
     private void pair(String version) throws Exception {
+        pair(version, "squares", "identity_db");
+    }
+
+    private void pair(String version, String squares, String identity) throws Exception {
         run("sh", "-ec", """
                 cd /tmp
                 for db in squares identity_db; do
-                    pg_dump -U "$2" -Fc --no-acl "$db" > "$db.dump"
+                    source="$3"
+                    if [ "$db" = identity_db ]; then source="$4"; fi
+                    pg_dump -U "$2" -Fc --no-acl "$source" > "$db.dump"
                     pg_restore --list "$db.dump" >/dev/null
                 done
                 sha256sum squares.dump identity_db.dump > SHA256SUMS
@@ -325,7 +331,7 @@ class AccountBlocksMigrationTest {
                 cd "$1"
                 tar -xf "../$1.tar"
                 sha256sum -c SHA256SUMS
-                """, "pair", version, POSTGRES.getUsername());
+                """, "pair", version, POSTGRES.getUsername(), squares, identity);
     }
 
     private void restore(String version, String source, String target, String role) throws Exception {
@@ -416,6 +422,253 @@ class AccountBlocksMigrationTest {
         assertEquals("BLOCKED", latest.queryForObject("SELECT expire_account(?)", String.class, id));
         assertEquals("UNBLOCKED", latest.queryForObject("SELECT unblock_account(?,?,'test','probe')",
                 String.class, id, blockId));
+    }
+
+    private record Owner(UUID account, UUID player, UUID device) {}
+
+    private Owner owner(JdbcTemplate db, String handle) {
+        Owner o = new Owner(account(db, "ACTIVE"), UUID.randomUUID(), UUID.randomUUID());
+        db.update("INSERT INTO player_identities VALUES (?,?,now(),now())", o.player, o.account);
+        db.update("INSERT INTO installations VALUES (?,?,'WINDOWS','4.7.1','4.7.1','cs',now(),now(),null)",
+                o.account, o.device);
+        if (handle != null) {
+            db.update("INSERT INTO players VALUES (?,?,?,?,1,now(),now())", o.player, handle, handle, handle);
+        }
+        return o;
+    }
+
+    private void ordinary(JdbcTemplate db, UUID game, Owner blue, Owner red, String verification) {
+        db.update("""
+                INSERT INTO games VALUES (?,'{"mode":"NETWORK"}',sha256('ordinary'),?,false,
+                    '2021-01-01','2021-01-02',now(),now())
+                """, game, verification);
+        db.update("INSERT INTO game_players VALUES (?,'BLUE',?,'PROFILE','Blue',8,20,'WIN')", game, blue.player);
+        db.update("INSERT INTO game_players VALUES (?,'RED',?,'PROFILE','Red',4,20,'LOSS')",
+                game, red == null ? null : red.player);
+        String state = switch (verification) {
+            case "PEER_CONFIRMED" -> "MATCHED";
+            case "CONFLICTED" -> "CONFLICTED";
+            default -> "PENDING_PEER";
+        };
+        for (Owner o : red == null ? List.of(blue) : List.of(blue, red)) {
+            db.update("""
+                    INSERT INTO game_submissions VALUES (gen_random_uuid(),?,?,?,?,
+                        jsonb_build_object('mode','NETWORK','submittedBySeat',?::text),sha256('ordinary'),?,now(),now())
+                    """, game, o.account, o.player, o.device, o == blue ? "BLUE" : "RED", state);
+        }
+    }
+
+    private JdbcTemplate freshV6(String name) {
+        var db = database(name);
+        assertEquals(6, flyway(db, "6").migrate().migrationsExecuted);
+        return db;
+    }
+
+    private void verifyV6(JdbcTemplate db) {
+        var migrations = flyway(db, "6");
+        migrations.validate();
+        assertEquals(0, migrations.migrate().migrationsExecuted);
+        assertEquals(List.of(
+                "1:1:V1__create_identities.sql:978026197:true",
+                "2:2:V2__create_games.sql:-475367721:true",
+                "3:3:V3__create_casual_leaderboard.sql:-2099425115:true",
+                "4:4:V4__create_account_blocks.sql:1251638628:true",
+                "5:5:V5__account_block_transitions.sql:1430792551:true",
+                "6:6:V6__create_unscored_game_submissions.sql:1064014483:true"),
+                db.queryForList("""
+                        SELECT installed_rank || ':' || version || ':' || script || ':' || checksum || ':' || success::text
+                        FROM flyway_schema_history ORDER BY installed_rank
+                        """, String.class));
+    }
+
+    @Test
+    void freshV6HistoryIsExactAndRepeatable() {
+        var db = freshV6("fresh_v6");
+        verifyV6(db);
+        assertEquals(0, db.queryForObject("SELECT count(*) FROM unscored_game_submissions", Integer.class));
+    }
+
+    private List<String> historyRows(JdbcTemplate db) {
+        return db.queryForList("""
+                SELECT row_to_json(b)::text FROM account_blocks b
+                UNION ALL SELECT row_to_json(h)::text FROM account_block_history_start h ORDER BY 1
+                """, String.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {3, 4, 5})
+    void upgradePreservesGamesRanksAndHistory(int version) {
+        var db = database("upgrade_from_" + version);
+        flyway(db, "3").migrate();
+        UUID legacy = account(db, "BLOCKED");
+        Owner a = owner(db, "alpha");
+        Owner b = owner(db, "bravo");
+        ordinary(db, UUID.randomUUID(), b, null, "UNVERIFIED");
+        ordinary(db, UUID.randomUUID(), b, a, "PEER_CONFIRMED");
+        ordinary(db, UUID.randomUUID(), a, b, "CONFLICTED");
+        if (version > 3) {
+            flyway(db, Integer.toString(version)).migrate();
+            block(db, a.account, START, null, END);
+        }
+        assertEquals(List.of(16, 4), db.queryForList("SELECT total_score FROM casual_leaderboard ORDER BY rank",
+                Integer.class));
+        var before = snapshot(db);
+        var history = version > 3 ? historyRows(db) : List.of();
+        assertEquals(6 - version, flyway(db, "6").migrate().migrationsExecuted);
+        verifyV6(db);
+        assertEquals(before, snapshot(db));
+        if (version > 3) {
+            assertEquals(history, historyRows(db));
+        }
+        assertEquals(1, db.queryForObject("""
+                SELECT count(*) FROM account_blocks CROSS JOIN account_block_history_start
+                WHERE origin='LEGACY' AND account_id=? AND blocked_at=started_at AND upper_inf(effective_period)
+                """, Integer.class, legacy));
+        assertEquals(0, db.queryForObject("SELECT count(*) FROM unscored_game_submissions", Integer.class));
+    }
+
+    private static final String RECEIPT = """
+            INSERT INTO unscored_game_submissions VALUES (?,?,?,?,'RED',true,
+                '2026-01-02 12:00:00.123456+01','2026-01-02 11:01:00.654321Z',
+                sha256('original'),sha256('semantic'))
+            """;
+
+    private void receipt(JdbcTemplate db, UUID game, Owner o) {
+        db.update(RECEIPT, game, o.account, o.player, o.device);
+    }
+
+    private void checkReceipt(JdbcTemplate db, UUID game, Owner o) {
+        assertTrue(db.queryForObject("""
+                SELECT submitted_by_account_id=? AND installation_id=? AND submitted_by_seat='RED' AND network
+                    AND finished_at='2026-01-02 11:00:00.123456Z' AND received_at='2026-01-02 11:01:00.654321Z'
+                    AND payload_hash=sha256('original') AND semantic_payload_hash=sha256('semantic')
+                FROM unscored_game_submissions WHERE game_id=? AND submitted_by_player_id=?
+                """, Boolean.class, o.account, o.device, game, o.player));
+    }
+
+    @Test
+    void receiptsNeedNeitherGameNorProfileAndSurviveRevocation() {
+        var db = freshV6("receipts");
+        Owner a = owner(db, null);
+        Owner b = owner(db, null);
+        UUID game = UUID.randomUUID();
+        var before = snapshot(db);
+        receipt(db, game, a);
+        checkReceipt(db, game, a);
+        assertEquals(before, snapshot(db));
+        receipt(db, game, b);
+        assertEquals(before, snapshot(db));
+        UUID another = UUID.randomUUID();
+        db.update("INSERT INTO installations VALUES (?,?,'ANDROID','4.7.1','4.7.1','cs',now(),now(),null)",
+                a.account, another);
+        rejects("23505", () -> receipt(db, game, new Owner(a.account, a.player, another)));
+        db.update("UPDATE installations SET revoked_at=now() WHERE installation_id=?", a.device);
+        checkReceipt(db, game, a);
+        checkReceipt(db, game, b);
+        assertEquals(2, db.queryForObject("SELECT count(*) FROM unscored_game_submissions", Integer.class));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void onlyOrdinaryPeerScoresInEitherOrder(boolean receiptFirst) {
+        var db = freshV6("peer_" + receiptFirst);
+        Owner a = owner(db, "alpha");
+        Owner b = owner(db, "bravo");
+        UUID game = UUID.randomUUID();
+        if (receiptFirst) {
+            receipt(db, game, a);
+        }
+        ordinary(db, game, b, null, "UNVERIFIED");
+        var before = snapshot(db);
+        if (!receiptFirst) {
+            receipt(db, game, a);
+        }
+        assertEquals(before, snapshot(db));
+        checkReceipt(db, game, a);
+        checkPeer(db, game, b);
+    }
+
+    private void checkPeer(JdbcTemplate db, UUID game, Owner b) {
+        assertEquals(List.of(b.player), db.queryForList("SELECT player_id FROM casual_leaderboard", UUID.class));
+        assertTrue(db.queryForObject("""
+                SELECT games=1 AND wins=1 AND total_score=8 AND status='PENDING_PEER'
+                    AND verification_status='UNVERIFIED' AND NOT ranked AND payload_hash=sha256('ordinary')
+                FROM casual_leaderboard l JOIN game_submissions s ON l.player_id=s.submitted_by_player_id
+                JOIN games USING (game_id) WHERE game_id=? AND l.player_id=?
+                """, Boolean.class, game, b.player));
+    }
+
+    @Test
+    void invalidReceiptsFailWithExpectedSqlStateAndRollBack() {
+        var db = freshV6("invalid_receipts");
+        Owner a = owner(db, null);
+        Owner b = owner(db, null);
+        UUID game = UUID.randomUUID();
+        receipt(db, game, a);
+        for (String column : List.of("game_id", "submitted_by_account_id", "submitted_by_player_id",
+                "installation_id", "submitted_by_seat", "network", "finished_at", "received_at",
+                "payload_hash", "semantic_payload_hash")) {
+            rejects("23502", () -> db.update("UPDATE unscored_game_submissions SET " + column + "=NULL"));
+        }
+        rejects("23503", () -> receipt(db, game, new Owner(UUID.randomUUID(), b.player, b.device)));
+        rejects("23503", () -> receipt(db, game, new Owner(b.account, UUID.randomUUID(), b.device)));
+        rejects("23503", () -> receipt(db, game, new Owner(b.account, b.player, a.device)));
+        rejects("23514", () -> db.update("UPDATE unscored_game_submissions SET submitted_by_seat='OTHER'"));
+        for (String hash : List.of("payload_hash", "semantic_payload_hash")) {
+            for (int length : List.of(31, 33)) {
+                rejects("23514", () -> db.update("UPDATE unscored_game_submissions SET " + hash
+                        + "=repeat('a',?)::bytea", length));
+            }
+        }
+        var tx = new org.springframework.transaction.support.TransactionTemplate(
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.getDataSource()));
+        rejects("23505", () -> tx.executeWithoutResult(status -> {
+            receipt(db, game, b);
+            checkReceipt(db, game, b);
+            receipt(db, game, a);
+        }));
+        assertEquals(1, db.queryForObject("SELECT count(*) FROM unscored_game_submissions", Integer.class));
+        checkReceipt(db, game, a);
+    }
+
+    @Test
+    void restoreRealV6Pair() throws Exception {
+        var db = freshV6("source_v6");
+        verifyV6(db);
+        Owner a = owner(db, null);
+        Owner b = owner(db, "bravo");
+        UUID game = UUID.randomUUID();
+        receipt(db, game, a);
+        ordinary(db, game, b, null, "UNVERIFIED");
+        checkReceipt(db, game, a);
+        checkPeer(db, game, b);
+        var before = snapshot(db);
+        admin.execute("CREATE DATABASE identity_v6 OWNER identity_app");
+        admin.execute("REVOKE ALL ON DATABASE identity_v6 FROM PUBLIC");
+        run("psql", "-U", POSTGRES.getUsername(), "-d", "identity_v6", "-v", "ON_ERROR_STOP=1", "-c",
+                "SET ROLE identity_app; CREATE TABLE realm(name text, enabled boolean); INSERT INTO realm VALUES ('squares',true)");
+        pair("v6", "source_v6", "identity_v6");
+        var restored = database("restored_v6");
+        restored.execute("ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC");
+        restore("v6", "squares", "restored_v6", "squares");
+        admin.execute("CREATE DATABASE restored_identity_v6 OWNER identity_app");
+        admin.execute("REVOKE ALL ON DATABASE restored_identity_v6 FROM PUBLIC");
+        restore("v6", "identity_db", "restored_identity_v6", "identity_app");
+        run("psql", "-U", POSTGRES.getUsername(), "-d", "restored_identity_v6", "-v", "ON_ERROR_STOP=1", "-c",
+                "SET ROLE identity_app; SELECT 1 / count(*) FROM realm WHERE name='squares' AND enabled");
+        flyway(restored, "6").validate();
+        assertEquals(before, snapshot(restored));
+        checkReceipt(restored, game, a);
+        checkPeer(restored, game, b);
+        rejects("23505", () -> receipt(restored, game, a));
+        checkReceipt(restored, game, a);
+        String archive = System.getProperty("squares.test.v6Archive");
+        if (archive != null) {
+            try (var output = java.nio.file.Files.newOutputStream(java.nio.file.Path.of(archive),
+                    java.nio.file.StandardOpenOption.CREATE_NEW)) {
+                POSTGRES.copyFileFromContainer("/tmp/v6.tar", input -> input.transferTo(output));
+            }
+        }
     }
 
     private void verifyV5(JdbcTemplate db) {

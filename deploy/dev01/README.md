@@ -331,22 +331,29 @@ do čistého izolovaného PostgreSQL jako squares a identity_app. Záloha musí
 pocházet z důvěryhodného zdroje. Kontrolní součet sám původ nedokazuje.
 Čistá obnova nepotřebuje předinstalovat rozšíření. pg_restore ho vytvoří
 pod rolí squares včetně komentáře. Ponechte oddělená práva CONNECT.
-Test přijme přesnou úspěšnou historii V1–V3, V1–V4 nebo V1–V5 včetně názvů a
-kontrolních součtů. Prostá obnova V3 nespouští Flyway ani sondy pro V4.
-Upgrade z obnovené V3 ověřujte zvlášť. Při další migraci aktualizujte kontrolu.
+Test přijme přesnou úspěšnou historii od V1 po V3, V4, V5 nebo V6 včetně názvů
+a kontrolních součtů. Obnova ze souboru i ze stdin zachovává původní verzi
+bez spuštění Flyway. Před upgradem ověřte samostatnou zálohu obou databází
+pomocí restore-test.sh v izolovaném kontejneru. Upgrade vyzkoušejte zvlášť
+na obnovené kopii. Kompatibilita starého serveru s V6 není zaručena.
+
+V6 přidává prázdnou evidenci unscored_game_submissions. Test kontroluje
+strukturu, vlastnictví hráče a nepřítomnost stejné dvojice hry a hráče v obou
+evidencích. Pod rolí squares ověřuje zápis bez hry, jedinečnost, omezení
+otisků i nezměněný žebříček. Sondy končí ROLLBACK.
 
 Záloha s --no-acl neobsahuje REVOKE funkcí. Před obnovou čisté databáze
 squares nastavte výchozí oprávnění vlastníka podle příkladu nouzové obnovy níže.
 Bez tohoto kroku by nově vytvořené funkce mohly být spustitelné pro PUBLIC.
 Nastavení platí i pro další funkce vytvořené rolí squares v této databázi.
-Skript je nastavuje před pg_restore. U V5 ověří podpisy, vlastníka, režim
+Skript je nastavuje před pg_restore. U V5 a V6 ověří podpisy, vlastníka, režim
 SECURITY INVOKER, efektivní EXECUTE a nepřítomnost cizích grantů a oba indexy.
 V transakci s rollbackem provede blokaci, ruční ukončení a expiraci. Po blokaci
 a ručním ukončení ověří také stav účtu a čas změny, identifikátory, původce,
 důvody, plán na 86 400 sekund, hranice účinnosti a zachování staršího záznamu.
 Při chybě nastavení nepřipojujte aplikaci. Starší zálohy se při testu nepovyšují.
 
-U V4 a V5 skript prověří hranici evidence, rozšíření, klíče, povinné sloupce obou
+U V4 až V6 skript prověří hranici evidence, rozšíření, klíče, povinné sloupce obou
 nových tabulek, generovaný rozsah, omezení a index. V PostgreSQL 18 vyžaduje
 u omezení současně vynucování (`conenforced`) a dokončenou validaci
 (`convalidated`). Samotné `attnotnull` může označovat i dosud nevalidované
@@ -451,7 +458,7 @@ manifestu a konfigurace. Neznámou nebo neúplnou variantu odmítnout.
   kontrolu vlastníka admin, režimů 0700 a 0600, LF, neprázdnosti, běžných souborů
   bez symlinků a shody s důvěryhodným manifestem. Ověřte také TRAEFIK_TRUSTED_IP.
   Zachovejte samostatné seznamy pro 16, 20 a 22 souborů. Pro databáze ověřte
-  historickou V3, V4 a V5 včetně funkcí, práv a skutečných přechodů po obnově
+  verze V3 až V6 včetně příslušných funkcí, práv a skutečných přechodů po obnově
   bez ACL. Záloha nesmí být zdrojem spouštěného administrátorského kódu.
 - Pouze u nové varianty může být po schválení identity_admin volitelný. Je-li přítomen,
   vždy ověřte běžný soubor bez symlinků, neprázdnost, očekávaného vlastníka a 0444.

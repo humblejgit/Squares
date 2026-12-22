@@ -72,10 +72,27 @@ DECLARE
     ];
     v4 constant text[] := array_append(v3, '4:V4__create_account_blocks.sql:1251638628');
     v5 constant text[] := array_append(v4, '5:V5__account_block_transitions.sql:1430792551');
+    v6 constant text[] := array_append(v5, '6:V6__create_unscored_game_submissions.sql:1064014483');
+    test_game uuid := gen_random_uuid();
+    test_player uuid;
+    test_device uuid;
 BEGIN
-    SELECT array_agg(CASE WHEN success AND type = 'SQL' THEN
+    SELECT array_agg(CASE WHEN success AND type = 'SQL' AND installed_rank::text = version THEN
         version || ':' || script || ':' || checksum END ORDER BY installed_rank)
     INTO history FROM flyway_schema_history;
+
+    IF history IS NULL OR history NOT IN (v3,v4,v5,v6) THEN
+        RAISE EXCEPTION 'Unexpected Flyway history';
+    END IF;
+    IF history <> v6 AND to_regclass('public.unscored_game_submissions') IS NOT NULL THEN
+        RAISE EXCEPTION 'Unexpected V6 table';
+    END IF;
+    IF history IN (v3,v4) AND (to_regclass('public.account_blocks_due') IS NOT NULL
+        OR to_regclass('public.account_blocks_closed_at') IS NOT NULL
+        OR EXISTS (SELECT FROM pg_proc WHERE pronamespace='public'::regnamespace
+                   AND proname IN ('account_block_transition','block_account','unblock_account','expire_account'))) THEN
+        RAISE EXCEPTION 'Unexpected V5 objects';
+    END IF;
 
     PERFORM account_id, status FROM accounts LIMIT 0;
     PERFORM issuer, subject FROM account_identities LIMIT 0;
@@ -92,7 +109,7 @@ BEGIN
             RAISE EXCEPTION 'Unexpected V4 objects in V3';
         END IF;
         RAISE NOTICE 'Validated historical V3 without upgrade';
-    ELSIF history = v4 OR history = v5 THEN
+    ELSIF history IN (v4,v5,v6) THEN
         PERFORM block_id, account_id, blocked_at, scheduled_end_at, unblocked_at,
                 reason, blocked_by, unblocked_by, unblock_reason, origin, effective_period
         FROM account_blocks LIMIT 0;
@@ -225,7 +242,7 @@ BEGIN
             RAISE EXCEPTION 'V4 invalid manual period';
         END IF;
         RAISE NOTICE 'Validated V4 account block history';
-        IF history = v5 THEN
+        IF history IN (v5,v6) THEN
             FOREACH signature IN ARRAY ARRAY[
                 'public.account_block_transition(text,uuid,uuid,text,text,bigint)',
                 'public.block_account(uuid,uuid,text,text,bigint)',
@@ -305,8 +322,95 @@ BEGIN
             END IF;
             RAISE NOTICE 'Validated V5 transitions and privileges';
         END IF;
-    ELSE
-        RAISE EXCEPTION 'Unexpected Flyway history';
+    END IF;
+    IF history = v6 THEN
+        IF to_regclass('public.unscored_game_submissions') IS NULL THEN
+            RAISE EXCEPTION 'Missing V6 table';
+        END IF;
+        IF (SELECT array_agg(attname || ':' || format_type(atttypid, atttypmod) ORDER BY attnum)
+            FROM pg_attribute WHERE attrelid='unscored_game_submissions'::regclass
+              AND attnum > 0 AND NOT attisdropped) IS DISTINCT FROM ARRAY[
+                'game_id:uuid','submitted_by_account_id:uuid','submitted_by_player_id:uuid',
+                'installation_id:uuid','submitted_by_seat:character varying(8)','network:boolean',
+                'finished_at:timestamp with time zone','received_at:timestamp with time zone',
+                'payload_hash:bytea','semantic_payload_hash:bytea']
+           OR EXISTS (SELECT FROM pg_attribute a WHERE attrelid='unscored_game_submissions'::regclass
+                      AND attnum > 0 AND NOT attisdropped AND (NOT attnotnull OR NOT EXISTS (
+                          SELECT FROM pg_constraint WHERE conrelid=a.attrelid AND contype='n'
+                          AND conkey=ARRAY[a.attnum])))
+           OR EXISTS (SELECT FROM pg_constraint WHERE conrelid='unscored_game_submissions'::regclass
+                      AND (NOT convalidated OR NOT conenforced OR condeferrable))
+           OR (SELECT array_agg(pg_get_constraintdef(oid) ORDER BY pg_get_constraintdef(oid) COLLATE "C")
+               FROM pg_constraint WHERE conrelid='unscored_game_submissions'::regclass
+               AND contype IN ('p','f','u')) IS DISTINCT FROM ARRAY[
+                   'FOREIGN KEY (submitted_by_account_id) REFERENCES accounts(account_id)',
+                   'FOREIGN KEY (submitted_by_account_id, installation_id) REFERENCES installations(account_id, installation_id)',
+                   'FOREIGN KEY (submitted_by_player_id) REFERENCES player_identities(player_id)',
+                   'PRIMARY KEY (game_id, submitted_by_player_id)']
+           OR (SELECT count(*) FROM pg_index WHERE indrelid='unscored_game_submissions'::regclass
+               AND indisunique) <> 1
+           OR (SELECT count(*) FROM pg_constraint WHERE conrelid='unscored_game_submissions'::regclass
+               AND contype='c' AND conname IN ('unscored_seat','unscored_payload','unscored_semantic')) <> 3 THEN
+            RAISE EXCEPTION 'Incomplete V6 protections';
+        END IF;
+        IF EXISTS (SELECT FROM unscored_game_submissions u
+                   WHERE NOT EXISTS (SELECT FROM player_identities p
+                       WHERE p.player_id=u.submitted_by_player_id AND p.account_id=u.submitted_by_account_id)
+                      OR submitted_by_seat NOT IN ('RED','BLUE') OR octet_length(payload_hash) <> 32
+                      OR octet_length(semantic_payload_hash) <> 32) THEN
+            RAISE EXCEPTION 'Invalid V6 receipt or ownership';
+        END IF;
+        IF EXISTS (SELECT FROM unscored_game_submissions JOIN game_submissions
+                   USING (game_id, submitted_by_player_id)) THEN
+            RAISE EXCEPTION 'Overlapping V6 decision';
+        END IF;
+
+        CREATE TEMP TABLE scores_before ON COMMIT DROP AS TABLE casual_leaderboard;
+        FOR i IN 1..2 LOOP
+            test_account := gen_random_uuid();
+            test_player := gen_random_uuid();
+            test_device := gen_random_uuid();
+            INSERT INTO accounts VALUES (test_account,'ACTIVE',now(),now());
+            INSERT INTO player_identities VALUES (test_player,test_account,now(),now());
+            INSERT INTO installations VALUES (test_account,test_device,'WINDOWS','test','test','cs',now(),now(),NULL);
+            INSERT INTO unscored_game_submissions VALUES
+                (test_game,test_account,test_player,test_device,'RED',true,start_time,planned,
+                 sha256('payload'),sha256('semantic'));
+        END LOOP;
+        UPDATE unscored_game_submissions SET submitted_by_seat='BLUE'
+            WHERE game_id=test_game AND submitted_by_player_id=test_player;
+        BEGIN
+            INSERT INTO unscored_game_submissions SELECT * FROM unscored_game_submissions
+                WHERE game_id=test_game AND submitted_by_player_id=test_player;
+            RAISE EXCEPTION 'V6 accepted duplicate';
+        EXCEPTION WHEN unique_violation THEN NULL;
+        END;
+        FOR probe IN SELECT * FROM (VALUES
+            ('seat', $$submitted_by_seat='OTHER'$$),
+            ('payload', $$payload_hash=repeat('a',31)::bytea$$),
+            ('payload', $$payload_hash=repeat('a',33)::bytea$$),
+            ('semantic', $$semantic_payload_hash=repeat('a',31)::bytea$$),
+            ('semantic', $$semantic_payload_hash=repeat('a',33)::bytea$$)
+        ) AS cases(kind, assignment)
+        LOOP
+            BEGIN
+                EXECUTE 'UPDATE unscored_game_submissions SET ' || probe.assignment ||
+                    ' WHERE game_id=$1 AND submitted_by_player_id=$2' USING test_game,test_player;
+                RAISE EXCEPTION 'V6 accepted invalid %', probe.kind;
+            EXCEPTION WHEN check_violation THEN
+                GET STACKED DIAGNOSTICS failed_constraint = CONSTRAINT_NAME;
+                IF failed_constraint IS DISTINCT FROM 'unscored_' || probe.kind THEN RAISE; END IF;
+            END;
+        END LOOP;
+        IF (SELECT count(*) FROM unscored_game_submissions WHERE game_id=test_game) <> 2
+           OR EXISTS (SELECT FROM games WHERE game_id=test_game)
+           OR EXISTS (SELECT FROM game_players WHERE game_id=test_game)
+           OR EXISTS (SELECT FROM game_submissions WHERE game_id=test_game)
+           OR EXISTS ((TABLE scores_before EXCEPT ALL TABLE casual_leaderboard)
+                      UNION ALL (TABLE casual_leaderboard EXCEPT ALL TABLE scores_before)) THEN
+            RAISE EXCEPTION 'V6 receipt affected games or scores';
+        END IF;
+        RAISE NOTICE 'Validated V6 unscored submissions';
     END IF;
 END
 $check$;

@@ -60,10 +60,13 @@ SQL
 
 failures=0
 check_archive() {
-    local name=$1 input=$2 expected=$3 result=0
     docker exec "$container" pg_dump -U postgres -Fc --no-acl squares > "$tmp/squares.dump"
     (cd "$tmp" && sha256sum squares.dump identity_db.dump > SHA256SUMS &&
         tar -cf pair.tar squares.dump identity_db.dump SHA256SUMS)
+    check_pair "$@"
+}
+check_pair() {
+    local name=$1 input=$2 expected=$3 result=0
     if [[ $input == stdin ]]; then
         bash "$tmp/restore-test.sh" - < "$tmp/pair.tar" > "$tmp/result" 2>&1 || result=$?
     else
@@ -114,6 +117,7 @@ sql postgres <<< 'CREATE DATABASE v4_source TEMPLATE pristine OWNER squares;'
 } | sql v4_source
 sql postgres <<< 'DROP DATABASE squares; ALTER DATABASE v4_source RENAME TO squares; REVOKE ALL ON DATABASE squares FROM PUBLIC;'
 check_archive V5 file pass
+sql postgres <<< 'CREATE DATABASE valid_v5 TEMPLATE squares OWNER squares;'
 # Preserve signatures, ownership and ACLs. Simulate success without changing either table.
 sql squares <<'SQL'
 SET ROLE squares;
@@ -129,4 +133,43 @@ SQL
 check_archive noopBoth file 'V5 inconsistent block'
 sql squares <<< 'SET ROLE squares; ALTER FUNCTION expire_account(uuid) SECURITY DEFINER;'
 check_archive unsafeV5 stdin 'Invalid V5 function or permissions'
+sql postgres <<< 'DROP DATABASE squares; CREATE DATABASE squares TEMPLATE valid_v5 OWNER squares; REVOKE ALL ON DATABASE squares FROM PUBLIC;'
+{
+    echo 'SET ROLE squares; BEGIN;'
+    cat "$games/V6__create_unscored_game_submissions.sql"
+    cat <<'SQL'
+INSERT INTO flyway_schema_history VALUES (6,'6','SQL','V6__create_unscored_game_submissions.sql',1064014483,true);
+INSERT INTO accounts VALUES (gen_random_uuid(),'ACTIVE',now(),now());
+INSERT INTO player_identities SELECT gen_random_uuid(),account_id,now(),now() FROM accounts;
+INSERT INTO installations SELECT account_id,gen_random_uuid(),'WINDOWS','test','test','cs',now(),now(),NULL FROM accounts;
+INSERT INTO unscored_game_submissions
+    SELECT gen_random_uuid(),account_id,player_id,installation_id,'BLUE',true,now(),now(),sha256('a'),sha256('b')
+    FROM player_identities JOIN installations USING (account_id) LIMIT 1;
+COMMIT;
+SQL
+} | sql squares
+check_archive V6 stdin pass
+sql postgres <<< 'DROP DATABASE pristine; CREATE DATABASE pristine TEMPLATE squares OWNER squares;'
+fault checksum "UPDATE flyway_schema_history SET checksum=0 WHERE version='6';" 'Unexpected Flyway history'
+fault missing 'DROP TABLE unscored_game_submissions;' 'Missing V6 table'
+fault key 'ALTER TABLE unscored_game_submissions DROP CONSTRAINT unscored_game_submissions_pkey;' 'Incomplete V6 protections'
+fault hash 'ALTER TABLE unscored_game_submissions DROP CONSTRAINT unscored_semantic,
+    ADD CONSTRAINT unscored_semantic CHECK (true);' 'V6 accepted invalid semantic'
+fault pending 'ALTER TABLE unscored_game_submissions DROP CONSTRAINT unscored_payload,
+    ADD CONSTRAINT unscored_payload CHECK (octet_length(payload_hash)=32) NOT VALID;' 'Incomplete V6 protections'
+fault owner 'UPDATE unscored_game_submissions u SET submitted_by_player_id=p.player_id
+    FROM player_identities p WHERE p.account_id<>u.submitted_by_account_id;' 'Invalid V6 receipt or ownership'
+fault overlap "INSERT INTO game_submissions SELECT gen_random_uuid(),game_id,submitted_by_account_id,
+    submitted_by_player_id,installation_id,'{}',payload_hash,'ACCEPTED',now(),now()
+    FROM unscored_game_submissions;" 'Overlapping V6 decision'
+fault history "DELETE FROM flyway_schema_history WHERE version='6';" 'Unexpected V6 table'
+fault gap "DELETE FROM flyway_schema_history WHERE version='4';" 'Unexpected Flyway history'
+fault failed "UPDATE flyway_schema_history SET success=false WHERE version='6';" 'Unexpected Flyway history'
+
+# Optional archive exported by AccountBlocksMigrationTest with real Flyway metadata.
+if [[ -n ${1:-} ]]; then
+    cp -- "$1" "$tmp/pair.tar"
+    check_pair FlywayV6 file pass
+    check_pair FlywayV6 stdin pass
+fi
 if ((failures)); then echo "$failures unexpected restore results" >&2; exit 1; fi
