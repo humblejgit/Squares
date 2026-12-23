@@ -3,6 +3,8 @@ package cz.humblej.squares.persistence;
 import java.time.Instant;
 import java.util.UUID;
 import java.util.List;
+import java.util.Set;
+import java.util.Collections;
 
 import cz.humblej.squares.auth.GameSubmissionStatus;
 
@@ -13,16 +15,23 @@ public interface GameSyncStore {
         recoverInterruptedSync();
     }
 
-    OutboxEvent claimNext(UUID playerId, Instant now, boolean includeDeferred)
+    enum TimeIssue { DEFERRED, CLOCK_SKEW }
+
+    default OutboxEvent claimNext(UUID playerId, Instant now, boolean includeDeferred)
+            throws StorageException {
+        return claimNext(playerId, now, includeDeferred, Collections.emptySet());
+    }
+
+    OutboxEvent claimNext(UUID playerId, Instant now, boolean includeDeferred, Set<UUID> attempted)
             throws StorageException;
 
-    void markSent(UUID eventId, GameSubmissionStatus status, Instant syncedAt)
+    void markSent(UUID playerId, UUID eventId, GameSubmissionStatus status, Instant syncedAt, boolean refresh)
             throws StorageException;
 
-    void markRetry(UUID eventId, String error, Instant nextAttemptAt)
+    void markRetry(UUID playerId, UUID eventId, String error, Instant nextAttemptAt, TimeIssue issue)
             throws StorageException;
 
-    void markDead(UUID eventId, String error) throws StorageException;
+    void markDead(UUID playerId, UUID eventId, String error) throws StorageException;
 
     List<UUID> findPendingPeerSubmissions(UUID playerId, int limit)
             throws StorageException;

@@ -269,27 +269,28 @@ public class GameResultSyncServiceTest {
         }
 
         @Override
-        public OutboxEvent claimNext(UUID playerId, Instant now, boolean includeDeferred) {
+        public OutboxEvent claimNext(UUID playerId, Instant now, boolean includeDeferred, java.util.Set<UUID> attempted) {
             OutboxEvent event = nextEvent;
             nextEvent = null;
             return event;
         }
 
         @Override
-        public void markSent(UUID eventId, GameSubmissionStatus status, Instant syncedAt) {
+        public void markSent(UUID playerId, UUID eventId, GameSubmissionStatus status,
+                             Instant syncedAt, boolean refresh) {
             assertEquals(eventId, status.gameId());
             sentEventId = eventId;
         }
 
         @Override
-        public void markRetry(UUID eventId, String error, Instant nextAttemptAt) {
+        public void markRetry(UUID playerId, UUID eventId, String error, Instant nextAttemptAt, TimeIssue issue) {
             retriedEventId = eventId;
             retryError = error;
             retryAt = nextAttemptAt;
         }
 
         @Override
-        public void markDead(UUID eventId, String error) {
+        public void markDead(UUID playerId, UUID eventId, String error) {
             deadEventId = eventId;
         }
 

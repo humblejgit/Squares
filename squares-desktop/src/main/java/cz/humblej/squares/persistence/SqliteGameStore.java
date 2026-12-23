@@ -16,6 +16,7 @@ import java.time.Instant;
 import java.util.UUID;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 public final class SqliteGameStore implements GameStore, GameSyncStore {
     // Count seats across the entire game before restricting the query to this login.
@@ -34,6 +35,14 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
             + "OR instr(a.value, '|' || l.server_player_id || ':' || gp.seat || '|')>0) ";
 
     private static final String OWNERS = LINKED_SEATS + "WHERE l.server_player_id=? AND " + ELIGIBLE;
+
+    private static final String OWNED_EVENT =
+            " AND event_id=? AND event_id IN (SELECT o.event_id FROM outbox o " + OWNERS
+            + "AND (o.state='SENT' OR a.value='|' || l.server_player_id || ':' || gp.seat || '|'))";
+    private static final String TIMING =
+            "LEFT JOIN app_settings t ON t.key='outbox.time.' || o.event_id || '.' || l.server_player_id ";
+    private static final String AUTOMATIC = "(t.value IS NULL OR t.value<>'CLOCK_SKEW')";
+    private static final String TIMED_OWNERS = LINKED_SEATS + TIMING + "WHERE l.server_player_id=? AND " + ELIGIBLE;
 
     // Removing a link must not make an attempted legacy game appear unambiguous.
     static void preserveDisputes(Connection connection, UUID profile) throws SQLException {
@@ -125,13 +134,15 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
     }
 
     @Override
-    public OutboxEvent claimNext(UUID playerId, Instant now, boolean includeDeferred)
+    public OutboxEvent claimNext(UUID playerId, Instant now, boolean includeDeferred,
+                                 Set<UUID> attempted)
             throws StorageException {
         String select = "SELECT o.event_id, o.payload, gp.seat, o.attempts, o.core_version "
                 + "FROM outbox o "
-                + OWNERS + "AND o.state IN ('PENDING','RETRY') "
-                + (includeDeferred ? "" : "AND COALESCE(o.next_attempt_at,0)<=? ")
-                + "ORDER BY o.created_at, o.event_id, gp.seat LIMIT 1";
+                + TIMED_OWNERS + "AND o.state IN ('PENDING','RETRY') AND "
+                + (includeDeferred ? "(t.value IS NULL OR t.value='CLOCK_SKEW' OR COALESCE(o.next_attempt_at,0)<=?) "
+                                   : AUTOMATIC + " AND COALESCE(o.next_attempt_at,0)<=? ")
+                + "ORDER BY o.created_at, o.event_id, gp.seat";
 
         try (Connection connection = database.open()) {
             connection.setAutoCommit(false);
@@ -139,19 +150,22 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
                 OutboxEvent event = null;
                 try (PreparedStatement statement = connection.prepareStatement(select)) {
                     statement.setString(1, playerId.toString());
-                    if (!includeDeferred) {
-                        statement.setLong(2, now.toEpochMilli());
-                    }
+                    statement.setLong(2, now.toEpochMilli());
                     try (ResultSet result = statement.executeQuery()) {
-                        if (result.next()) {
+                        while (result.next()) {
+                            UUID id = UUID.fromString(result.getString("event_id"));
+                            if (attempted.contains(id)) {
+                                continue;
+                            }
                             // Schema 3 did not record the build. Pin it on first claim.
                             String version = result.getString("core_version");
                             event = new OutboxEvent(
-                                    UUID.fromString(result.getString("event_id")),
+                                    id,
                                     result.getString("payload"),
                                     PlayerResult.Seat.valueOf(result.getString("seat")),
                                     result.getInt("attempts") + 1,
                                     version == null ? BuildInfo.buildId() : version);
+                            break;
                         }
                     }
                 }
@@ -162,18 +176,10 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
                                     + "AND state IN ('PENDING','RETRY')")) {
                         statement.setString(1, event.coreVersion());
                         statement.setString(2, event.eventId().toString());
-                        if (statement.executeUpdate() != 1) {
-                            event = null;
-                        }
+                        requireOne(statement.executeUpdate());
                     }
-                }
-                if (event != null) {
-                    try (PreparedStatement owner = connection.prepareStatement(
-                            "INSERT OR REPLACE INTO app_settings(key,value) VALUES (?,?)")) {
-                        owner.setString(1, "outbox.owner." + event.eventId());
-                        owner.setString(2, "|" + playerId + ":" + event.submittedBySeat() + "|");
-                        owner.executeUpdate();
-                    }
+                    putSetting(connection, "outbox.owner." + event.eventId(),
+                            "|" + playerId + ":" + event.submittedBySeat() + "|");
                 }
                 connection.commit();
                 return event;
@@ -187,33 +193,132 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
     }
 
     @Override
-    public void markSent(UUID eventId, GameSubmissionStatus status, Instant syncedAt)
-            throws StorageException {
+    public void markSent(UUID playerId, UUID eventId, GameSubmissionStatus status,
+                         Instant syncedAt, boolean refresh) throws StorageException {
+        if (!eventId.equals(status.gameId())) {
+            throw new StorageException(Messages.SYNC_STATE_SAVE_FAILED);
+        }
+        String expected = refresh ? "state='SENT' AND submission_status='PENDING_PEER'" : "state='SENDING'";
         String sql = "UPDATE outbox SET state='SENT', last_error=NULL, next_attempt_at=NULL, "
-                + "submission_status=?, verification_status=?, server_updated_at=?, synced_at=? "
-                + "WHERE event_id=?";
-        try (Connection connection = database.open();
-             PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, status.submissionStatus());
-            statement.setString(2, status.verificationStatus());
-            statement.setLong(3, status.updatedAt().toEpochMilli());
-            statement.setLong(4, syncedAt.toEpochMilli());
-            statement.setString(5, eventId.toString());
-            statement.executeUpdate();
+                + "submission_status=?, verification_status=?, server_updated_at=?, synced_at=? WHERE "
+                + expected + OWNED_EVENT;
+        transition(playerId, eventId, null, connection -> {
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setString(1, status.submissionStatus());
+                statement.setString(2, status.verificationStatus());
+                statement.setLong(3, status.updatedAt().toEpochMilli());
+                statement.setLong(4, syncedAt.toEpochMilli());
+                statement.setString(5, eventId.toString());
+                statement.setString(6, playerId.toString());
+                requireOne(statement.executeUpdate());
+            }
+            if (refresh) {
+                // For a legacy SENT row, pin only the single seat proven by a pre-game link.
+                // The guarded update above already excluded disputes, review and missing links.
+                String pin = "INSERT INTO app_settings(key,value) "
+                        + "SELECT 'outbox.owner.' || o.event_id, '|' || l.server_player_id || ':' || gp.seat || '|' "
+                        + "FROM outbox o " + OWNERS + "AND o.event_id=? AND a.key IS NULL";
+                try (PreparedStatement statement = connection.prepareStatement(pin)) {
+                    statement.setString(1, playerId.toString());
+                    statement.setString(2, eventId.toString());
+                    statement.executeUpdate();
+                }
+            }
+            String suffix = eventId + "." + playerId;
+            remember(connection, "outbox.received." + suffix, status.receivedAt().toString(), false);
+            if (status.eligibility() != GameSubmissionStatus.Eligibility.UNKNOWN_LEGACY) {
+                remember(connection, "outbox.eligibility." + suffix, status.eligibility().name(), true);
+            }
+        });
+    }
+
+    private static void remember(Connection connection, String key, String value, boolean immutable)
+            throws SQLException {
+        try (PreparedStatement read = connection.prepareStatement("SELECT value FROM app_settings WHERE key=?")) {
+            read.setString(1, key);
+            try (ResultSet rs = read.executeQuery()) {
+                if (rs.next()) {
+                    if (immutable && !value.equals(rs.getString(1))) {
+                        throw new SQLException("Inconsistent submission eligibility");
+                    }
+                    return;
+                }
+            }
+        }
+        putSetting(connection, key, value);
+    }
+
+    private static void putSetting(Connection connection, String key, String value) throws SQLException {
+        try (PreparedStatement write = connection.prepareStatement(
+                "INSERT OR REPLACE INTO app_settings(key,value) VALUES (?,?)")) {
+            write.setString(1, key);
+            write.setString(2, value);
+            requireOne(write.executeUpdate());
+        }
+    }
+
+    private static void requireOne(int changes) throws SQLException {
+        if (changes != 1) {
+            throw new SQLException("Outbox transition did not affect exactly one row");
+        }
+    }
+
+    private interface Change {
+        void apply(Connection connection) throws SQLException;
+    }
+
+    private void transition(UUID playerId, UUID eventId, TimeIssue issue, Change change) throws StorageException {
+        String key = "outbox.time." + eventId + "." + playerId;
+        try (Connection connection = database.open()) {
+            connection.setAutoCommit(false);
+            try {
+                change.apply(connection);
+                if (issue == null) {
+                    try (PreparedStatement clear = connection.prepareStatement("DELETE FROM app_settings WHERE key=?")) {
+                        clear.setString(1, key);
+                        clear.executeUpdate();
+                    }
+                } else {
+                    putSetting(connection, key, issue.name());
+                }
+                connection.commit();
+            } catch (SQLException | RuntimeException exception) {
+                connection.rollback();
+                throw exception;
+            }
         } catch (SQLException exception) {
             throw new StorageException(Messages.SYNC_STATE_SAVE_FAILED, exception);
         }
     }
 
     @Override
-    public void markRetry(UUID eventId, String error, Instant nextAttemptAt)
+    public void markRetry(UUID playerId, UUID eventId, String error, Instant nextAttemptAt, TimeIssue issue)
             throws StorageException {
-        updateFailure(eventId, "RETRY", error, nextAttemptAt);
+        updateFailure(playerId, eventId, "RETRY", error, nextAttemptAt, issue);
     }
 
     @Override
-    public void markDead(UUID eventId, String error) throws StorageException {
-        updateFailure(eventId, "DEAD", error, null);
+    public void markDead(UUID playerId, UUID eventId, String error) throws StorageException {
+        updateFailure(playerId, eventId, "DEAD", error, null, null);
+    }
+
+    private void updateFailure(UUID playerId, UUID eventId, String state, String error,
+                               Instant nextAttemptAt, TimeIssue issue) throws StorageException {
+        String sql = "UPDATE outbox SET state=?, last_error=?, next_attempt_at=? WHERE state='SENDING'" + OWNED_EVENT;
+        transition(playerId, eventId, issue, connection -> {
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setString(1, state);
+                statement.setString(2, truncate(error, 1000));
+                if (nextAttemptAt == null) {
+                    statement.setNull(3, java.sql.Types.BIGINT);
+                } else {
+                    statement.setLong(3, nextAttemptAt.toEpochMilli());
+                }
+                statement.setString(4, eventId.toString());
+                statement.setString(5, playerId.toString());
+                requireOne(statement.executeUpdate());
+            }
+        });
     }
 
     @Override
@@ -241,10 +346,16 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
 
     @Override
     public SyncSummary summary(UUID playerId) throws StorageException {
-        String sql = "SELECT o.state, COUNT(DISTINCT o.event_id) AS count, MIN(o.next_attempt_at) AS retry_at "
-                + "FROM outbox o "
-                + OWNERS + "GROUP BY o.state";
+        String sql = "SELECT o.state, COUNT(DISTINCT o.event_id) AS count, "
+                + "MIN(CASE WHEN " + AUTOMATIC + " THEN o.next_attempt_at END) AS retry_at, "
+                + "COUNT(DISTINCT CASE WHEN t.key IS NOT NULL THEN o.event_id END) AS issues, "
+                + "COUNT(DISTINCT CASE WHEN e.value='INELIGIBLE' THEN o.event_id END) AS unscored "
+                + "FROM outbox o " + LINKED_SEATS + TIMING
+                + "LEFT JOIN app_settings e ON e.key='outbox.eligibility.' || o.event_id || '.' || l.server_player_id "
+                + "WHERE l.server_player_id=? AND " + ELIGIBLE + "GROUP BY o.state";
         Instant nextRetry = null;
+        long timeIssues = 0;
+        long ineligible = 0;
         long pending = 0;
         long sending = 0;
         long sent = 0;
@@ -261,6 +372,7 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
                     long value = result.getLong("count");
                     if ("PENDING".equals(state) || "RETRY".equals(state)) {
                         pending += value;
+                        timeIssues += result.getLong("issues");
                         if ("RETRY".equals(state) && result.getObject("retry_at") != null) {
                             nextRetry = Instant.ofEpochMilli(result.getLong("retry_at"));
                         }
@@ -268,6 +380,7 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
                         sending += value;
                     } else if ("SENT".equals(state)) {
                         sent += value;
+                        ineligible += result.getLong("unscored");
                     } else if ("DEAD".equals(state)) {
                         failed += value;
                     }
@@ -294,28 +407,10 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
                 }
             }
             return new SyncSummary(pending, sending, sent, failed,
-                    pendingPeer, matched, conflicted, nextRetry, needsReview(connection, playerId));
+                    pendingPeer, matched, conflicted, nextRetry, needsReview(connection, playerId),
+                    ineligible, timeIssues);
         } catch (SQLException exception) {
             throw new StorageException(Messages.SYNC_STATE_LOAD_FAILED, exception);
-        }
-    }
-
-    private void updateFailure(UUID eventId, String state, String error, Instant nextAttemptAt)
-            throws StorageException {
-        String sql = "UPDATE outbox SET state=?, last_error=?, next_attempt_at=? WHERE event_id=?";
-        try (Connection connection = database.open();
-             PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, state);
-            statement.setString(2, truncate(error, 1000));
-            if (nextAttemptAt == null) {
-                statement.setNull(3, java.sql.Types.BIGINT);
-            } else {
-                statement.setLong(3, nextAttemptAt.toEpochMilli());
-            }
-            statement.setString(4, eventId.toString());
-            statement.executeUpdate();
-        } catch (SQLException exception) {
-            throw new StorageException(Messages.SYNC_STATE_SAVE_FAILED, exception);
         }
     }
 

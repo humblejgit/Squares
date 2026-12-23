@@ -10,6 +10,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.UUID;
+import java.util.HashSet;
+import java.util.Set;
 
 import cz.humblej.squares.app.Diagnostics;
 import cz.humblej.identity.client.AuthenticationException;
@@ -22,10 +24,12 @@ import cz.humblej.squares.codec.GameResultCodec;
 import cz.humblej.squares.model.GameResult;
 import cz.humblej.squares.model.PlayerResult;
 import cz.humblej.squares.persistence.GameSyncStore;
+import cz.humblej.squares.persistence.GameSyncStore.TimeIssue;
 import cz.humblej.squares.persistence.OutboxEvent;
 import cz.humblej.squares.persistence.SqliteGameStore;
 import cz.humblej.squares.persistence.StorageException;
 import cz.humblej.squares.persistence.SyncSummary;
+import cz.humblej.squares.ui.Messages;
 
 public final class GameResultSyncService {
     private static final long MAX_RETRY_SECONDS = 3600L;
@@ -37,6 +41,7 @@ public final class GameResultSyncService {
     private final Clock clock;
     private final ScheduledExecutorService executor;
     private ScheduledFuture<?> wakeup;
+    private Instant wakeupAt;
     private int transientFailures;
     private volatile SyncRestriction paused;
     private volatile long pauseVersion;
@@ -171,10 +176,7 @@ public final class GameResultSyncService {
         try {
             UUID playerId;
             synchronized (accountService.sessionLock()) {
-                if (initial != session) {
-                    throw new AuthenticationException(
-                            cz.humblej.squares.ui.Messages.ONLINE_SESSION_EXPIRED, null, true);
-                }
+                requireSession(initial);
                 if (paused == SyncRestriction.REVOKED && accountService.revoked()) {
                     throw SyncRestriction.REVOKED.failure();
                 }
@@ -183,7 +185,7 @@ public final class GameResultSyncService {
                 accountService.requireOwner(playerId);
                 paused = null;
             }
-            SyncSummary summary = synchronizeOnce(playerId, includeDeferred);
+            SyncSummary summary = synchronizeOnce(playerId, includeDeferred, initial);
             Instant next = summary.nextRetry();
             if (summary.pendingPeer() > 0) {
                 Instant peerCheck = clock.instant().plusSeconds(300);
@@ -192,7 +194,8 @@ public final class GameResultSyncService {
                 }
             }
             synchronized (timerLock) {
-                if (initial == session && paused == null) {
+                requireSession(initial);
+                if (paused == null) {
                     transientFailures = 0;
                     scheduleWakeup(next);
                 }
@@ -228,6 +231,7 @@ public final class GameResultSyncService {
                 wakeup.cancel(false);
                 wakeup = null;
             }
+            wakeupAt = next;
             if (next != null) {
                 long delay = Math.max(1000L, next.toEpochMilli() - clock.millis());
                 wakeup = executor.schedule(() -> {
@@ -236,6 +240,8 @@ public final class GameResultSyncService {
                             if (generation != timerGeneration) {
                                 return;
                             }
+                            // Consume this generation before the worker chooses its next deadline.
+                            scheduleWakeup(null);
                             // Only a current timer (access check or transient retry)
                             // can reopen the gate. Every attempt starts with /me.
                             paused = null;
@@ -247,54 +253,140 @@ public final class GameResultSyncService {
         }
     }
 
-    private SyncSummary synchronizeOnce(UUID playerId, boolean includeDeferred)
+    private void requireSession(Object initial) throws AuthenticationException {
+        if (initial != session) {
+            throw new AuthenticationException(
+                    Messages.ONLINE_SESSION_EXPIRED, null, true);
+        }
+    }
+
+    private SyncSummary synchronizeOnce(UUID playerId, boolean includeDeferred, Object initial)
             throws AuthenticationException, StorageException {
-        store.recoverInterruptedSync(playerId);
-
-        while (true) {
+        synchronized (accountService.sessionLock()) {
+            requireSession(initial);
             accountService.requireOwner(playerId);
-            OutboxEvent event = store.claimNext(
-                    playerId, Instant.now(clock), includeDeferred);
-            if (event == null) {
-                break;
-            }
+            store.recoverInterruptedSync(playerId);
+        }
 
-            GameResult game;
-            try {
-                game = GameResultCodec.decode(event.payload());
-            } catch (IOException exception) {
-                Diagnostics.failure(Diagnostics.Event.SYNC_DECODE);
-                store.markDead(event.eventId(), "Invalid result");
-                continue;
+        Set<UUID> attempted = new HashSet<>();
+        while (true) {
+            // Keep the existing personal-request lock through local completion.
+            // Release it between games so login changes need not wait for the full batch.
+            synchronized (accountService.sessionLock()) {
+                requireSession(initial);
+                accountService.requireOwner(playerId);
+                OutboxEvent event = store.claimNext(playerId, clock.instant(), includeDeferred, attempted);
+                if (event == null) {
+                    break;
+                }
+                if (!attempted.add(event.eventId())) {
+                    throw new StorageException(Messages.SYNC_STATE_LOAD_FAILED);
+                }
+                submit(playerId, event, initial);
             }
+        }
+        long before = pauseVersion;
+        for (UUID gameId : store.findPendingPeerSubmissions(playerId, 25)) {
+            synchronized (accountService.sessionLock()) {
+                requireSession(initial);
+                accountService.requireOwner(playerId);
+                try {
+                    GameSubmissionStatus status = accountService.getGameSubmission(gameId);
+                    requireSession(initial);
+                    accountService.requireOwner(playerId);
+                    store.markSent(playerId, gameId, status, clock.instant(), true);
+                } catch (AuthenticationException failure) {
+                    if (isPermanent(failure) && !failure.sessionExpired()) {
+                        preserveRetry(playerId, initial, before, failure);
+                    }
+                    throw failure;
+                } catch (StorageException failure) {
+                    preserveRetry(playerId, initial, before, failure);
+                    throw failure;
+                }
+            }
+        }
+        synchronized (accountService.sessionLock()) {
+            requireSession(initial);
+            accountService.requireOwner(playerId);
+            return store.summary(playerId);
+        }
+    }
 
-            try {
-                GameSubmissionStatus status = accountService.submitGame(
-                        game, event.submittedBySeat(), playerId,
-                        installation.installationId(), event.coreVersion());
-                store.markSent(event.eventId(), status, Instant.now(clock));
-            } catch (AuthenticationException exception) {
-                if (exception.httpStatus() == 403) {
-                    store.markRetry(event.eventId(), SyncRestriction.from(exception).name(), clock.instant());
-                    throw exception;
+    // A failed peer check must not strand committed PUTs. Do not schedule another
+    // peer check here: the failing GET alone must never keep the worker alive.
+    private void preserveRetry(UUID playerId, Object initial, long before, Exception failure) {
+        try {
+            Instant retry = store.summary(playerId).nextRetry();
+            synchronized (timerLock) {
+                if (retry != null && initial == session && before == pauseVersion && paused == null
+                        && (wakeupAt == null || retry.isBefore(wakeupAt))) {
+                    scheduleWakeup(retry);
                 }
-                if (isPermanent(exception)) {
-                    Diagnostics.failure(Diagnostics.Event.SUBMISSION_REJECTED, exception);
-                    store.markDead(event.eventId(), "HTTP " + exception.httpStatus());
-                    continue;
-                }
-                store.markRetry(event.eventId(), exception.httpStatus() == 0
-                                ? "Request failed" : "HTTP " + exception.httpStatus(),
-                        nextAttempt(event.attempts()));
+            }
+        } catch (StorageException | java.util.concurrent.RejectedExecutionException secondary) {
+            failure.addSuppressed(secondary);
+        }
+    }
+
+    private void submit(UUID playerId, OutboxEvent event, Object initial)
+            throws AuthenticationException, StorageException {
+        UUID id = event.eventId();
+        GameResult game;
+        try {
+            game = GameResultCodec.decode(event.payload());
+            if (!id.equals(game.gameId())) {
+                throw new IOException("Game ID mismatch");
+            }
+        } catch (IOException exception) {
+            Diagnostics.failure(Diagnostics.Event.SYNC_DECODE);
+            store.markDead(playerId, id, "Invalid result");
+            return;
+        }
+
+        GameSubmissionStatus status;
+        try {
+            status = accountService.submitGame(game, event.submittedBySeat(), playerId,
+                    installation.installationId(), event.coreVersion());
+        } catch (AuthenticationException exception) {
+            int http = exception.httpStatus();
+            if (http == 403) {
+                // DELETED discards this session inside the locked request. The claim still belongs to it.
+                store.markRetry(playerId, id, SyncRestriction.from(exception).name(), clock.instant(), null);
                 throw exception;
             }
+            requireSession(initial);
+            if (http == 429 && "submission-deferred".equals(exception.problemCode())) {
+                Instant retry = deferredUntil(exception.retryAfter(), event.attempts());
+                store.markRetry(playerId, id, "HTTP 429", retry, TimeIssue.DEFERRED);
+                return;
+            }
+            if (http == 429 && "submission-clock-skew".equals(exception.problemCode())) {
+                store.markRetry(playerId, id, "HTTP 429", null, TimeIssue.CLOCK_SKEW);
+                return;
+            }
+            if (isPermanent(exception)) {
+                Diagnostics.failure(Diagnostics.Event.SUBMISSION_REJECTED, exception);
+                store.markDead(playerId, id, "HTTP " + http);
+                return;
+            }
+            store.markRetry(playerId, id, http == 0 ? "Request failed" : "HTTP " + http,
+                    nextAttempt(event.attempts()), null);
+            throw exception;
         }
-        for (UUID gameId : store.findPendingPeerSubmissions(playerId, 25)) {
-            accountService.requireOwner(playerId);
-            GameSubmissionStatus status = accountService.getGameSubmission(gameId);
-            store.markSent(gameId, status, Instant.now(clock));
+        requireSession(initial);
+        accountService.requireOwner(playerId);
+        store.markSent(playerId, id, status, clock.instant(), false);
+    }
+
+    private Instant deferredUntil(String value, int attempts) {
+        if (value != null && value.matches("0*[0-9]{1,3}")) {
+            int seconds = Integer.parseInt(value);
+            if (seconds >= 1 && seconds <= 300) {
+                return clock.instant().plusSeconds(seconds);
+            }
         }
-        return store.summary(playerId);
+        return nextAttempt(attempts);
     }
 
     public SyncSummary summary(OnlineAccount account) throws StorageException {

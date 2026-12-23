@@ -123,7 +123,7 @@ public class SyncRestrictionTest {
             }
             body = "{\"gameId\":\"" + id + "\",\"submissionStatus\":\""
                     + (peer ? "PENDING_PEER" : "ACCEPTED") + "\",\"verificationStatus\":\"UNVERIFIED\","
-                    + "\"receivedAt\":\"" + NOW + "\",\"updatedAt\":\"" + NOW + "\"}";
+                    + "\"ranked\":false,\"receivedAt\":\"" + NOW + "\",\"updatedAt\":\"" + NOW + "\"}";
         } else if ("installations".equals(operation)) {
             body = "{\"installationId\":\"" + installation.installationId() + "\"}";
         } else {
@@ -684,7 +684,7 @@ public class SyncRestrictionTest {
         assertEquals(first.eventId(), GameResultCodec.decode(first.payload()).gameId());
         assertEquals(PlayerResult.Seat.BLUE, first.submittedBySeat());
         assertEquals(1, first.attempts());
-        store.markRetry(first.eventId(), "temporary", NOW);
+        store.markRetry(other, first.eventId(), "temporary", NOW, null);
         reopen();
         sync.synchronizeNow(true);
         assertFalse(submittedIds.contains(first.eventId().toString()));

@@ -158,7 +158,7 @@ public class SqliteStoresTest {
         OutboxEvent event = games.claimNext(playerId, Instant.now(), false);
         assertEquals(game.gameId(), event.eventId());
         assertEquals(BuildInfo.buildId(), event.coreVersion());
-        games.markRetry(event.eventId(), "offline", Instant.now());
+        games.markRetry(playerId, event.eventId(), "offline", Instant.now(), null);
         try (Connection connection = database.open();
              Statement statement = connection.createStatement()) {
             try (ResultSet row = statement.executeQuery("SELECT core_version FROM outbox")) {
@@ -211,14 +211,15 @@ public class SqliteStoresTest {
             GameResult game = networkResult(red, 8, PlayerResult.Outcome.WIN,
                     blue, 4, PlayerResult.Outcome.LOSS);
             games.save(game);
-            games.markSent(game.gameId(), new GameSubmissionStatus(game.gameId(),
-                    "PENDING_PEER", "UNVERIFIED", false, now, now), now);
+            assertEquals(game.gameId(), games.claimNext(playerId, now, false).eventId());
+            games.markSent(playerId, game.gameId(), new GameSubmissionStatus(game.gameId(),
+                    "PENDING_PEER", "UNVERIFIED", false, now, now), now, false);
         }
         List<UUID> first = games.findPendingPeerSubmissions(playerId, 25);
         assertEquals(25, first.size());
         for (UUID id : first) {
-            games.markSent(id, new GameSubmissionStatus(id,
-                    "PENDING_PEER", "UNVERIFIED", false, now, now), now.plusSeconds(60));
+            games.markSent(playerId, id, new GameSubmissionStatus(id,
+                    "PENDING_PEER", "UNVERIFIED", false, now, now), now.plusSeconds(60), true);
         }
         assertFalse(first.contains(games.findPendingPeerSubmissions(playerId, 25).get(0)));
     }
@@ -254,16 +255,16 @@ public class SqliteStoresTest {
         assertEquals(1L, games.summary(playerId).sending());
 
         Instant retry = Instant.ofEpochMilli(System.currentTimeMillis() + 60000L);
-        games.markRetry(event.eventId(), "server offline", retry);
+        games.markRetry(playerId, event.eventId(), "server offline", retry, null);
         assertEquals(retry, games.summary(playerId).nextRetry());
         assertNull(games.claimNext(playerId, Instant.now(), false));
         event = games.claimNext(playerId, Instant.now(), true);
         assertEquals(2, event.attempts());
 
         Instant received = Instant.parse("2026-08-03T12:05:00Z");
-        games.markSent(event.eventId(), new GameSubmissionStatus(
+        games.markSent(playerId, event.eventId(), new GameSubmissionStatus(
                 game.gameId(), "PENDING_PEER", "UNVERIFIED", false,
-                received, received), received.plusSeconds(1));
+                received, received), received.plusSeconds(1), false);
         SyncSummary summary = games.summary(playerId);
         assertEquals(0L, summary.pending());
         assertEquals(0L, summary.sending());
@@ -272,9 +273,9 @@ public class SqliteStoresTest {
         assertEquals(1L, summary.pendingPeer());
         assertEquals(game.gameId(), games.findPendingPeerSubmissions(playerId, 10).get(0));
 
-        games.markSent(event.eventId(), new GameSubmissionStatus(
+        games.markSent(playerId, event.eventId(), new GameSubmissionStatus(
                 game.gameId(), "MATCHED", "PEER_CONFIRMED", false,
-                received, received.plusSeconds(5)), received.plusSeconds(6));
+                received, received.plusSeconds(5)), received.plusSeconds(6), true);
         summary = games.summary(playerId);
         assertEquals(0L, summary.pendingPeer());
         assertEquals(1L, summary.matched());

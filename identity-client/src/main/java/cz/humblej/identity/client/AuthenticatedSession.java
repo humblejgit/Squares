@@ -227,6 +227,7 @@ public final class AuthenticatedSession {
         }
         String message = IdentityClientMessages.get(
                 IdentityClientMessages.HTTP_ERROR, Integer.valueOf(response.status()), "", "");
-        return new AuthenticationException(message, null, false, response.status(), code);
+        return new AuthenticationException(message, null, false, response.status(), code,
+                response.singleHeader("Retry-After"));
     }
 }

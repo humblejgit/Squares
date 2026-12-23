@@ -365,13 +365,13 @@ public final class OnlineAccountService {
                 "/me/game-submissions/" + game.gameId(), body.toString(),
                 Collections.singletonMap(
                         "X-Squares-Installation-Id", installationId.toString())));
-        return parseSubmissionStatus(response.body(), game.gameId());
+        return parseSubmissionStatus(response, game.gameId(), true);
     }
 
     public synchronized GameSubmissionStatus getGameSubmission(UUID gameId)
             throws AuthenticationException {
         return parseSubmissionStatus(
-                personal(() -> session.get("/me/game-submissions/" + gameId)).body(), gameId);
+                personal(() -> session.get("/me/game-submissions/" + gameId)), gameId, false);
     }
 
     public LeaderboardPage getCasualLeaderboard(int limit, String cursor)
@@ -424,22 +424,38 @@ public final class OnlineAccountService {
         json.put("outcome", player.outcome().name());
     }
 
-    private GameSubmissionStatus parseSubmissionStatus(byte[] body, UUID expectedGameId)
+    private GameSubmissionStatus parseSubmissionStatus(HttpTransport.Response response,
+                                                       UUID expectedGameId, boolean put)
             throws AuthenticationException {
         try {
-            JsonNode json = mapper.readTree(body);
-            UUID gameId = UUID.fromString(requiredTextUnchecked(json, "gameId"));
-            if (!expectedGameId.equals(gameId)) {
-                throw new IllegalArgumentException("Game ID mismatch");
+            JsonNode json = mapper.reader()
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+                    .readTree(response.body());
+            if ((response.status() != 200 && !(put && response.status() == 201))
+                    || json == null || !expectedGameId.toString().equalsIgnoreCase(json.path("gameId").textValue())
+                    || !json.path("ranked").isBoolean() || json.get("ranked").booleanValue()) {
+                throw new IllegalArgumentException("Invalid submission response");
             }
-            return new GameSubmissionStatus(
-                    gameId,
-                    requiredTextUnchecked(json, "submissionStatus"),
-                    requiredTextUnchecked(json, "verificationStatus"),
-                    json.path("ranked").asBoolean(),
-                    Instant.parse(requiredTextUnchecked(json, "receivedAt")),
-                    Instant.parse(requiredTextUnchecked(json, "updatedAt")));
-        } catch (IOException | IllegalArgumentException exception) {
+            String state = requiredTextUnchecked(json, "submissionStatus");
+            String verification = requiredTextUnchecked(json, "verificationStatus");
+            Instant received = Instant.parse(requiredTextUnchecked(json, "receivedAt"));
+            Instant updated = Instant.parse(requiredTextUnchecked(json, "updatedAt"));
+            // Ensure the server time fits SQLite's millisecond column before accepting the ACK.
+            updated.toEpochMilli();
+            GameSubmissionStatus.Eligibility eligibility = GameSubmissionStatus.Eligibility.fromHeader(
+                    response.singleHeader("X-Squares-Score-Eligibility"));
+            boolean valid = (("ACCEPTED".equals(state) || "PENDING_PEER".equals(state))
+                    && "UNVERIFIED".equals(verification))
+                    || ("MATCHED".equals(state) && "PEER_CONFIRMED".equals(verification))
+                    || ("CONFLICTED".equals(state) && "CONFLICTED".equals(verification));
+            if (!valid || (eligibility == GameSubmissionStatus.Eligibility.INELIGIBLE
+                    && (!"ACCEPTED".equals(state) || !received.equals(updated)))) {
+                throw new IllegalArgumentException("Inconsistent submission response");
+            }
+            return new GameSubmissionStatus(expectedGameId, state, verification, false,
+                    received, updated, eligibility);
+        } catch (IOException | IllegalArgumentException | java.time.DateTimeException | ArithmeticException exception) {
             throw new AuthenticationException(
                     "Squares server vrátil neplatný stav synchronizace.", exception);
         }

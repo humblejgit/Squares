@@ -99,6 +99,21 @@ public final class HttpTransport {
             this.headers = headers == null ? Collections.<String, List<String>>emptyMap() : headers;
         }
 
+        /** Only a single, non-empty field value is unambiguous. */
+        public String singleHeader(String name) {
+            String value = null;
+            for (Map.Entry<String, List<String>> field : headers.entrySet()) {
+                if (name.equalsIgnoreCase(field.getKey())) {
+                    List<String> values = field.getValue();
+                    if (value != null || values == null || values.size() != 1 || values.get(0) == null) {
+                        return null;
+                    }
+                    value = values.get(0).trim();
+                }
+            }
+            return value == null || value.isEmpty() ? null : value;
+        }
+
         public int status() {
             return status;
         }
