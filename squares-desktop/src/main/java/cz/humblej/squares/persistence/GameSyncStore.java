@@ -33,8 +33,14 @@ public interface GameSyncStore {
 
     void markDead(UUID playerId, UUID eventId, String error) throws StorageException;
 
-    List<UUID> findPendingPeerSubmissions(UUID playerId, int limit)
+    List<UUID> peerBatch(UUID playerId, Instant now, boolean manual, Set<UUID> submitted, int limit)
             throws StorageException;
 
+    boolean beginPeerCheck(UUID playerId, UUID id, Instant now, boolean manual) throws StorageException;
+
     SyncSummary summary(UUID playerId) throws StorageException;
+
+    default SyncSummary summary(UUID playerId, Instant now) throws StorageException {
+        return summary(playerId);
+    }
 }

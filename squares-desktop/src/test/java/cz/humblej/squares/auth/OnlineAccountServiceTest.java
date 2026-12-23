@@ -48,6 +48,7 @@ public class OnlineAccountServiceTest {
     private AtomicInteger gameRequests;
     private AtomicInteger leaderboardRequests;
     private AtomicInteger ownLeaderboardRequests;
+    private volatile boolean absent;
     private volatile boolean rejectRefresh;
     private volatile boolean profileMissing;
 
@@ -110,6 +111,10 @@ public class OnlineAccountServiceTest {
                 if (!"Bearer fresh-access".equals(
                         exchange.getRequestHeaders().getFirst("Authorization"))) {
                     json(exchange, 401, "{\"code\":\"unauthorized\"}");
+                    return;
+                }
+                if (absent) {
+                    json(exchange, 404, "{}");
                     return;
                 }
                 json(exchange, 200, leaderboardEntryJson(7));
@@ -335,6 +340,16 @@ public class OnlineAccountServiceTest {
         assertEquals(7L, entry.rank());
         assertEquals("Tester", entry.player().displayName());
         assertEquals(24L, entry.statistics().wins());
+        assertEquals(1, ownLeaderboardRequests.get());
+    }
+
+    @Test
+    public void missingPersonalStandingReturnsNullEvenWhenPublicPageHasResults() throws Exception {
+        absent = true;
+        OnlineAccountService client = service(new MemoryTokenStore(new TokenSet(
+                "fresh-access", "refresh", null, now.plusSeconds(600))));
+        assertEquals(1, client.getCasualLeaderboard(2, null).entries().size());
+        org.junit.Assert.assertNull(client.getMyCasualLeaderboardEntry());
         assertEquals(1, ownLeaderboardRequests.get());
     }
 

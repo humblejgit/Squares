@@ -215,13 +215,13 @@ public class SqliteStoresTest {
             games.markSent(playerId, game.gameId(), new GameSubmissionStatus(game.gameId(),
                     "PENDING_PEER", "UNVERIFIED", false, now, now), now, false);
         }
-        List<UUID> first = games.findPendingPeerSubmissions(playerId, 25);
+        List<UUID> first = games.peerBatch(playerId, now, true, java.util.Collections.emptySet(), 25);
         assertEquals(25, first.size());
         for (UUID id : first) {
             games.markSent(playerId, id, new GameSubmissionStatus(id,
                     "PENDING_PEER", "UNVERIFIED", false, now, now), now.plusSeconds(60), true);
         }
-        assertFalse(first.contains(games.findPendingPeerSubmissions(playerId, 25).get(0)));
+        assertFalse(first.contains(games.peerBatch(playerId, now.plusSeconds(60), true, java.util.Collections.emptySet(), 25).get(0)));
     }
 
     @Test
@@ -265,13 +265,13 @@ public class SqliteStoresTest {
         games.markSent(playerId, event.eventId(), new GameSubmissionStatus(
                 game.gameId(), "PENDING_PEER", "UNVERIFIED", false,
                 received, received), received.plusSeconds(1), false);
-        SyncSummary summary = games.summary(playerId);
+        SyncSummary summary = games.summary(playerId, received.plusSeconds(1));
         assertEquals(0L, summary.pending());
         assertEquals(0L, summary.sending());
         assertEquals(1L, summary.sent());
         assertEquals(0L, summary.failed());
         assertEquals(1L, summary.pendingPeer());
-        assertEquals(game.gameId(), games.findPendingPeerSubmissions(playerId, 10).get(0));
+        assertEquals(game.gameId(), games.peerBatch(playerId, received.plusSeconds(1), true, java.util.Collections.emptySet(), 10).get(0));
 
         games.markSent(playerId, event.eventId(), new GameSubmissionStatus(
                 game.gameId(), "MATCHED", "PEER_CONFIRMED", false,

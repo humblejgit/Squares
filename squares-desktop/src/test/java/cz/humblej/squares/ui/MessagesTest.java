@@ -72,10 +72,12 @@ public class MessagesTest {
         assertEquals("Status: banana (red player) vs. apple (blue player)",
                 Messages.networkPlayersStatus("banana", "apple"));
         assertEquals("50.0 %", Messages.formatWinPercentage(50.0));
-        assertEquals("Pending: 1   Sending: 2   Sent: 3   Failed: 4   "
-                        + "Waiting for peer: 5   Matched: 6   Conflict: 7",
-                Messages.onlineSyncStatus(new cz.humblej.squares.persistence.SyncSummary(
-                        1, 2, 3, 4, 5, 6, 7)));
+        String[] keys = {"PENDING", "SENDING", "SENT", "FAILED", "PEER", "MATCHED", "CONFLICT"};
+        String[] labels = {"Pending", "Sending", "Sent", "Sending failed permanently",
+                "Awaiting opponent confirmation", "Confirmed by opponent", "Conflicting results"};
+        for (int i = 0; i < keys.length; i++) {
+            assertEquals(labels[i], Messages.text("ONLINE_SYNC_" + keys[i]));
+        }
     }
 
     @Test

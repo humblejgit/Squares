@@ -254,9 +254,12 @@ kontroluje. Jiny obsah pro stejne
 Klient od verze 4.6.1 uklada `coreVersion` pri zapisu vysledku do outboxu. Pro stare
 zaznamy bez teto hodnoty ulozi verzi pri prvnim prevzeti z fronty. Pri aktivni
 relaci po docasnem vypadku naplanuje dalsi pokus s exponencialnim odkladem
-od jedne minuty do jedne hodiny. Pokud zbyvaji hry ve stavu `PENDING_PEER`,
-po uspesne synchronizaci naplanuje dalsi kontrolu nejpozdeji za pet minut.
-Kazdy pruchod vybira az 25 her podle nejstarsiho lokalniho casu kontroly.
+od jedne minuty do jedne hodiny. Desktop 4.7.1 kontroluje `PENDING_PEER`
+podle stari od prvniho serveroveho `receivedAt`. V prvni hodine po 5 minutach,
+od jedne hodiny po 30 minutach a od 24 hodin po 6 hodinach. Od 168 hodin
+pouze rucne. Kazdy pruchod overi nejvyse 25 her. Automaticky vybere splatne
+hry, rucne prednostne nejdele nekontrolovane vcetne her po lhute.
+Prave odeslanou hru ve stejnem pruchodu znovu nedotazuje.
 
 ## 6. Navrh serverove databaze
 

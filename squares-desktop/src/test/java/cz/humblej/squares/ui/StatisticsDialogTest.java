@@ -93,6 +93,10 @@ public class StatisticsDialogTest {
 
         waitForState(panel, GlobalLeaderboardPanel.State.CONTENT);
 
+        assertEquals(Messages.language() == Messages.Language.CZECH
+                        ? "Zatím nemáte žádný výsledek započtený do globálního žebříčku."
+                        : "You do not have any results counted towards the global leaderboard yet.",
+                Messages.STATISTICS_GLOBAL_NO_RESULT);
         assertEquals(Messages.STATISTICS_GLOBAL_NO_RESULT,
                 ((JLabel) panel.myPosition().getComponent(0)).getText());
     }
@@ -123,6 +127,17 @@ public class StatisticsDialogTest {
         assertEquals(386L, model.getValueAt(0, 6));
         assertEquals(Messages.language() == Messages.Language.CZECH ? "57,1 %" : "57.1 %", model.getValueAt(0, 7));
         assertFalse(model.isCellEditable(0, 0));
+    }
+
+    @Test
+    public void existingPersonalStandingNeverShowsNoCountedResult() throws Exception {
+        FakeLeaderboardClient client = new FakeLeaderboardClient(true, populatedPage(), null);
+        client.ownEntry = populatedPage().entries().get(0);
+        client.release.countDown();
+        GlobalLeaderboardPanel panel = createAndLoad(client);
+        waitForState(panel, GlobalLeaderboardPanel.State.CONTENT);
+        SwingUtilities.invokeAndWait(() -> assertTrue(((JLabel) panel.myPosition().getComponent(0))
+                .getText().contains(Messages.statisticsGlobalRank(128))));
     }
 
     private static GlobalLeaderboardPanel createAndLoad(FakeLeaderboardClient client)
@@ -164,6 +179,7 @@ public class StatisticsDialogTest {
         private final LeaderboardPage page;
         private final AuthenticationException failure;
         private AuthenticationException personalFailure;
+        private LeaderboardEntry ownEntry;
         private final CountDownLatch started = new CountDownLatch(1);
         private final CountDownLatch release = new CountDownLatch(1);
 
@@ -202,7 +218,7 @@ public class StatisticsDialogTest {
             if (personalFailure != null) {
                 throw personalFailure;
             }
-            return null;
+            return ownEntry;
         }
     }
 }

@@ -443,6 +443,11 @@ public final class OnlineAccountService {
             Instant updated = Instant.parse(requiredTextUnchecked(json, "updatedAt"));
             // Ensure the server time fits SQLite's millisecond column before accepting the ACK.
             updated.toEpochMilli();
+            received.toEpochMilli();
+            if (received.isBefore(Instant.EPOCH) || received.isAfter(Instant.parse("9999-12-31T23:59:59Z"))
+                    || updated.isBefore(received) || updated.isAfter(Instant.parse("9999-12-31T23:59:59Z"))) {
+                throw new IllegalArgumentException("Invalid submission time");
+            }
             GameSubmissionStatus.Eligibility eligibility = GameSubmissionStatus.Eligibility.fromHeader(
                     response.singleHeader("X-Squares-Score-Eligibility"));
             boolean valid = (("ACCEPTED".equals(state) || "PENDING_PEER".equals(state))
@@ -454,7 +459,7 @@ public final class OnlineAccountService {
                 throw new IllegalArgumentException("Inconsistent submission response");
             }
             return new GameSubmissionStatus(expectedGameId, state, verification, false,
-                    received, updated, eligibility);
+                    received, updated, eligibility, response.status() == 201);
         } catch (IOException | IllegalArgumentException | java.time.DateTimeException | ArithmeticException exception) {
             throw new AuthenticationException(
                     "Squares server vrátil neplatný stav synchronizace.", exception);

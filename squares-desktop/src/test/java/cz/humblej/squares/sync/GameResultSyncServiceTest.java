@@ -295,7 +295,13 @@ public class GameResultSyncServiceTest {
         }
 
         @Override
-        public List<UUID> findPendingPeerSubmissions(UUID playerId, int limit) {
+        public boolean beginPeerCheck(UUID playerId, UUID id, Instant now, boolean manual) {
+            throw new AssertionError("No waiting peers in this store");
+        }
+
+        @Override
+        public List<UUID> peerBatch(UUID playerId, Instant now, boolean manual,
+                                    java.util.Set<UUID> submitted, int limit) {
             return Collections.emptyList();
         }
 

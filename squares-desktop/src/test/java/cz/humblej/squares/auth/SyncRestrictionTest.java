@@ -378,15 +378,16 @@ public class SyncRestrictionTest {
     public void statusFailureLeavesAlreadySentRowsIntact() throws Exception {
         setupQueue();
         peer = true;
+        sync.synchronizeNow(false);
         deny("status", "account-blocked");
         rejected();
         checkRows("SENT1", "SENT1", "SENT1");
-        assertEquals(3L, store.summary(owner).pendingPeer());
+        assertEquals(3L, store.summary(owner, NOW).pendingPeer());
         assertEquals(1, java.util.Collections.frequency(requests, "status"));
         peer = false;
         deny = null;
         sync.synchronizeNow(true);
-        assertEquals(0L, store.summary(owner).pendingPeer());
+        assertEquals(0L, store.summary(owner, NOW).pendingPeer());
         assertEquals(3, submissions.size());
     }
 
@@ -633,8 +634,8 @@ public class SyncRestrictionTest {
             assertTrue(summary.needsReview());
             assertEquals(0, summary.pending() + summary.sending() + summary.sent() + summary.pendingPeer());
             assertNull(summary.nextRetry());
-            assertTrue(store.findPendingPeerSubmissions(owner, 25).isEmpty());
-            assertTrue(store.findPendingPeerSubmissions(other, 25).isEmpty());
+            assertTrue(store.peerBatch(owner, NOW, true, java.util.Collections.emptySet(), 25).isEmpty());
+            assertTrue(store.peerBatch(other, NOW, true, java.util.Collections.emptySet(), 25).isEmpty());
             links.unlink(profile.id());
             assertNull(store.claimNext(other, NOW, true));
             links.link(profile.id(), UUID.randomUUID(), installation.installationId());

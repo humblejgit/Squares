@@ -11,6 +11,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.UUID;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 import cz.humblej.squares.app.Diagnostics;
@@ -155,7 +156,11 @@ public final class GameResultSyncService {
 
     public SyncSummary synchronizeNow(boolean includeDeferred)
             throws AuthenticationException, StorageException {
-        Object initial = session;
+        return synchronizeNow(includeDeferred, session);
+    }
+
+    public SyncSummary synchronizeNow(boolean includeDeferred, Object initial)
+            throws AuthenticationException, StorageException {
         long requested = pauseVersion;
         synchronized (this) {
             SyncRestriction stopped = paused;
@@ -167,7 +172,12 @@ public final class GameResultSyncService {
     }
 
     public void synchronizeVerified(OnlineAccount account) throws AuthenticationException, StorageException {
-        synchronize(account, false, session);
+        synchronizeVerified(account, session);
+    }
+
+    public void synchronizeVerified(OnlineAccount account, Object initial)
+            throws AuthenticationException, StorageException {
+        synchronize(account, false, initial);
     }
 
     private synchronized SyncSummary synchronize(OnlineAccount verified, boolean includeDeferred, Object initial)
@@ -186,13 +196,7 @@ public final class GameResultSyncService {
                 paused = null;
             }
             SyncSummary summary = synchronizeOnce(playerId, includeDeferred, initial);
-            Instant next = summary.nextRetry();
-            if (summary.pendingPeer() > 0) {
-                Instant peerCheck = clock.instant().plusSeconds(300);
-                if (next == null || peerCheck.isBefore(next)) {
-                    next = peerCheck;
-                }
-            }
+            Instant next = nextWakeup(summary);
             synchronized (timerLock) {
                 requireSession(initial);
                 if (paused == null) {
@@ -222,6 +226,21 @@ public final class GameResultSyncService {
             }
             throw failure;
         }
+    }
+
+    private Instant nextWakeup(SyncSummary summary) {
+        Instant retry = summary.nextRetry();
+        Instant peer = summary.nextPeer();
+        Instant now = clock.instant();
+        // Drain a backlog in bounded batches without a burst of immediate callbacks.
+        if (peer != null && !peer.isAfter(now)) {
+            peer = now.plusSeconds(30);
+        }
+        return peer != null && (retry == null || peer.isBefore(retry)) ? peer : retry;
+    }
+
+    public Object sessionIdentity() {
+        return session;
     }
 
     private void scheduleWakeup(Instant next) {
@@ -286,11 +305,20 @@ public final class GameResultSyncService {
             }
         }
         long before = pauseVersion;
-        for (UUID gameId : store.findPendingPeerSubmissions(playerId, 25)) {
+        List<UUID> peers;
+        synchronized (accountService.sessionLock()) {
+            requireSession(initial);
+            accountService.requireOwner(playerId);
+            peers = store.peerBatch(playerId, clock.instant(), includeDeferred, attempted, 25);
+        }
+        for (UUID gameId : peers) {
             synchronized (accountService.sessionLock()) {
                 requireSession(initial);
                 accountService.requireOwner(playerId);
                 try {
+                    if (!store.beginPeerCheck(playerId, gameId, clock.instant(), includeDeferred)) {
+                        continue;
+                    }
                     GameSubmissionStatus status = accountService.getGameSubmission(gameId);
                     requireSession(initial);
                     accountService.requireOwner(playerId);
@@ -309,15 +337,14 @@ public final class GameResultSyncService {
         synchronized (accountService.sessionLock()) {
             requireSession(initial);
             accountService.requireOwner(playerId);
-            return store.summary(playerId);
+            return store.summary(playerId, clock.instant());
         }
     }
 
-    // A failed peer check must not strand committed PUTs. Do not schedule another
-    // peer check here: the failing GET alone must never keep the worker alive.
+    // Preserve committed PUTs and other due peers. An interrupted GET cannot wake itself.
     private void preserveRetry(UUID playerId, Object initial, long before, Exception failure) {
         try {
-            Instant retry = store.summary(playerId).nextRetry();
+            Instant retry = nextWakeup(store.summary(playerId, clock.instant()));
             synchronized (timerLock) {
                 if (retry != null && initial == session && before == pauseVersion && paused == null
                         && (wakeupAt == null || retry.isBefore(wakeupAt))) {
@@ -390,7 +417,7 @@ public final class GameResultSyncService {
     }
 
     public SyncSummary summary(OnlineAccount account) throws StorageException {
-        return store.summary(account.playerId());
+        return store.summary(account.playerId(), clock.instant());
     }
 
     private Instant nextAttempt(int attempts) {

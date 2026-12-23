@@ -15,7 +15,6 @@ import cz.humblej.squares.app.BuildInfo;
 import cz.humblej.squares.model.GameResult;
 import cz.humblej.squares.model.PlayerProfile;
 import cz.humblej.squares.model.PlayerResult;
-import cz.humblej.squares.persistence.SyncSummary;
 
 /** Localized desktop-client messages backed by resource bundles. */
 public final class Messages {
@@ -331,13 +330,6 @@ public final class Messages {
 
     public static String databaseSaveFailed(String detail) {
         return text("DATABASE_SAVE_FAILED_DETAIL", detail);
-    }
-
-    public static String onlineSyncStatus(SyncSummary summary) {
-        return text("ONLINE_SYNC_STATUS_FORMAT", Long.valueOf(summary.pending()),
-                Long.valueOf(summary.sending()), Long.valueOf(summary.sent()),
-                Long.valueOf(summary.failed()), Long.valueOf(summary.pendingPeer()),
-                Long.valueOf(summary.matched()), Long.valueOf(summary.conflicted()));
     }
 
     public static String aboutText() {

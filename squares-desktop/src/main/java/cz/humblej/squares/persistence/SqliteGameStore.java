@@ -14,7 +14,6 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.UUID;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
@@ -34,7 +33,7 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
             + "AND NOT (" + AMBIGUOUS + ")) "
             + "OR instr(a.value, '|' || l.server_player_id || ':' || gp.seat || '|')>0) ";
 
-    private static final String OWNERS = LINKED_SEATS + "WHERE l.server_player_id=? AND " + ELIGIBLE;
+    static final String OWNERS = LINKED_SEATS + "WHERE l.server_player_id=? AND " + ELIGIBLE;
 
     private static final String OWNED_EVENT =
             " AND event_id=? AND event_id IN (SELECT o.event_id FROM outbox o " + OWNERS
@@ -229,6 +228,7 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
             if (status.eligibility() != GameSubmissionStatus.Eligibility.UNKNOWN_LEGACY) {
                 remember(connection, "outbox.eligibility." + suffix, status.eligibility().name(), true);
             }
+            PeerChecks.acknowledged(connection, suffix, status, syncedAt, refresh);
         });
     }
 
@@ -248,7 +248,7 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
         putSetting(connection, key, value);
     }
 
-    private static void putSetting(Connection connection, String key, String value) throws SQLException {
+    static void putSetting(Connection connection, String key, String value) throws SQLException {
         try (PreparedStatement write = connection.prepareStatement(
                 "INSERT OR REPLACE INTO app_settings(key,value) VALUES (?,?)")) {
             write.setString(1, key);
@@ -322,49 +322,58 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
     }
 
     @Override
-    public List<UUID> findPendingPeerSubmissions(UUID playerId, int limit)
+    public List<UUID> peerBatch(UUID playerId, Instant now, boolean manual, Set<UUID> submitted, int limit)
             throws StorageException {
-        String sql = "SELECT DISTINCT o.event_id FROM outbox o "
-                + OWNERS + "AND o.state='SENT' "
-                + "AND o.submission_status='PENDING_PEER' "
-                + "ORDER BY o.synced_at, o.event_id LIMIT ?";
-        List<UUID> gameIds = new ArrayList<UUID>();
-        try (Connection connection = database.open();
-             PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, playerId.toString());
-            statement.setInt(2, limit);
-            try (ResultSet result = statement.executeQuery()) {
-                while (result.next()) {
-                    gameIds.add(UUID.fromString(result.getString(1)));
-                }
-            }
-            return gameIds;
-        } catch (SQLException | IllegalArgumentException exception) {
-            throw new StorageException(Messages.SYNC_STATE_LOAD_FAILED, exception);
+        try (Connection c = database.open()) {
+            c.setAutoCommit(false);
+            List<UUID> ids = new PeerChecks(c, playerId, now, null).batch(now, manual, submitted, limit);
+            c.commit();
+            return ids;
+        } catch (SQLException | IllegalArgumentException e) {
+            throw new StorageException(Messages.SYNC_STATE_LOAD_FAILED, e);
+        }
+    }
+
+    @Override
+    public boolean beginPeerCheck(UUID playerId, UUID id, Instant now, boolean manual) throws StorageException {
+        try (Connection c = database.open()) {
+            c.setAutoCommit(false);
+            boolean selected = new PeerChecks(c, playerId, now, id).begin(c, playerId, now, manual);
+            c.commit();
+            return selected;
+        } catch (SQLException | IllegalArgumentException e) {
+            throw new StorageException(Messages.SYNC_STATE_SAVE_FAILED, e);
         }
     }
 
     @Override
     public SyncSummary summary(UUID playerId) throws StorageException {
+        return summary(playerId, Instant.now());
+    }
+
+    @Override
+    public SyncSummary summary(UUID playerId, Instant now) throws StorageException {
         String sql = "SELECT o.state, COUNT(DISTINCT o.event_id) AS count, "
                 + "MIN(CASE WHEN " + AUTOMATIC + " THEN o.next_attempt_at END) AS retry_at, "
-                + "COUNT(DISTINCT CASE WHEN t.key IS NOT NULL THEN o.event_id END) AS issues, "
+                + "COUNT(DISTINCT CASE WHEN t.value='DEFERRED' THEN o.event_id END) AS deferred, "
+                + "COUNT(DISTINCT CASE WHEN t.value='CLOCK_SKEW' THEN o.event_id END) AS skew, "
                 + "COUNT(DISTINCT CASE WHEN e.value='INELIGIBLE' THEN o.event_id END) AS unscored "
                 + "FROM outbox o " + LINKED_SEATS + TIMING
                 + "LEFT JOIN app_settings e ON e.key='outbox.eligibility.' || o.event_id || '.' || l.server_player_id "
                 + "WHERE l.server_player_id=? AND " + ELIGIBLE + "GROUP BY o.state";
         Instant nextRetry = null;
-        long timeIssues = 0;
+        long deferred = 0;
+        long skew = 0;
         long ineligible = 0;
         long pending = 0;
         long sending = 0;
         long sent = 0;
         long failed = 0;
-        long pendingPeer = 0;
         long matched = 0;
         long conflicted = 0;
         try (Connection connection = database.open();
              PreparedStatement statement = connection.prepareStatement(sql)) {
+            connection.setAutoCommit(false);
             statement.setString(1, playerId.toString());
             try (ResultSet result = statement.executeQuery()) {
                 while (result.next()) {
@@ -372,7 +381,8 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
                     long value = result.getLong("count");
                     if ("PENDING".equals(state) || "RETRY".equals(state)) {
                         pending += value;
-                        timeIssues += result.getLong("issues");
+                        deferred += result.getLong("deferred");
+                        skew += result.getLong("skew");
                         if ("RETRY".equals(state) && result.getObject("retry_at") != null) {
                             nextRetry = Instant.ofEpochMilli(result.getLong("retry_at"));
                         }
@@ -396,9 +406,7 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
                     while (result.next()) {
                         String status = result.getString("submission_status");
                         long value = result.getLong("count");
-                        if ("PENDING_PEER".equals(status)) {
-                            pendingPeer += value;
-                        } else if ("MATCHED".equals(status)) {
+                        if ("MATCHED".equals(status)) {
                             matched += value;
                         } else if ("CONFLICTED".equals(status)) {
                             conflicted += value;
@@ -406,10 +414,13 @@ public final class SqliteGameStore implements GameStore, GameSyncStore {
                     }
                 }
             }
+            PeerChecks peers = new PeerChecks(connection, playerId, now, null);
+            boolean review = needsReview(connection, playerId);
+            connection.commit();
             return new SyncSummary(pending, sending, sent, failed,
-                    pendingPeer, matched, conflicted, nextRetry, needsReview(connection, playerId),
-                    ineligible, timeIssues);
-        } catch (SQLException exception) {
+                    peers.active, matched, conflicted, nextRetry, review,
+                    ineligible, deferred, skew, peers.expired, peers.next);
+        } catch (SQLException | IllegalArgumentException exception) {
             throw new StorageException(Messages.SYNC_STATE_LOAD_FAILED, exception);
         }
     }

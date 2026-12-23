@@ -102,17 +102,644 @@ public class SubmissionSyncTest {
         reopen();
     }
 
+    @Test
+    public void manualGetAndQueuedBackgroundDoNotDoubleCheckTheSameDeadline() throws Exception {
+        pendingGames(1);
+        now = NOW.plusSeconds(300);
+        hold = true;
+        pendingReply(NOW);
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            Runnable stale = wakeup;
+            Future<SyncSummary> manual = worker.submit(() -> sync.synchronizeNow(true));
+            assertTrue(arrived.await(10, TimeUnit.SECONDS));
+            sync.synchronizeInBackground();
+            release.countDown();
+            assertEquals(1, manual.get(10, TimeUnit.SECONDS).pendingPeer());
+            drain();
+            stale.run();
+            drain();
+            assertEquals(Arrays.asList("GET0"), calls);
+            assertLiveTimer(300000);
+        } finally {
+            release.countDown();
+            worker.shutdownNow();
+        }
+    }
+
+    @Test
+    public void failedGetScheduleWritePreservesPreviousAckAndCanRetry() throws Exception {
+        pendingGames(1);
+        Instant due = NOW.plusSeconds(300);
+        now = due;
+        execute("CREATE TRIGGER reject_refresh BEFORE INSERT ON app_settings WHEN NEW.key LIKE 'outbox.check.%' "
+                + "BEGIN SELECT RAISE(ABORT,'schedule failure'); END");
+        pendingReply(NOW);
+        try {
+            sync.synchronizeNow(true);
+            fail();
+        } catch (StorageException expected) {
+            assertPeerUnchanged();
+            assertEquals(due.toString(), setting("check", 0));
+        }
+        execute("DROP TRIGGER reject_refresh");
+        reopen();
+        pendingReply(NOW);
+        background();
+        rows("SENT1");
+        assertEquals(Arrays.asList("GET0", "GET0"), calls);
+        assertEquals(due.plusSeconds(300).toString(), setting("check", 0));
+        assertEquals(NOW.toString(), setting("received", 0));
+    }
+
+    @Test
+    public void shortServerClockLeadDoesNotResetReceiptOrCauseImmediatePolling() throws Exception {
+        save(GameResult.Mode.NETWORK);
+        Instant server = NOW.plusSeconds(90);
+        replies.add((exchange, id) -> send(exchange, 201, ack(id, "PENDING_PEER", server)));
+        sync.synchronizeNow(false);
+        assertEquals(server.toString(), setting("received", 0));
+        assertLiveTimer(300000);
+        now = NOW.plusSeconds(299);
+        background();
+        assertEquals(Arrays.asList("PUT0"), calls);
+        now = NOW.plusSeconds(300);
+        pendingReply(server);
+        fireWakeup();
+        assertEquals(Arrays.asList("PUT0", "GET0"), calls);
+        assertLiveTimer(300000);
+    }
+
+    @Test
+    public void activeAndExpiredManualChecksShareTheSameLimit() throws Exception {
+        pendingGames(27);
+        List<String> expected = byId();
+        for (int i = 0; i < 13; i++) {
+            execute("UPDATE app_settings SET value='STOP' WHERE key='outbox.check." + games.get(i) + "." + owner + "'");
+        }
+        pendingReplies(25);
+        SyncSummary first = sync.synchronizeNow(true);
+        assertEquals(13, first.manualPeer());
+        assertEquals(14, first.pendingPeer());
+        assertEquals(expected.subList(0, 25), calls);
+        reopen();
+        pendingReplies(25);
+        sync.synchronizeNow(true);
+        assertEquals(expected, calls.subList(0, 27));
+        assertEquals(50, calls.size());
+    }
+
+    private List<String> byId() {
+        List<UUID> sorted = new ArrayList<>(games);
+        sorted.sort(java.util.Comparator.comparing(UUID::toString));
+        List<String> ids = new ArrayList<>();
+        for (UUID id : sorted) {
+            ids.add("GET" + games.indexOf(id));
+        }
+        return ids;
+    }
+
+    private void pendingReplies(int count) {
+        for (int i = 0; i < count; i++) {
+            pendingReply(NOW);
+        }
+    }
+
+    @Test
+    public void manual63ResultsRotateAcrossRestartAtIdenticalClockTime() throws Exception {
+        pendingGames(63);
+        List<String> expected = byId();
+        now = NOW.plusSeconds(604801);
+        for (int pass = 0; pass < 3; pass++) {
+            reopen();
+            pendingReplies(25);
+            SyncSummary result = sync.synchronizeNow(true);
+            assertEquals(63, result.manualPeer());
+            assertEquals(0, result.pendingPeer());
+            assertEquals((pass + 1) * 25, calls.size());
+            assertTrue(replies.isEmpty());
+            noTimer();
+        }
+        assertEquals(expected, calls.subList(0, 63));
+        assertEquals(expected.subList(0, 12), calls.subList(63, 75));
+        assertEquals(63, payloads.size());
+        assertEquals(63, new java.util.HashSet<>(calls.subList(0, 63)).size());
+    }
+
+    @Test
+    public void manual63ResultsRotatePastTheSameFailingIdAfterRestart() throws Exception {
+        pendingGames(63);
+        List<String> expected = byId();
+        missingPeer();
+        rejected(404);
+        assertEquals(expected.get(0), calls.get(0));
+        for (int pass = 0; pass < 2; pass++) {
+            reopen();
+            pendingReplies(25);
+            sync.synchronizeNow(true);
+            assertTrue(replies.isEmpty());
+        }
+        pendingReplies(12);
+        missingPeer();
+        rejected(404);
+        assertEquals(expected, calls.subList(0, 63));
+        assertEquals(expected.get(0), calls.get(63));
+        reopen();
+        pendingReplies(25);
+        sync.synchronizeNow(true);
+        assertEquals(expected.subList(1, 26), calls.subList(64, 89));
+        assertEquals(63, store.summary(owner, now).pendingPeer());
+    }
+
+    @Test
+    public void automaticBacklogSkipsExpiredAndNotDueRowsAndPacesRemainingWork() throws Exception {
+        pendingGames(32);
+        List<String> ids = byId();
+        List<String> due = new ArrayList<>();
+        for (int i = 0; i < 32; i++) {
+            if (i < 3) {
+                execute("UPDATE app_settings SET value='STOP' WHERE key='outbox.check." + games.get(i) + "." + owner + "'");
+            } else if (i < 5) {
+                execute("UPDATE app_settings SET value='" + NOW.plusSeconds(900)
+                        + "' WHERE key='outbox.check." + games.get(i) + "." + owner + "'");
+            }
+        }
+        for (String id : ids) {
+            if (Integer.parseInt(id.substring(3)) >= 5) {
+                due.add(id);
+            }
+        }
+        now = NOW.plusSeconds(300);
+        pendingReplies(25);
+        background();
+        assertEquals(due.subList(0, 25), calls);
+        assertLiveTimer(30000);
+        now = now.plusSeconds(30);
+        pendingReplies(2);
+        fireWakeup();
+        assertEquals(due, calls);
+        assertLiveTimer(270000);
+        assertEquals(3, store.summary(owner, now).manualPeer());
+    }
+
+    // Reach distinct persisted deadlines and failed reservations through HTTP only.
+    private void interruptStaggeredPeers(int count) throws Exception {
+        for (int i = 0; i < count; i++) {
+            now = NOW.plusSeconds(i);
+            save(GameResult.Mode.NETWORK);
+            success(201, "PENDING_PEER", "ELIGIBLE");
+            sync.synchronizeNow(false);
+            assertEquals("PUT" + i, calls.get(i));
+            assertEquals(now.plusSeconds(300).toString(), setting("check", i));
+        }
+        assertEquals(count, calls.size());
+        calls.clear();
+        now = NOW.plusSeconds(300 + count);
+        for (int i = 0; i < count; i++) {
+            if (i > 0) {
+                assertLiveTimer(30000);
+                now = now.plusSeconds(30);
+            }
+            missingPeer();
+            fireWakeup();
+            assertEquals(i + 1, calls.size());
+            assertEquals("GET" + i, calls.get(i));
+            assertTrue(setting("turn", i).endsWith("!"));
+        }
+        noTimer();
+        reopen();
+        calls.clear();
+    }
+
+    @Test
+    public void interruptedOlder404LetsRecoveredPeerThroughAfterRestart() throws Exception {
+        interruptStaggeredPeers(2);
+        Reply byGame = (exchange, id) -> {
+            if (games.get(0).toString().equals(id)) {
+                send(exchange, 404, "{\"code\":\"game-submission-not-found\"}");
+            } else {
+                send(exchange, 200, ack(id, "MATCHED", NOW.plusSeconds(1)));
+            }
+        };
+        replies.add(byGame);
+        background();
+        assertEquals(Arrays.asList("GET0"), calls);
+        noTimer();
+        reopen();
+        replies.add(byGame);
+        replies.add(byGame);
+        background();
+        assertEquals(Arrays.asList("GET0", "GET1", "GET0"), calls);
+        assertEquals(1, store.summary(owner, now).matched());
+        assertEquals(1, store.summary(owner, now).pendingPeer());
+        assertNull(setting("turn", 1));
+        assertEquals(NOW.plusSeconds(300).toString(), setting("check", 0));
+        noTimer();
+    }
+
+    @Test
+    public void interruptedRotationAcrossBatchLimitKeepsEveryPeerReachable() throws Exception {
+        interruptStaggeredPeers(27);
+        missingPeer();
+        background();
+        noTimer();
+        reopen();
+        List<String> expected = new ArrayList<>();
+        expected.add("GET0");
+        for (int i = 1; i <= 25; i++) {
+            expected.add("GET" + i);
+            pendingReply(NOW.plusSeconds(i));
+        }
+        background();
+        assertEquals(expected, calls);
+        assertLiveTimer(300000);
+        reopen();
+        pendingReply(NOW.plusSeconds(26));
+        missingPeer();
+        background();
+        assertEquals(Arrays.asList("GET26", "GET0"), calls.subList(26, calls.size()));
+        assertEquals(27, store.summary(owner, now).pendingPeer());
+        assertLiveTimer(300000);
+    }
+
+    @Test
+    public void interruptedManualRotationAndStopSurviveReopening() throws Exception {
+        interruptStaggeredPeers(3);
+        missingPeer();
+        rejected(404);
+        reopen();
+        now = NOW.plusSeconds(604800);
+        missingPeer();
+        background();
+        assertEquals(Arrays.asList("GET0", "GET1"), calls);
+        assertEquals("STOP", setting("check", 0));
+        assertEquals(1, store.summary(owner, now).manualPeer());
+        noTimer();
+        reopen();
+        now = NOW.plusSeconds(3600);
+        pendingReply(NOW.plusSeconds(2));
+        pendingReply(NOW);
+        missingPeer();
+        rejected(404);
+        assertEquals(Arrays.asList("GET0", "GET1", "GET2", "GET0", "GET1"), calls);
+        assertEquals("STOP", setting("check", 0));
+        assertEquals(1, store.summary(owner, now).manualPeer());
+        assertLiveTimer(300000);
+    }
+
+    @Test
+    public void interruptedPeerYieldsToRegularPeersInDueOrderNotAttemptOrder() throws Exception {
+        interruptStaggeredPeers(3);
+        now = NOW.plusSeconds(3600);
+        pendingReply(NOW);
+        pendingReply(NOW.plusSeconds(1));
+        missingPeer();
+        rejected(404);
+        assertEquals(Arrays.asList("GET0", "GET1", "GET2"), calls);
+        // Only game 0 has crossed the one-hour boundary, so game 1 becomes due first.
+        assertEquals(NOW.plusSeconds(5400).toString(), setting("check", 0));
+        assertEquals(NOW.plusSeconds(3900).toString(), setting("check", 1));
+        assertLiveTimer(300000);
+        calls.clear();
+        now = NOW.plusSeconds(5400);
+        pendingReply(NOW.plusSeconds(1));
+        pendingReply(NOW);
+        missingPeer();
+        fireWakeup();
+        assertEquals(Arrays.asList("GET1", "GET0", "GET2"), calls);
+        assertLiveTimer(1800000);
+    }
+
+    @Test
+    public void interruptedRotationPreservesDeferredPutWakeup() throws Exception {
+        interruptStaggeredPeers(2);
+        save(GameResult.Mode.LOCAL);
+        problem("submission-deferred", "30");
+        missingPeer();
+        background();
+        assertEquals(Arrays.asList("PUT2", "GET0"), calls);
+        assertLiveTimer(30000);
+        now = now.plusSeconds(30);
+        success(200, "ACCEPTED");
+        missingPeer();
+        fireWakeup();
+        assertEquals(Arrays.asList("PUT2", "GET0", "PUT2", "GET1"), calls);
+        assertEquals(payloads.get(2), payloads.get(3));
+        assertEquals(3, store.summary(owner, now).sent());
+        noTimer();
+    }
+
+    @Test
+    public void oneFailedAutomaticCheckCannotStarveOtherDueResults() throws Exception {
+        pendingGames(3);
+        List<String> ids = byId();
+        now = NOW.plusSeconds(300);
+        missingPeer();
+        fireWakeup();
+        assertLiveTimer(30000);
+        now = now.plusSeconds(30);
+        pendingReplies(2);
+        missingPeer();
+        fireWakeup();
+        assertEquals(Arrays.asList(ids.get(0), ids.get(1), ids.get(2), ids.get(0)), calls);
+        assertLiveTimer(300000);
+    }
+
+    @Test
+    public void putAndPeerShareOneTimerWithoutWakingExpiredOrClockSkew() throws Exception {
+        pendingGames(2);
+        execute("UPDATE app_settings SET value='STOP' WHERE key='outbox.check." + games.get(0) + "." + owner + "'");
+        save(GameResult.Mode.LOCAL);
+        save(GameResult.Mode.LOCAL);
+        problem("submission-clock-skew");
+        problem("submission-deferred", "15");
+        background();
+        assertLiveTimer(15000);
+        SyncSummary mixed = store.summary(owner, now);
+        assertEquals(1, mixed.manualPeer());
+        assertEquals(1, mixed.pendingPeer());
+        assertEquals(1, mixed.clockSkew());
+        assertEquals(1, mixed.deferred());
+        now = now.plusSeconds(15);
+        success(201, "ACCEPTED");
+        fireWakeup();
+        assertLiveTimer(285000);
+        now = NOW.plusSeconds(300);
+        success(200, "MATCHED");
+        fireWakeup();
+        assertEquals(Arrays.asList("PUT2", "PUT3", "PUT3", "GET1"), calls);
+        noTimer();
+    }
+
+    @Test
+    public void staleDialogCannotStartAManualCheckForTheNewAccount() throws Exception {
+        pendingGames(1);
+        Object previous = sync.sessionIdentity();
+        account.login();
+        try {
+            sync.synchronizeNow(true, previous);
+            fail();
+        } catch (AuthenticationException expected) {
+            assertTrue(expected.sessionExpired());
+        }
+        assertTrue(calls.isEmpty());
+        assertEquals(0, store.summary(other, now).sent());
+        assertEquals(1, store.summary(owner, now).pendingPeer());
+        noTimer();
+    }
+
+    private void pendingGames(int count) throws Exception {
+        for (int i = 0; i < count; i++) {
+            save(GameResult.Mode.NETWORK);
+            success(201, "PENDING_PEER", "ELIGIBLE");
+        }
+        assertEquals(count, sync.synchronizeNow(true).pendingPeer());
+        assertEquals(count, calls.size());
+        for (int i = 0; i < count; i++) {
+            assertEquals("PUT" + i, calls.get(i));
+        }
+        assertTrue(replies.isEmpty());
+        calls.clear();
+    }
+
+    private void pendingReply(Instant receipt) {
+        replies.add((exchange, id) -> send(exchange, 200, ack(id, "PENDING_PEER", receipt)));
+    }
+
+    @Test
+    public void firstCheckSurvivesReopeningAndDoesNotCatchUpMissedIntervals() throws Exception {
+        pendingGames(1);
+        assertLiveTimer(300000);
+        reopen();
+        now = NOW.plusMillis(299999);
+        sync.synchronizeVerified(account.getMe());
+        assertTrue(calls.isEmpty());
+        assertEquals(NOW.plusSeconds(300), store.summary(owner, now).nextPeer());
+        assertLiveTimer(1000);
+        now = NOW.plusSeconds(300);
+        pendingReply(NOW);
+        fireWakeup();
+        assertEquals(Arrays.asList("GET0"), calls);
+        assertLiveTimer(300000);
+        reopen();
+        now = NOW.plusSeconds(7201);
+        pendingReply(NOW);
+        background();
+        assertEquals(Arrays.asList("GET0", "GET0"), calls);
+        assertLiveTimer(1800000);
+        assertEquals(NOW.toString(), setting("received", 0));
+        background();
+        assertEquals(2, calls.size());
+    }
+
+    @Test
+    public void exactBandsAndSevenDayCutoffUseElapsedTime() throws Exception {
+        pendingGames(1);
+        now = NOW.plusSeconds(55 * 60);
+        pendingReply(NOW);
+        fireWakeup();
+        assertEquals(NOW.plusSeconds(3600), store.summary(owner, now).nextPeer());
+        now = NOW.plusSeconds(3600);
+        pendingReply(NOW);
+        fireWakeup();
+        assertEquals(NOW.plusSeconds(5400), store.summary(owner, now).nextPeer());
+        now = NOW.plusSeconds(86400);
+        pendingReply(NOW);
+        fireWakeup();
+        assertEquals(NOW.plusSeconds(30 * 3600), store.summary(owner, now).nextPeer());
+        now = NOW.plusSeconds(162 * 3600);
+        pendingReply(NOW);
+        fireWakeup();
+        noTimer();
+        now = NOW.plusMillis(604799999);
+        assertEquals(1, store.summary(owner, now).pendingPeer());
+        now = NOW.plusSeconds(604800);
+        background();
+        assertEquals(4, calls.size());
+        SyncSummary end = store.summary(owner, now);
+        assertEquals(0, end.pendingPeer());
+        assertEquals(1, end.manualPeer());
+        assertEquals(1, end.sent());
+        noTimer();
+        now = now.plusMillis(1);
+        sync.synchronizeVerified(account.getMe());
+        assertEquals(4, calls.size());
+    }
+
+    @Test
+    public void justBeforeAndAfterEachBandUseTheActualCheckTime() throws Exception {
+        pendingGames(1);
+        long[] times = {3599999, 3600001, 86399999, 86400001};
+        long[] intervals = {300000, 1800000, 1800000, 21600000};
+        for (int i = 0; i < times.length; i++) {
+            now = NOW.plusMillis(times[i]);
+            pendingReply(NOW);
+            assertEquals(now.plusMillis(intervals[i]), sync.synchronizeNow(true).nextPeer());
+            assertLiveTimer(intervals[i]);
+        }
+        assertEquals(4, calls.size());
+    }
+
+    @Test
+    public void replayUsesOldAgeButSchedulesFromNowAndSurvivesDst() throws Exception {
+        Instant first = Instant.parse("2026-03-28T11:00:00Z");
+        ZoneId prague = ZoneId.of("Europe/Prague");
+        now = first.atZone(prague).plusDays(1).toInstant();
+        assertEquals(first.plusSeconds(23 * 3600), now);
+        save(GameResult.Mode.NETWORK);
+        pendingReply(first);
+        assertEquals(now.plusSeconds(1800), sync.synchronizeNow(true).nextPeer());
+        assertEquals(Arrays.asList("PUT0"), calls);
+        now = first.plusSeconds(86400);
+        pendingReply(first);
+        background();
+        assertLiveTimer(21600000);
+        now = first.plusSeconds(604800);
+        assertEquals(1, store.summary(owner, now).manualPeer());
+        assertEquals(first.toString(), setting("received", 0));
+    }
+
+    @Test
+    public void lateManualPendingNeverRestartsAutomationEvenAfterClockRollback() throws Exception {
+        pendingGames(1);
+        now = NOW.plusSeconds(604800);
+        reopen();
+        sync.synchronizeVerified(account.getMe());
+        assertTrue(calls.isEmpty());
+        assertEquals("STOP", setting("check", 0));
+        for (int i = 0; i < 3; i++) {
+            pendingReply(NOW);
+            SyncSummary result = sync.synchronizeNow(true);
+            assertEquals(1, result.manualPeer());
+            assertEquals(0, result.pendingPeer());
+            assertNull(result.nextPeer());
+            noTimer();
+            reopen();
+            now = NOW.plusSeconds(3600);
+            background();
+            assertEquals(i + 1, calls.size());
+            noTimer();
+        }
+        assertEquals(Arrays.asList("GET0", "GET0", "GET0"), calls);
+        rows("SENT1");
+    }
+
+    @Test
+    public void lateMatchAndConflictLeaveSentAndEndWaitingExactlyOnce() throws Exception {
+        pendingGames(2);
+        now = NOW.plusSeconds(604801);
+        assertEquals(2, store.summary(owner, now).manualPeer());
+        success(200, "MATCHED", "ELIGIBLE");
+        success(200, "CONFLICTED", "ELIGIBLE");
+        SyncSummary result = sync.synchronizeNow(true);
+        assertEquals(2, result.sent());
+        assertEquals(1, result.matched());
+        assertEquals(1, result.conflicted());
+        assertEquals(0, result.ineligible() + result.manualPeer() + result.pendingPeer());
+        reopen();
+        sync.synchronizeNow(true);
+        assertEquals(2, calls.size());
+        rows("SENT1", "SENT1");
+        noTimer();
+    }
+
+    @Test
+    public void cutoffIsRecheckedBeforeEveryAutomaticRequest() throws Exception {
+        pendingGames(2);
+        now = NOW.plusSeconds(604799);
+        replies.add((exchange, id) -> {
+            now = NOW.plusSeconds(604800);
+            send(exchange, 200, ack(id, "PENDING_PEER", NOW));
+        });
+        background();
+        assertEquals(1, calls.size());
+        assertEquals(2, store.summary(owner, now).manualPeer());
+        noTimer();
+    }
+
+    private void legacyPeer() throws Exception {
+        save(GameResult.Mode.NETWORK);
+        execute("UPDATE outbox SET state='SENT', submission_status='PENDING_PEER', attempts=1, synced_at=1");
+        reopen();
+    }
+
+    @Test
+    public void legacyFirstCheckUsesServerReceiptAndNoEligibilityGuess() throws Exception {
+        legacyPeer();
+        pendingReply(NOW.minusSeconds(604801));
+        background();
+        rows("SENT1");
+        assertNull(setting("eligibility", 0));
+        assertEquals(0, store.summary(owner, now).ineligible());
+        assertEquals(1, store.summary(owner, now).manualPeer());
+        reopen();
+        background();
+        assertEquals(Arrays.asList("GET0"), calls);
+        noTimer();
+    }
+
+    @Test
+    public void legacyInterruptedAndExtremeReceiptCanRecover() throws Exception {
+        legacyPeer();
+        assertTrue(store.beginPeerCheck(owner, games.get(0), now, false));
+        reopen();
+        pendingReply(Instant.MAX);
+        try {
+            sync.synchronizeNow(false);
+            fail();
+        } catch (AuthenticationException expected) {
+            assertEquals(0, expected.httpStatus());
+        }
+        assertNull(setting("received", 0));
+        assertLiveTimer(60000);
+        now = NOW.plusSeconds(60);
+        pendingReply(NOW);
+        fireWakeup();
+        assertEquals(NOW.toString(), setting("received", 0));
+        assertLiveTimer(300000);
+        assertEquals(Arrays.asList("GET0", "GET0"), calls);
+        assertNull(setting("eligibility", 0));
+    }
+
+    @Test
+    public void scheduleFailureRollsBackAckAndPreservesOriginalHistory() throws Exception {
+        save(GameResult.Mode.NETWORK);
+        List<String> original = query("SELECT event_id || payload || created_at FROM outbox");
+        execute("CREATE TRIGGER reject_schedule BEFORE INSERT ON app_settings WHEN NEW.key LIKE 'outbox.check.%' "
+                + "BEGIN SELECT RAISE(ABORT,'schedule failure'); END");
+        success(201, "PENDING_PEER", "ELIGIBLE");
+        try {
+            sync.synchronizeNow(false);
+            fail();
+        } catch (StorageException expected) {
+            rows("SENDING1");
+        }
+        assertNull(setting("received", 0));
+        assertNull(setting("eligibility", 0));
+        assertNull(setting("check", 0));
+        execute("DROP TRIGGER reject_schedule");
+        reopen();
+        success(200, "PENDING_PEER", "ELIGIBLE");
+        background();
+        rows("SENT2");
+        assertEquals(original, query("SELECT event_id || payload || created_at FROM outbox"));
+        assertEquals(Arrays.asList("4"), query("PRAGMA user_version"));
+        assertEquals(payloads.get(0), payloads.get(1));
+        assertLiveTimer(300000);
+    }
+
     // B (index 0) has already been sent. A (index 1) has not yet been claimed.
     private void preparePeerAndPut() throws Exception {
         save(GameResult.Mode.NETWORK);
         success(201, "PENDING_PEER", "ELIGIBLE");
         success(200, "PENDING_PEER", "ELIGIBLE");
         sync.synchronizeNow(false);
+        sync.synchronizeNow(true);
         save(GameResult.Mode.LOCAL);
         reopen();
         noTimer();
         calls.clear();
-        now = NOW.plusSeconds(10);
+        now = NOW.plusSeconds(300);
     }
 
     private void assertPeerUnchanged() throws Exception {
@@ -153,7 +780,7 @@ public class SubmissionSyncTest {
         rows("SENT1", "RETRY1");
         assertPeerUnchanged();
         assertEquals("DEFERRED", setting("time", 1));
-        assertEquals(due, store.summary(owner).nextRetry());
+        assertEquals(due, store.summary(owner, now).nextRetry());
         assertEquals(Arrays.asList(Long.toString(due.toEpochMilli())),
                 query("SELECT next_attempt_at FROM outbox WHERE event_id='" + games.get(1) + "'"));
         assertEquals(Arrays.asList("PUT1", "GET0"), calls);
@@ -199,6 +826,8 @@ public class SubmissionSyncTest {
         reopen();
         noTimer();
         now = now.plusSeconds(5);
+        // Model a previously due peer independently of the already persisted PUT deadline.
+        execute("UPDATE app_settings SET value='" + now + "' WHERE key LIKE 'outbox.check.%'");
         missingPeer();
         rejected(404);
         rows("SENT1", "RETRY1");
@@ -250,7 +879,7 @@ public class SubmissionSyncTest {
         background();
         rows("SENT1", "RETRY1");
         assertEquals("CLOCK_SKEW", setting("time", 1));
-        assertNull(store.summary(owner).nextRetry());
+        assertNull(store.summary(owner, now).nextRetry());
         noTimer();
         assertPeerUnchanged();
     }
@@ -282,7 +911,7 @@ public class SubmissionSyncTest {
         background();
         assertEquals(SyncRestriction.BLOCKED, account.restriction());
         assertLiveTimer(300000);
-        assertEquals(now.plusSeconds(30), store.summary(owner).nextRetry());
+        assertEquals(now.plusSeconds(30), store.summary(owner, now).nextRetry());
         rows("SENT1", "RETRY1");
         assertPeerUnchanged();
     }
@@ -385,7 +1014,8 @@ public class SubmissionSyncTest {
     }
 
     private String ack(String id, String state, Instant received) {
-        String verification = "CONFLICTED".equals(state) ? "CONFLICTED" : "UNVERIFIED";
+        String verification = "CONFLICTED".equals(state) ? "CONFLICTED"
+                : "MATCHED".equals(state) ? "PEER_CONFIRMED" : "UNVERIFIED";
         return "{\"gameId\":\"" + id + "\",\"submissionStatus\":\"" + state
                 + "\",\"verificationStatus\":\"" + verification + "\",\"ranked\":false,"
                 + "\"receivedAt\":\"" + received + "\",\"updatedAt\":\"" + received + "\"}";
@@ -497,25 +1127,26 @@ public class SubmissionSyncTest {
         success(200, "ACCEPTED");
         success(200, "PENDING_PEER");
         assertEquals(1, sync.synchronizeNow(true).pendingPeer());
+        sync.synchronizeNow(true);
         assertNull(setting("eligibility", 0));
         assertNull(setting("eligibility", 1));
         reopen();
         now = NOW.plusSeconds(5);
         success(200, "PENDING_PEER", "ELIGIBLE");
-        sync.synchronizeNow(false);
+        sync.synchronizeNow(true);
         now = NOW.plusSeconds(15);
         success(200, "PENDING_PEER");
         sync.synchronizeNow(true);
         assertEquals("ELIGIBLE", setting("eligibility", 0));
         assertEquals(NOW.toString(), setting("received", 0));
         assertEquals(Arrays.asList("PUT0", "PUT1", "GET0", "GET0", "GET0"), calls);
-        now = NOW.plusSeconds(30);
+        now = NOW.plusSeconds(315);
         success(200, "ACCEPTED", "INELIGIBLE");
         try {
             sync.synchronizeNow(false);
             fail();
         } catch (StorageException expected) {
-            assertEquals(1, store.summary(owner).pendingPeer());
+            assertEquals(1, store.summary(owner, now).pendingPeer());
             assertEquals("ELIGIBLE", setting("eligibility", 0));
         }
         assertEquals(Long.toString(NOW.plusSeconds(15).toEpochMilli()), query("SELECT synced_at FROM outbox "
@@ -533,6 +1164,7 @@ public class SubmissionSyncTest {
         rows("RETRY2");
         assertNull(setting("received", 0));
         success(200, "PENDING_PEER", "ELIGIBLE");
+        sync.synchronizeNow(true);
         for (String bad : Arrays.asList("{", ack(other.toString(), "ACCEPTED", NOW),
                 ack(games.get(0).toString(), "ACCEPTED", NOW).replace(NOW.toString(), "bad"),
                 ack(games.get(0).toString(), "ACCEPTED", NOW).replace("false", "true"),
@@ -541,7 +1173,7 @@ public class SubmissionSyncTest {
             rejected(0);
             rows("SENT3");
             assertEquals("ELIGIBLE", setting("eligibility", 0));
-            assertEquals(1, store.summary(owner).pendingPeer());
+            assertEquals(1, store.summary(owner, now).pendingPeer());
         }
     }
 
@@ -594,10 +1226,9 @@ public class SubmissionSyncTest {
         problem(shortFirst ? "submission-clock-skew" : "submission-deferred", "25");
         success(200, "ACCEPTED", "INELIGIBLE");
         success(201, "ACCEPTED");
-        success(200, "PENDING_PEER", "ELIGIBLE");
         SyncSummary summary = sync.synchronizeNow(true);
         rows("RETRY1", "SENT1", "SENT1", "DEAD1", "SENT1", "RETRY1", "SENT1", "SENT1");
-        assertEquals(Arrays.asList("PUT0", "PUT1", "PUT2", "PUT3", "PUT4", "PUT5", "PUT6", "PUT7", "GET4"), calls);
+        assertEquals(Arrays.asList("PUT0", "PUT1", "PUT2", "PUT3", "PUT4", "PUT5", "PUT6", "PUT7"), calls);
         assertEquals(5, summary.sent());
         assertEquals(2, summary.ineligible());
         assertEquals(2, summary.pending());
@@ -611,6 +1242,13 @@ public class SubmissionSyncTest {
         assertEquals("CLOCK_SKEW", setting("time", shortFirst ? 5 : 0));
         assertEquals("DEFERRED", setting("time", shortFirst ? 0 : 5));
         assertEquals(0, store.summary(other).timeIssues());
+        now = NOW.plusSeconds(300);
+        success(200, "ACCEPTED", "ELIGIBLE");
+        success(200, "PENDING_PEER", "ELIGIBLE");
+        background();
+        assertEquals(Arrays.asList("PUT0", "PUT1", "PUT2", "PUT3", "PUT4", "PUT5", "PUT6", "PUT7",
+                shortFirst ? "PUT0" : "PUT5", "GET4"), calls);
+        assertEquals(1, store.summary(owner, now).pendingPeer());
     }
 
     @Test
@@ -652,7 +1290,7 @@ public class SubmissionSyncTest {
         background();
         rows("SENT2", "SENT2");
         assertEquals(Arrays.asList("PUT0", "PUT1", "PUT0", "PUT1"), calls);
-        assertEquals(0, store.summary(owner).timeIssues());
+        assertEquals(0, store.summary(owner, now).timeIssues());
         assertNull(setting("time", 1));
         noTimer();
     }
@@ -690,7 +1328,7 @@ public class SubmissionSyncTest {
         background();
         noTimer();
         rows("RETRY1");
-        assertNull(store.summary(owner).nextRetry());
+        assertNull(store.summary(owner, now).nextRetry());
         problem("submission-clock-skew");
         sync.synchronizeNow(true);
         rows("RETRY2");
@@ -810,11 +1448,12 @@ public class SubmissionSyncTest {
     public void timeCodeOnGetIsAnOrdinaryFailureAndDoesNotReopenSentGame() throws Exception {
         save(GameResult.Mode.NETWORK);
         success(201, "PENDING_PEER", "ELIGIBLE");
+        sync.synchronizeNow(false);
         problem("submission-deferred", "3");
         rejected(429);
         rows("SENT1");
         assertEquals(60000, delayMillis);
-        assertEquals(1, store.summary(owner).pendingPeer());
+        assertEquals(1, store.summary(owner, now).pendingPeer());
         assertNull(setting("time", 0));
         success(200, "PENDING_PEER");
         sync.synchronizeNow(true);
@@ -860,6 +1499,9 @@ public class SubmissionSyncTest {
             problem("submission-deferred", "1");
         }
         sync.synchronizeNow(false);
+        if (get) {
+            sync.synchronizeNow(true);
+        }
         Runnable stale = wakeup;
         now = NOW.plusSeconds(5);
         if (get) {
@@ -896,7 +1538,7 @@ public class SubmissionSyncTest {
             SyncSummary b = sync.synchronizeNow(true);
             assertEquals(0, b.ineligible() + b.sent() + b.pending() + b.timeIssues());
             assertEquals(get ? 3 : 2, calls.size());
-            assertEquals(1, get ? store.summary(owner).ineligible() : store.summary(owner).timeIssues());
+            assertEquals(1, get ? store.summary(owner, now).ineligible() : store.summary(owner, now).timeIssues());
             links.unlink(profile.id());
             links.link(profile.id(), other, installation.installationId());
             sync.synchronizeNow(true);
@@ -928,7 +1570,7 @@ public class SubmissionSyncTest {
         assertEquals(1, refreshes);
         assertEquals(Arrays.asList("PUT0", "PUT1", "PUT1"), calls);
         rows("SENT1", "RETRY1", "PENDING0");
-        assertEquals(0, store.summary(owner).timeIssues());
+        assertEquals(0, store.summary(owner, now).timeIssues());
         noTimer();
     }
 
@@ -948,7 +1590,7 @@ public class SubmissionSyncTest {
         reopen();
         assertNull(setting("received", 0));
         assertNull(setting("eligibility", 0));
-        assertEquals(0, store.summary(owner).ineligible());
+        assertEquals(0, store.summary(owner, now).ineligible());
         success(200, "ACCEPTED", "INELIGIBLE");
         sync.synchronizeNow(true);
         reopen();
@@ -963,7 +1605,7 @@ public class SubmissionSyncTest {
         assertEquals(before, query(schema));
         assertEquals(history, query("SELECT event_id || payload FROM outbox ORDER BY created_at"));
         assertEquals(0, store.summary(other).ineligible());
-        assertEquals(1, store.summary(owner).failed());
+        assertEquals(1, store.summary(owner, now).failed());
         assertNull(setting("received", 1));
     }
 

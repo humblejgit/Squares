@@ -6,6 +6,7 @@ import cz.humblej.identity.model.InstallationInfo;
 import cz.humblej.squares.auth.OnlineAccount;
 import cz.humblej.squares.auth.OnlineAccountService;
 import cz.humblej.squares.auth.OnlinePlayer;
+import cz.humblej.squares.auth.SyncRestriction;
 import cz.humblej.squares.model.PlayerProfile;
 import cz.humblej.squares.persistence.PlayerIdentityStore;
 import cz.humblej.squares.persistence.ProfileServerLink;
@@ -15,7 +16,6 @@ import cz.humblej.squares.sync.GameResultSyncService;
 
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
-import javax.swing.JComponent;
 import javax.swing.JDialog;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
@@ -27,15 +27,16 @@ import javax.swing.SwingConstants;
 import javax.swing.SwingWorker;
 import java.awt.BorderLayout;
 import java.awt.FlowLayout;
-import java.awt.GridBagConstraints;
-import java.awt.GridBagLayout;
-import java.awt.Insets;
 import java.util.Locale;
 import java.util.concurrent.ExecutionException;
 
 public final class OnlineAccountDialog {
+    private enum Operation { LOAD, LOGIN, LOGOUT, LINK, MANUAL }
+
+    private Object displayedSession;
     private ProfileServerLink link;
     private SyncSummary syncSummary;
+    private String syncWarning;
     private final JDialog dialog;
     private final OnlineAccountService service;
     private final PlayerProfile localProfile;
@@ -84,29 +85,24 @@ public final class OnlineAccountDialog {
     }
 
     private void loadAccount() {
-        runTask(Messages.ONLINE_LOADING, () -> synchronizeAccount(service.getMe()), this::showAccount);
+        runTask(Operation.LOAD, Messages.ONLINE_LOADING, service::getMe, this::showAccount);
     }
 
     private void login() {
-        runTask(Messages.ONLINE_BROWSER_WAIT, () -> synchronizeAccount(service.login()), this::showAccount);
-    }
-
-    private OnlineAccount synchronizeAccount(OnlineAccount account) throws Exception {
-        syncService.synchronizeVerified(account);
-        return account;
+        runTask(Operation.LOGIN, Messages.ONLINE_BROWSER_WAIT, service::login, this::showAccount);
     }
 
     private void saveProfile(JTextField handleField, JTextField displayNameField) {
         String handle = handleField.getText().trim().toLowerCase(Locale.ROOT);
         String displayName = displayNameField.getText().trim();
-        runTask(Messages.ONLINE_PROFILE_SAVING, () -> {
+        runTask(Operation.LOAD, Messages.ONLINE_PROFILE_SAVING, () -> {
             service.putProfile(handle, displayName);
-            return synchronizeAccount(service.getMe());
+            return service.getMe();
         }, this::showAccount);
     }
 
     private void linkProfile(OnlineAccount account) {
-        runTask(Messages.ONLINE_LINKING_PROFILE, () -> {
+        runTask(Operation.LINK, Messages.ONLINE_LINKING_PROFILE, () -> {
             try {
                 service.requireOwner(account.playerId());
                 identityStore.link(localProfile.id(), account.playerId(), installation.installationId());
@@ -127,8 +123,9 @@ public final class OnlineAccountDialog {
         if (choice != JOptionPane.YES_OPTION) {
             return;
         }
-        runTask(Messages.ONLINE_UNLINKING_PROFILE, () -> {
+        runTask(Operation.LINK, Messages.ONLINE_UNLINKING_PROFILE, () -> {
             try {
+                service.requireOwner(account.playerId());
                 identityStore.unlink(localProfile.id());
             } catch (StorageException exception) {
                 throw new AuthenticationException(exception.getMessage(), exception);
@@ -138,7 +135,7 @@ public final class OnlineAccountDialog {
     }
 
     private void logout() {
-        runTask(Messages.ONLINE_LOGGING_OUT, () -> {
+        runTask(Operation.LOGOUT, Messages.ONLINE_LOGGING_OUT, () -> {
             service.logout();
             return null;
         }, ignored -> showSignedOut(Messages.ONLINE_LOGGED_OUT));
@@ -168,73 +165,29 @@ public final class OnlineAccountDialog {
         root.removeAll();
         OnlinePlayer player = account.player();
 
-        String status = account.onboardingRequired()
-                ? Messages.ONLINE_ONBOARDING_REQUIRED
-                : Messages.onlineSignedIn(player.displayName(), player.handle());
-        root.add(new JLabel(toHtml(status), SwingConstants.CENTER), BorderLayout.NORTH);
-
-        JPanel form = new JPanel(new GridBagLayout());
-        GridBagConstraints constraints = new GridBagConstraints();
-        constraints.insets = new Insets(5, 5, 5, 5);
-        constraints.anchor = GridBagConstraints.LINE_START;
-
-        JTextField handle = new JTextField(player == null ? "" : player.handle(), 24);
-        JTextField displayName = new JTextField(player == null ? "" : player.displayName(), 24);
-        addFormRow(form, constraints, 0, Messages.ONLINE_HANDLE, handle);
-        addFormRow(form, constraints, 1, Messages.ONLINE_DISPLAY_NAME, displayName);
-        addFormRow(form, constraints, 2, Messages.ONLINE_LOCAL_PROFILE,
-                new JLabel(localProfile.displayName()));
-        addFormRow(form, constraints, 3, Messages.ONLINE_PLAYER_ID,
-                new JLabel(account.playerId().toString()));
-        addFormRow(form, constraints, 4, Messages.ONLINE_INSTALLATION_ID,
-                new JLabel(installation.installationId().toString()));
-
-        boolean linkedHere = link != null && link.playerId().equals(account.playerId());
-        String linkStatus = link == null
-                ? Messages.ONLINE_PROFILE_NOT_LINKED
-                : linkedHere
-                ? Messages.ONLINE_PROFILE_LINKED
-                : Messages.ONLINE_PROFILE_LINKED_ELSEWHERE;
-        addFormRow(form, constraints, 5, "", new JLabel(linkStatus));
-        addFormRow(form, constraints, 6, Messages.ONLINE_SYNC_STATUS,
-                new JLabel(Messages.onlineSyncStatus(syncSummary)));
-        if (syncSummary.needsReview()) {
-            addFormRow(form, constraints, 7, "", new JLabel(Messages.text("SYNC_REVIEW")));
+        boolean here = link != null && link.playerId().equals(account.playerId());
+        AccountPanel panel = new AccountPanel(player == null ? "" : player.handle(),
+                player == null ? "" : player.displayName(), localProfile.displayName(),
+                account.playerId().toString(), installation.installationId().toString(),
+                account.onboardingRequired(), link != null, here, syncSummary);
+        if (syncWarning != null) {
+            panel.showSyncWarning(syncWarning);
         }
-        root.add(form, BorderLayout.CENTER);
-
-        JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT));
-        JButton save = new JButton(account.onboardingRequired()
-                ? Messages.ONLINE_CREATE_PROFILE : Messages.ONLINE_SAVE_PROFILE);
-        JButton logout = new JButton(Messages.ONLINE_LOGOUT);
-        JButton close = new JButton(Messages.ONLINE_CLOSE);
-        JButton linkButton = new JButton(link == null
-                ? Messages.ONLINE_LINK_PROFILE : Messages.ONLINE_UNLINK_PROFILE);
-        JButton syncButton = new JButton(Messages.ONLINE_SYNC_NOW);
-        save.addActionListener(event -> saveProfile(handle, displayName));
+        panel.save.addActionListener(event -> saveProfile(panel.handle, panel.displayName));
         if (link == null) {
-            linkButton.addActionListener(event -> linkProfile(account));
+            panel.link.addActionListener(event -> linkProfile(account));
         } else {
-            linkButton.addActionListener(event -> unlinkProfile(account));
+            panel.link.addActionListener(event -> unlinkProfile(account));
         }
-        logout.addActionListener(event -> logout());
-        syncButton.setEnabled(linkedHere);
-        syncButton.addActionListener(event -> synchronize(account));
-        close.addActionListener(event -> dialog.dispose());
-        buttons.add(save);
-        buttons.add(linkButton);
-        buttons.add(syncButton);
-        buttons.add(logout);
-        buttons.add(close);
-        root.add(buttons, BorderLayout.SOUTH);
+        panel.logout.addActionListener(event -> logout());
+        panel.sync.addActionListener(event -> synchronize(account));
+        panel.close.addActionListener(event -> dialog.dispose());
+        root.add(panel, BorderLayout.CENTER);
         refreshDialog();
     }
 
     private void synchronize(OnlineAccount account) {
-        runTask(Messages.ONLINE_SYNCING, () -> {
-            syncService.synchronizeNow(true);
-            return account;
-        }, this::showAccount);
+        runTask(Operation.MANUAL, Messages.ONLINE_SYNCING, () -> account, this::showAccount);
     }
 
     private void showBusy(String message) {
@@ -249,23 +202,95 @@ public final class OnlineAccountDialog {
         refreshDialog();
     }
 
-    private void runTask(String busyMessage, AccountTask task, AccountResult result) {
+    private void runTask(Operation operation, String busyMessage, AccountTask task, AccountResult result) {
+        Object initial = syncService.sessionIdentity();
+        if (displayedSession != null && displayedSession != initial) {
+            dialog.dispose();
+            return;
+        }
         showBusy(busyMessage);
         new SwingWorker<OnlineAccount, Void>() {
+            private Object completed = initial;
+            private ProfileServerLink loadedLink;
+            private SyncSummary loadedSummary;
+            private String warning;
+
             @Override
             protected OnlineAccount doInBackground() throws Exception {
-                OnlineAccount value = task.run();
-                if (value != null) {
-                    link = identityStore.findLink(localProfile.id());
-                    syncSummary = syncService.summary(value);
+                try {
+                    OnlineAccount value;
+                    // Never acquire the batch monitor while holding the personal-request lock.
+                    if (operation == Operation.MANUAL) {
+                        value = task.run();
+                    } else {
+                        synchronized (service) {
+                            if (initial != syncService.sessionIdentity()) {
+                                return null;
+                            }
+                            try {
+                                value = task.run();
+                            } finally {
+                                if (operation == Operation.LOGIN || operation == Operation.LOGOUT) {
+                                    completed = syncService.sessionIdentity();
+                                }
+                            }
+                        }
+                    }
+                    try {
+                        if (operation == Operation.LOAD || operation == Operation.LOGIN) {
+                            syncService.synchronizeVerified(value, completed);
+                        } else if (operation == Operation.MANUAL) {
+                            syncService.synchronizeNow(true, initial);
+                        }
+                    } catch (AuthenticationException failure) {
+                        if (!missingSubmission(failure)) {
+                            throw failure;
+                        }
+                        warning = Messages.SYNC_STATE_LOAD_FAILED;
+                    } catch (StorageException failure) {
+                        // Only show a partial result if the owner and the committed summary
+                        // can still be verified below. The service already logged the error.
+                        warning = failure.getMessage();
+                    }
+                    if (value != null) {
+                        synchronized (service) {
+                            if (completed != syncService.sessionIdentity()) {
+                                return null;
+                            }
+                            service.requireOwner(value.playerId());
+                            loadedLink = identityStore.findLink(localProfile.id());
+                            loadedSummary = syncService.summary(value);
+                        }
+                    }
+                    return value;
+                } finally {
+                    if (!service.hasSession() && service.restriction() == SyncRestriction.DELETED) {
+                        completed = syncService.sessionIdentity();
+                    }
                 }
-                return value;
             }
 
             @Override
             protected void done() {
+                if (!dialog.isDisplayable() || completed != syncService.sessionIdentity()) {
+                    dialog.dispose();
+                    return;
+                }
+                displayedSession = completed;
                 try {
-                    result.accept(get());
+                    OnlineAccount value = get();
+                    if (value == null && operation != Operation.LOGOUT) {
+                        dialog.dispose();
+                        return;
+                    }
+                    if (value != null && service.restriction() != null) {
+                        showUnavailable(service.restrictionMessage());
+                        return;
+                    }
+                    link = loadedLink;
+                    syncSummary = loadedSummary;
+                    syncWarning = warning;
+                    result.accept(value);
                 } catch (InterruptedException exception) {
                     Thread.currentThread().interrupt();
                     showFailure(new AuthenticationException("Operace byla přerušena.", exception));
@@ -279,6 +304,11 @@ public final class OnlineAccountDialog {
         }.execute();
     }
 
+    static boolean missingSubmission(AuthenticationException failure) {
+        return !failure.sessionExpired() && failure.httpStatus() == 404
+                && "game-submission-not-found".equals(failure.problemCode());
+    }
+
     private void showFailure(AuthenticationException exception) {
         Diagnostics.failure(Diagnostics.Event.ACCOUNT, exception);
         String message = exception.httpStatus() == 403 && service.restrictionMessage() != null
@@ -288,7 +318,9 @@ public final class OnlineAccountDialog {
                 : exception.getMessage();
         JOptionPane.showMessageDialog(dialog, message,
                 Messages.ONLINE_ACCOUNT_TITLE, JOptionPane.ERROR_MESSAGE);
-        if (service.hasSession()) {
+        if (!dialog.isDisplayable() || displayedSession != syncService.sessionIdentity()) {
+            dialog.dispose();
+        } else if (service.hasSession()) {
             showUnavailable(message);
         } else {
             showSignedOut(message);
@@ -312,25 +344,20 @@ public final class OnlineAccountDialog {
         refreshDialog();
     }
 
-    private static void addFormRow(JPanel form, GridBagConstraints constraints, int row,
-                                   String label, JComponent field) {
-        constraints.gridx = 0;
-        constraints.gridy = row;
-        constraints.weightx = 0;
-        constraints.fill = GridBagConstraints.NONE;
-        form.add(new JLabel(label), constraints);
-        constraints.gridx = 1;
-        constraints.weightx = 1;
-        constraints.fill = GridBagConstraints.HORIZONTAL;
-        form.add(field, constraints);
-    }
-
     private void refreshDialog() {
         root.revalidate();
         root.repaint();
-        dialog.pack();
-        dialog.setMinimumSize(dialog.getSize());
+        fit(dialog, java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds());
         dialog.setLocationRelativeTo(dialog.getParent());
+    }
+
+    static void fit(JDialog dialog, java.awt.Rectangle available) {
+        dialog.setMinimumSize(null);
+        dialog.pack();
+        int width = Math.min(dialog.getWidth(), available.width);
+        int height = Math.min(dialog.getHeight(), available.height);
+        dialog.setMinimumSize(new java.awt.Dimension(Math.min(width, 535), Math.min(height, 260)));
+        dialog.setSize(width, height);
     }
 
     private static String toHtml(String text) {

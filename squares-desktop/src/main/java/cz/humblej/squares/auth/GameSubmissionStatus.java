@@ -15,6 +15,7 @@ public final class GameSubmissionStatus {
         }
     }
 
+    private final boolean created;
     private final Eligibility eligibility;
     private final UUID gameId;
     private final String submissionStatus;
@@ -31,6 +32,12 @@ public final class GameSubmissionStatus {
 
     public GameSubmissionStatus(UUID gameId, String submissionStatus, String verificationStatus,
                                 boolean ranked, Instant receivedAt, Instant updatedAt, Eligibility eligibility) {
+        this(gameId, submissionStatus, verificationStatus, ranked, receivedAt, updatedAt, eligibility, false);
+    }
+
+    GameSubmissionStatus(UUID gameId, String submissionStatus, String verificationStatus,
+                         boolean ranked, Instant receivedAt, Instant updatedAt, Eligibility eligibility, boolean created) {
+        this.created = created;
         this.eligibility = eligibility;
         this.gameId = gameId;
         this.submissionStatus = submissionStatus;
@@ -40,6 +47,7 @@ public final class GameSubmissionStatus {
         this.updatedAt = updatedAt;
     }
 
+    public boolean created() { return created; }
     public Eligibility eligibility() { return eligibility; }
     public UUID gameId() { return gameId; }
     public String submissionStatus() { return submissionStatus; }

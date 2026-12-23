@@ -28,6 +28,19 @@ Pri prvnim spusteni klient automaticky prevede SQLite databazi na schema 4. Pred
 s databazi `squares.db`, protoze starsi klient nove schema neotevre.
 Oba hraci v LAN musi mit stejny build.
 
+## Kontroly odeslaných výsledků ve verzi 4.7.1
+
+V dialogu online účtu jsou zvlášť počty přenosů a podrobnosti o výsledcích.
+Čekající síťová hra se může započítat i před potvrzením soupeře. Klient kontroluje
+stav po 5 minutách v první hodině, po 30 minutách do 24 hodin a dále po 6 hodinách.
+Po 7 × 24 hodinách od prvního přijetí serverem automatické kontroly skončí.
+Tlačítko **Synchronizovat** ověří až 25 čekajících výsledků včetně starších her.
+Dalším stiskem se přednostně kontrolují nejdéle neověřené hry.
+
+Krátký odklad odeslání se opakuje automaticky. Při větší odchylce hodin
+zkontrolujte datum a čas zařízení a zvolte **Synchronizovat**.
+Nezapočtené hry zůstávají v místní historii.
+
 ## Pozastavení synchronizace ve verzi 4.7.1
 
 Při odmítnutí osobního požadavku s HTTP 403 zůstávají hry, místní statistiky
