@@ -38,6 +38,7 @@ import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
@@ -57,6 +58,8 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static cz.humblej.squares.server.identity.IdentityApiIntegrationTest.localSubmission;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
+@ExtendWith(ContextShutdownCheck.class)
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "server.address=127.0.0.1", "humblej.identity.block-expiry-delay=PT1S"})
 @Testcontainers
@@ -420,6 +423,8 @@ class BearerJwtIntegrationTest {
     void schedulerClosesDueBlockWithoutPersonalRequest() throws Exception {
         UUID id = UUID.randomUUID();
         jdbc.update("INSERT INTO accounts VALUES (?, 'BLOCKED', now(), now())", id);
+        assertEquals("BLOCKED", jdbc.queryForObject(
+                "SELECT status FROM accounts WHERE account_id=?", String.class, id));
         jdbc.update("""
                 INSERT INTO account_blocks (block_id,account_id,blocked_at,scheduled_end_at,reason,blocked_by,origin)
                 VALUES (gen_random_uuid(),?,now()-interval '2 hours',now()-interval '1 hour','test','test','ADMIN')
