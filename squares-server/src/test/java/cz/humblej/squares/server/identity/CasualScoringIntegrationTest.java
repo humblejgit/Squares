@@ -757,6 +757,76 @@ class CasualScoringIntegrationTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void revokedReplayPreservesReceiptAndOriginalInstallation(boolean unscored) throws Exception {
+        players(true);
+        if (unscored) history(a);
+        Game game = new Game("LOCAL", 8, 4);
+        var original = response(game.request(a, game.body(a)), game, 201, !unscored, "ACCEPTED", "UNVERIFIED");
+        var before = allRows(game);
+        jdbc.update("UPDATE installations SET revoked_at=now() WHERE installation_id=?", a.installation);
+        var changed = game.body(a);
+        ((ObjectNode) changed.path("players").get(0)).put("displayNameSnapshot", "Changed");
+        for (var body : List.of(game.body(a), changed)) {
+            var denied = game.request(a, body);
+            error(denied, 403);
+            denied.andExpect(jsonPath("$.code").value("installation-revoked"));
+        }
+        assertEquals(original, response(read(game, a), game, 200, !unscored, "ACCEPTED", "UNVERIFIED"));
+        Player other = new Player(a.subject, a.id, registerInstallation(a.subject));
+        assertEquals(original, response(game.request(other, game.body(a)), game, 200, !unscored,
+                "ACCEPTED", "UNVERIFIED"));
+        error(game.request(other, changed), 409);
+        assertEquals(before, allRows(game));
+        standings(unscored ? null : WIN, null);
+    }
+
+    @Test
+    void revokedPeerCannotMatchOrConflictWithWaitingOpponent() throws Exception {
+        players(true);
+        Game game = new Game("NETWORK", 8, 4);
+        var pending = response(game.request(b, game.body(b)), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        var before = allRows(game);
+        jdbc.update("UPDATE installations SET revoked_at=now() WHERE installation_id=?", a.installation);
+        for (var body : List.of(game.body(a), new Game("NETWORK", 7, 5).body(a))) {
+            var denied = game.request(a, body);
+            error(denied, 403);
+            denied.andExpect(jsonPath("$.code").value("installation-revoked"));
+            assertEquals(before, allRows(game));
+            assertEquals(pending, response(read(game, b), game, 200, true, "PENDING_PEER", "UNVERIFIED"));
+            error(read(game, a), 404);
+            counts(game, 1, 0);
+            standings(null, LOSS);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void sameDeviceAfterTestReleaseRespectsOnlyAccountHistory(boolean blockedAtFinish) throws Exception {
+        players(true);
+        if (blockedAtFinish) history(a);
+        Game game = new Game("LOCAL", 8, 4);
+        assertEquals(1, jdbc.update("""
+                UPDATE installations SET created_at='2026-08-01 00:00Z', last_seen_at='2026-08-02 00:00Z',
+                    revoked_at='2026-08-03 11:59Z' WHERE account_id=? AND installation_id=?
+                """, account(a), a.installation));
+        var denied = game.request(a, game.body(a));
+        error(denied, 403);
+        denied.andExpect(jsonPath("$.code").value("installation-revoked"));
+        counts(game, 0, 0);
+        // Fixture only. Neither server PUT is allowed to perform this transition.
+        assertEquals(1, jdbc.update("""
+                UPDATE installations SET revoked_at=NULL WHERE account_id=? AND installation_id=?
+                AND revoked_at IS NOT NULL
+                """, account(a), a.installation));
+        var accepted = response(game.request(a, game.body(a)), game, 201, !blockedAtFinish, "ACCEPTED", "UNVERIFIED");
+        assertEquals(accepted, response(game.request(a, game.body(a)), game, 200, !blockedAtFinish,
+                "ACCEPTED", "UNVERIFIED"));
+        counts(game, blockedAtFinish ? 0 : 1, blockedAtFinish ? 1 : 0);
+        standings(blockedAtFinish ? null : WIN, null);
+    }
+
     @Test
     void revokedDeviceCannotReplayButGetNeedsNoInstallation() throws Exception {
         players(true);
@@ -767,7 +837,7 @@ class CasualScoringIntegrationTest {
         jdbc.update("UPDATE installations SET revoked_at=now() WHERE installation_id=?", a.installation);
         var call = game.request(a, game.body(a));
         error(call, 403);
-        call.andExpect(jsonPath("$.code").value("installation-not-registered"));
+        call.andExpect(jsonPath("$.code").value("installation-revoked"));
         assertEquals(original, response(read(game, a), game, 200, false, "ACCEPTED", "UNVERIFIED"));
         assertEquals(before, allRows(game));
     }

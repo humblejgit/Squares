@@ -95,6 +95,18 @@ public class IdentityService {
         return account;
     }
 
+    /**
+     * Called inside withIdentity, after locking the account and before locking a game.
+     * Only a missing registration returns false. A revoked pair always denies the PUT.
+     */
+    public boolean lockActiveInstallation(ResolvedIdentity identity, UUID installationId) {
+        var revoked = repository.lockInstallationRevocation(identity.accountId(), installationId);
+        if (revoked.orElse(false)) {
+            throw AccountAccessException.installationRevoked();
+        }
+        return revoked.isPresent();
+    }
+
     InstallationMutation putInstallation(
             Jwt jwt, UUID installationId, PutInstallationRequest request) {
         return withIdentity(jwt, identity -> putInstallation(identity, installationId, request));
@@ -102,13 +114,11 @@ public class IdentityService {
 
     private InstallationMutation putInstallation(
             ResolvedIdentity identity, UUID installationId, PutInstallationRequest request) {
-        InstallationRecord existing = repository
-                .findInstallation(identity.accountId(), installationId)
-                .orElse(null);
+        boolean registered = lockActiveInstallation(identity, installationId);
         Instant now = Instant.now(clock);
-        InstallationRecord installation = existing == null
-                ? repository.insertInstallation(identity.accountId(), installationId, request, now)
-                : repository.updateInstallation(identity.accountId(), installationId, request, now);
-        return new InstallationMutation(InstallationResponse.from(installation), existing == null);
+        InstallationRecord installation = registered
+                ? repository.updateInstallation(identity.accountId(), installationId, request, now)
+                : repository.insertInstallation(identity.accountId(), installationId, request, now);
+        return new InstallationMutation(InstallationResponse.from(installation), !registered);
     }
 }

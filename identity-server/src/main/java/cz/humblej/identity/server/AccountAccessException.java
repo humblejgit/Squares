@@ -15,6 +15,10 @@ final class AccountAccessException extends RuntimeException {
         });
     }
 
+    static AccountAccessException installationRevoked() {
+        return new AccountAccessException("installation-revoked");
+    }
+
     String code() {
         return code;
     }

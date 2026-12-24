@@ -57,7 +57,7 @@ class GameSubmissionService {
 
     private SubmissionMutation put(ResolvedIdentity identity, UUID gameId, UUID installationId,
                                    PutGameSubmissionRequest request) {
-        if (!repository.installationExists(identity.accountId(), installationId)) {
+        if (!identityService.lockActiveInstallation(identity, installationId)) {
             throw new InstallationNotRegisteredException();
         }
 

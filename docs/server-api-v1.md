@@ -110,8 +110,22 @@ zaregistruje pomoci `PUT /me/installations/{installationId}`. Posila pouze:
 - verzi `squares-core`,
 - locale a cas posledniho kontaktu.
 
-ID instalace je mozne zkopirovat nebo podvrhnout, proto nesmi rozhodovat o
-opravneni. Server overi access token a aktualni stav lokalniho uctu.
+ID instalace lze zkopírovat. Samo o sobě neprokazuje totožnost. Server ověřuje
+access token a aktuální stav účtu. Odvolání se vztahuje jen na dvojici účtu
+a instalace. Neodhlašuje uživatele a nemění ostatní instalace ani účty.
+
+| Stav dvojice po ověření účtu | PUT registrace | PUT hry včetně opakování |
+|---|---|---|
+| Neznámá | 201, nová registrace | 403 `installation-not-registered` bez registrace |
+| Aktivní | 200, aktualizace metadat | Běžné zpracování včetně 201, 200 a 409 |
+| Odvolaná | 403 `installation-revoked` bez změny řádku | 403 `installation-revoked` bez změny výsledků |
+
+Běžná registrace nikdy neruší odvolání. GET vlastního podání nevyžaduje
+instalaci. Stejný hráč může zopakovat totožné podání z jiné aktivní instalace.
+Původní vazba i čas přijetí zůstávají zachovány. Odvolání samo o sobě nemění
+historickou způsobilost hry. Po povolení se na nové podání uplatní běžná
+pravidla včetně blokace účtu v době dokončení. API v1 nenabízí operaci
+odvolání ani povolení instalace.
 
 ## 4. API v1
 
@@ -128,7 +142,7 @@ opravneni. Server overi access token a aktualni stav lokalniho uctu.
 - `GET /me` - stav uctu a centralni Player Identity bez herne specifickych dat.
 - `GET /me/profile` - vlastni Squares profil, nebo `404`, pokud jeste neexistuje.
 - `PUT /me/profile` - idempotentni vytvoreni nebo uplna aktualizace profilu.
-- `PUT /me/installations/{installationId}` - registrace/obnova instalace.
+- `PUT /me/installations/{installationId}` - registrace nebo aktualizace aktivní instalace.
 - `PUT /me/game-submissions/{gameId}` - idempotentni odeslani vysledku.
 - `GET /me/game-submissions/{gameId}` - stav synchronizace vysledku.
 - `GET /me/leaderboards/casual` - vlastni pozice a casual statistiky
@@ -156,7 +170,9 @@ První transakce zajišťuje existenci účtu a vazby OIDC. Až po jejím ukonč
 začne transakce osobní operace. Obě mohou postupně použít stejné připojení.
 Druhá transakce načte účet pomocí SELECT FOR UPDATE, pod zámkem vyhodnotí
 konec blokace a rozhodne o přístupu před případným vznikem hráče. Zámek drží
-do konce operace. Při podání následuje kontrola instalace a zámek hry.
+do konce operace. Registrace a podání poté zamknou existující řádek instalace
+pomocí SELECT FOR UPDATE a zkontrolují odvolání. U podání následuje zámek hry.
+První registraci dosud chybějící dvojice chrání zámek účtu a složený primární klíč.
 Osobní čtení stejného účtu se proto mohou navzájem zdržet.
 
 Jakmile uplyne plánovaný konec platné blokace, požadavek může pokračovat

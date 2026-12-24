@@ -132,7 +132,10 @@ paths:
     put:
       tags: [Identity]
       operationId: putMyInstallation
-      summary: Idempotentne zaregistruje nebo obnovi jednu instalaci klienta.
+      summary: Zaregistruje instalaci nebo aktualizuje metadata aktivní registrace.
+      description: >-
+        Rozhoduje dvojice přihlášeného účtu a ID instalace. Odvolaná dvojice
+        vrací 403 installation-revoked bez změny metadat i odvolání.
       parameters:
         - $ref: '#/components/parameters/InstallationIdPath'
       requestBody:
@@ -143,7 +146,7 @@ paths:
               $ref: '#/components/schemas/PutInstallationRequest'
       responses:
         '200':
-          description: Instalace byla obnovena.
+          description: Metadata aktivní instalace byla aktualizována.
           content:
             application/json:
               schema:
@@ -202,6 +205,9 @@ paths:
       operationId: putMyGameSubmission
       summary: Idempotentne ulozi dokoncenou lokalni, CPU nebo LAN hru.
       description: >-
+        Po ověření účtu vyžaduje aktivní instalaci i při opakování.
+        Neznámá dvojice vrací 403 installation-not-registered, odvolaná
+        403 installation-revoked. Odvolání samo nemění historickou způsobilost.
         Stejne telo lze bezpecne opakovat i po zmene samotne coreVersion.
         Jiny obsah pro stejne gameId a
         prihlaseneho hrace vraci 409. Tento endpoint nikdy nevytvari ranked hru.
@@ -432,8 +438,10 @@ components:
     Forbidden:
       description: >-
         Osobni operace vyzaduji ACTIVE. BLOCKED vraci account-blocked,
-        DELETED vraci account-deleted. Ostatni zakazy mohou vratit forbidden
-        nebo pri podani hry installation-not-registered.
+        DELETED vraci account-deleted. Stav účtu má přednost před instalací.
+        PUT registrace i PUT hry mohou vrátit installation-revoked.
+        PUT hry bez registrace dvojice vrací installation-not-registered.
+        Ostatní zákazy mohou vrátit forbidden.
       content:
         application/problem+json:
           schema:

@@ -18,6 +18,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -37,6 +38,7 @@ import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -765,6 +767,283 @@ class IdentityApiIntegrationTest {
                 original));
     }
 
+    private static final String DEVICE_UPDATE = """
+            {"platform":"ANDROID","appVersion":"1.2.3","coreVersion":"4.7.1","locale":"en-US"}
+            """;
+
+    private String deviceRow(UUID account, UUID device) {
+        return jdbc.queryForObject("""
+                SELECT row_to_json(i)::text FROM installations i WHERE account_id=? AND installation_id=?
+                """, String.class, account, device);
+    }
+
+    private void revoke(UUID account, UUID device) {
+        assertEquals(1, jdbc.update("""
+                UPDATE installations SET revoked_at=clock_timestamp() WHERE account_id=? AND installation_id=?
+                """, account, device));
+    }
+
+    private ResultActions devicePut(
+            String subject, UUID device, UUID game, UUID player, String language) throws Exception {
+        var request = game == null
+                ? put("/api/v1/me/installations/{id}", device).content(DEVICE_UPDATE)
+                : put("/api/v1/me/game-submissions/{id}", game)
+                        .header("X-Squares-Installation-Id", device).content(localSubmission(player, 8));
+        return mockMvc.perform(request.with(identity(subject)).header("Accept-Language", language)
+                .contentType(MediaType.APPLICATION_JSON));
+    }
+
+    private void revoked(ResultActions result, String language) throws Exception {
+        result.andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("installation-revoked"))
+                .andExpect(jsonPath("$.title").value(language.equals("cs")
+                        ? "Instalace byla odvolána" : "Installation revoked"))
+                .andExpect(jsonPath("$.detail").value(language.equals("cs")
+                        ? "Tato instalace byla pro přihlášený účet odvolána."
+                        : "This installation has been revoked for the signed-in account."))
+                .andExpect(header().doesNotExist("X-Squares-Score-Eligibility"));
+    }
+
+    @Test
+    void revokedRegistrationPreservesEntireRow() throws Exception {
+        String subject = unique("registration");
+        UUID device = registerInstallation(subject);
+        UUID account = accountId(subject);
+        registerAndroid(subject, device, 200);
+        revoke(account, device);
+        String before = deviceRow(account, device);
+        for (String language : List.of("cs", "en")) {
+            resolvePlayerId(subject);
+            var result = devicePut(subject, device, null, null, language);
+            org.junit.jupiter.api.Assertions.assertAll(
+                    () -> revoked(result, language),
+                    () -> assertEquals(before, deviceRow(account, device)));
+        }
+    }
+
+    @Test
+    void revokedSubmissionIsNotAnUnknownInstallation() throws Exception {
+        String subject = unique("device");
+        UUID player = resolvePlayerId(subject);
+        UUID device = UUID.randomUUID();
+        UUID game = UUID.randomUUID();
+        for (String language : List.of("cs", "en")) {
+            devicePut(subject, device, game, player, language).andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.code").value("installation-not-registered"))
+                    .andExpect(jsonPath("$.title").value(language.equals("cs")
+                            ? "Instalace není zaregistrována" : "Installation is not registered"));
+        }
+        registerAndroid(subject, device, 201);
+        UUID account = accountId(subject);
+        revoke(account, device);
+        String before = deviceRow(account, device);
+        for (String language : List.of("cs", "en")) {
+            var result = devicePut(subject, device, game, player, language);
+            assertEquals(before, deviceRow(account, device));
+            assertEquals(0, count("SELECT count(*) FROM games WHERE game_id=?", game));
+            assertEquals(0, count("SELECT count(*) FROM unscored_game_submissions WHERE game_id=?", game));
+            revoked(result, language);
+        }
+    }
+
+    // Test-only stand-in for a future administrator. Never infer success from a missing pair.
+    private int changeDevice(Connection connection, UUID account, UUID device, boolean lockAccount)
+            throws SQLException {
+        if (lockAccount) {
+            try (var lock = connection.prepareStatement("SELECT 1 FROM accounts WHERE account_id=? FOR UPDATE")) {
+                lock.setObject(1, account);
+                try (var rows = lock.executeQuery()) {
+                    assertTrue(rows.next());
+                }
+            }
+        }
+        try (var update = connection.prepareStatement("""
+                UPDATE installations SET revoked_at=clock_timestamp()
+                WHERE account_id=? AND installation_id=? AND revoked_at IS NULL
+                """)) {
+            update.setObject(1, account);
+            update.setObject(2, device);
+            return update.executeUpdate();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "true,true,true", "true,true,false", "true,false,true", "true,false,false",
+            "false,true,true", "false,true,false", "false,false,true", "false,false,false"})
+    void revocationFirst(boolean registration, boolean lockAccount, boolean commit) throws Exception {
+        String subject = unique("race");
+        UUID player = resolvePlayerId(subject);
+        UUID account = accountId(subject);
+        UUID device = registerInstallation(subject);
+        UUID game = registration ? null : UUID.randomUUID();
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try (Connection admin = dataSource.getConnection()) {
+            int pid = backend(admin);
+            try {
+                assertEquals(1, changeDevice(admin, account, device, lockAccount));
+                Future<ResultActions> request =
+                        worker.submit(() -> devicePut(subject, device, game, player, "en"));
+                int writer = waitingForDeviceLock(request, pid, lockAccount
+                        ? "FROM accounts%FOR UPDATE" : "FROM installations%FOR UPDATE");
+                assertTrue(writer != pid);
+                if (commit) {
+                    admin.commit();
+                } else {
+                    admin.rollback();
+                }
+                var response = request.get(10, TimeUnit.SECONDS);
+                if (commit) {
+                    revoked(response, "en");
+                } else {
+                    response.andExpect(status().is(registration ? 200 : 201));
+                }
+                assertEquals(commit, jdbc.queryForObject("""
+                        SELECT revoked_at IS NOT NULL FROM installations WHERE account_id=? AND installation_id=?
+                        """, Boolean.class, account, device));
+                assertEquals(registration && !commit ? "ANDROID" : "WINDOWS", jdbc.queryForObject(
+                        "SELECT platform FROM installations WHERE account_id=?", String.class, account));
+                if (!registration) {
+                    assertEquals(commit ? 0 : 1, count("SELECT count(*) FROM game_submissions WHERE game_id=?", game));
+                    assertEquals(commit ? 0 : 1, count("SELECT count(*) FROM games WHERE game_id=?", game));
+                }
+            } finally {
+                admin.rollback();
+            }
+        } finally {
+            worker.shutdownNow();
+            assertTrue(worker.awaitTermination(25, TimeUnit.SECONDS));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "true,true", "true,false", "false,true", "false,false"})
+    void writerBeforeRevocation(boolean registration, boolean lockAccount) throws Exception {
+        String subject = unique("first");
+        UUID player = resolvePlayerId(subject);
+        UUID account = accountId(subject);
+        UUID device = registerInstallation(subject);
+        UUID game = registration ? null : UUID.randomUUID();
+        // Keep the real synchronous MVC transaction open after the write, before its commit.
+        var manager = applicationContext.getBean(org.springframework.transaction.PlatformTransactionManager.class);
+        var tx = manager.getTransaction(new org.springframework.transaction.support.DefaultTransactionDefinition());
+        ExecutorService worker = Executors.newFixedThreadPool(2);
+        try {
+            int writer = jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class);
+            devicePut(subject, device, game, player, "en").andExpect(status().is(registration ? 200 : 201));
+            Future<Integer> admin = worker.submit(() -> {
+                try (Connection connection = dataSource.getConnection()) {
+                    int pid = backend(connection);
+                    try {
+                        assertEquals(1, changeDevice(connection, account, device, lockAccount));
+                        connection.commit();
+                        return pid;
+                    } finally {
+                        connection.rollback();
+                    }
+                }
+            });
+            // Observe in autocommit, outside the writer's cached pg_stat_activity snapshot.
+            Future<Integer> observer = worker.submit(() -> waitingForDeviceLock(admin, writer,
+                    lockAccount ? "FROM accounts%FOR UPDATE" : "UPDATE installations"));
+            int blocked = observer.get(12, TimeUnit.SECONDS);
+            assertTrue(blocked != writer);
+            manager.commit(tx);
+            assertEquals(blocked, admin.get(10, TimeUnit.SECONDS));
+            String before = deviceRow(account, device);
+            revoked(devicePut(subject, device, game, player, "en"), "en");
+            revoked(devicePut(subject, device, null, null, "cs"), "cs");
+            assertEquals(before, deviceRow(account, device));
+            if (registration) {
+                assertEquals("ANDROID", jdbc.queryForObject(
+                        "SELECT platform FROM installations WHERE account_id=?", String.class, account));
+            } else {
+                assertEquals(1, count("SELECT count(*) FROM game_submissions WHERE game_id=?", game));
+                assertEquals(1, count("SELECT count(*) FROM games WHERE game_id=?", game));
+                mockMvc.perform(get("/api/v1/me/game-submissions/{id}", game).with(identity(subject)))
+                        .andExpect(status().isOk());
+            }
+        } finally {
+            if (!tx.isCompleted()) {
+                manager.rollback(tx);
+            }
+            worker.shutdownNow();
+            assertTrue(worker.awaitTermination(25, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void absentPairCannotBeRevokedBeforeFirstRegistration() throws Exception {
+        String subject = mappedAccount("ACTIVE");
+        UUID account = accountId(subject);
+        UUID device = UUID.randomUUID();
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try (Connection admin = dataSource.getConnection()) {
+            int pid = backend(admin);
+            try {
+                assertEquals(0, changeDevice(admin, account, device, true));
+                var request = worker.submit(() -> devicePut(subject, device, null, null, "en"));
+                assertTrue(waitingForDeviceLock(request, pid, "FROM accounts%FOR UPDATE") != pid);
+                admin.commit();
+                request.get(10, TimeUnit.SECONDS).andExpect(status().isCreated());
+                assertEquals(1, count("SELECT count(*) FROM installations WHERE account_id=? AND revoked_at IS NULL",
+                        account));
+            } finally {
+                admin.rollback();
+            }
+        } finally {
+            worker.shutdownNow();
+            assertTrue(worker.awaitTermination(25, TimeUnit.SECONDS));
+        }
+    }
+
+    // Direct BLOCKED fixtures deliberately exercise a missing history row (fail closed).
+    @Test
+    void revokedPairDoesNotAffectOtherAccountsOrDevices() throws Exception {
+        String a = unique("owner");
+        String b = unique("shared");
+        String c = unique("foreign");
+        UUID x = registerInstallation(a);
+        UUID account = accountId(a);
+        revoke(account, x);
+        String before = deviceRow(account, x);
+        UUID game = UUID.randomUUID();
+        UUID player = resolvePlayerId(a);
+        revoked(devicePut(a, x, game, player, "en"), "en");
+        devicePut(c, x, game, resolvePlayerId(c), "en").andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("installation-not-registered"));
+        registerAndroid(b, x, 201);
+        registerAndroid(b, x, 200);
+        submit(b, x, game, localSubmission(resolvePlayerId(b), 8), 201);
+        mockMvc.perform(get("/api/v1/me/game-submissions/{id}", game).with(identity(a)))
+                .andExpect(status().isNotFound());
+        UUID y = registerInstallation(a);
+        registerAndroid(a, y, 200);
+        submit(a, y, UUID.randomUUID(), localSubmission(player, 8), 201);
+        assertEquals(before, deviceRow(account, x));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void expirationCommitsEvenWhenDeviceIsRevoked(boolean registration) throws Exception {
+        String subject = unique("expired");
+        UUID player = resolvePlayerId(subject);
+        UUID device = registerInstallation(subject);
+        UUID account = accountId(subject);
+        revoke(account, device);
+        String before = deviceRow(account, device);
+        jdbc.update("UPDATE accounts SET status='BLOCKED' WHERE account_id=?", account);
+        UUID block = dueBlock(account);
+        UUID game = registration ? null : UUID.randomUUID();
+        revoked(devicePut(subject, device, game, player, "en"), "en");
+        assertEquals(1, count("""
+                SELECT count(*) FROM accounts JOIN account_blocks USING(account_id)
+                WHERE account_id=? AND block_id=? AND status='ACTIVE'
+                AND unblocked_by='system:expiry' AND unblocked_at IS NOT NULL
+                """, account, block));
+        assertEquals(before, deviceRow(account, device));
+    }
+
     // Direct BLOCKED fixtures deliberately exercise a missing history row (fail closed).
     private String mappedAccount(String state) {
         String subject = unique("mapped");
@@ -811,6 +1090,18 @@ class IdentityApiIntegrationTest {
                 result.next();
                 return result.getInt(1);
             }
+        }
+    }
+
+    private int waitingForDeviceLock(Future<?> operation, int blocker, String queryPart) throws Exception {
+        try {
+            return waitingBehind(blocker, queryPart);
+        } catch (AssertionError missingLock) {
+            // Surface a worker exception instead of reporting only a missing wait.
+            if (operation.isDone()) {
+                operation.get(1, TimeUnit.SECONDS);
+            }
+            throw missingLock;
         }
     }
 
@@ -925,7 +1216,7 @@ class IdentityApiIntegrationTest {
                     registerAndroid(subject, installation, 200);
                     return null;
                 });
-                int writerPid = waitingBehind(pid, "UPDATE installations");
+                int writerPid = waitingBehind(pid, "FROM installations%FOR UPDATE");
                 Future<Integer> block = workers.submit(() ->
                         jdbc.update("UPDATE accounts SET status='BLOCKED' WHERE account_id=?", account));
                 waitingBehind(writerPid, "UPDATE accounts");

@@ -25,16 +25,6 @@ class GameSubmissionRepository {
         jdbc.queryForObject("SELECT pg_advisory_xact_lock(?)", Object.class, lockKey);
     }
 
-    boolean installationExists(UUID accountId, UUID installationId) {
-        Boolean exists = jdbc.queryForObject("""
-                SELECT EXISTS (
-                    SELECT 1 FROM installations
-                    WHERE account_id = ? AND installation_id = ? AND revoked_at IS NULL
-                )
-                """, Boolean.class, accountId, installationId);
-        return Boolean.TRUE.equals(exists);
-    }
-
     // One snapshot for GET. Include mismatched rows on either side of the owner pair
     // so a corrupt receipt cannot be mistaken for an unused game/player key.
     Optional<SubmissionRecord> find(UUID gameId, ResolvedIdentity owner) {

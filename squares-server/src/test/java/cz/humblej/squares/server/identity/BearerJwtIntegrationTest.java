@@ -228,6 +228,26 @@ class BearerJwtIntegrationTest {
             """;
 
     @Test
+    void freshBearerForSameAccountCannotRestoreRevokedRegistration() throws Exception {
+        var claims = claims();
+        UUID device = UUID.randomUUID();
+        authenticated(put(INSTALL + device).contentType(MediaType.APPLICATION_JSON)
+                .content(DEVICE), sign(claims, SIGNER)).andExpect(status().isCreated());
+        assertEquals(1, jdbc.update("UPDATE installations SET revoked_at=now() WHERE installation_id=?", device));
+        var before = snapshot();
+        claims.put("jti", UUID.randomUUID().toString());
+        String fresh = sign(claims, SIGNER);
+        authenticated(get(ME), fresh).andExpect(status().isOk());
+        var result = authenticated(put(INSTALL + device).contentType(MediaType.APPLICATION_JSON)
+                .content(DEVICE.replace("ANDROID", "WINDOWS")), fresh)
+                .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("installation-revoked"));
+        var body = mapper.readTree(result.andReturn().getResponse().getContentAsByteArray());
+        assertTrue(java.util.Set.of("type", "title", "detail", "instance", "status", "code")
+                .containsAll(body.propertyNames()));
+        assertEquals(before, snapshot());
+    }
+
+    @Test
     void bearerReceiptIsPrivateEvenForNetwork() throws Exception {
         String token = sign(claims(), SIGNER);
         String name = handle();
@@ -375,6 +395,7 @@ class BearerJwtIntegrationTest {
             var before = snapshot();
             for (int attempt = 0; attempt < 2; attempt++) {
                 denied(submit(game, installation, player), token, state, attempt == 1);
+                denied(submit(game, revoked, player), token, state, attempt == 1);
             }
             denied(submit(UUID.randomUUID(), installation, player), token, state, false);
             denied(submit(game, UUID.randomUUID(), player), token, state, false);
@@ -413,6 +434,14 @@ class BearerJwtIntegrationTest {
                 assertEquals("UNBLOCKED", jdbc.queryForObject(
                         "SELECT unblock_account(?,?,'test','end')", String.class, account, block));
                 authenticated(submit(game, installation, player), token).andExpect(status().isOk());
+                authenticated(submit(game, revoked, player), token).andExpect(status().isForbidden())
+                        .andExpect(jsonPath("$.code").value("installation-revoked"));
+                authenticated(put(INSTALL + revoked).contentType(MediaType.APPLICATION_JSON).content(DEVICE), token)
+                        .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("installation-revoked"));
+                String invalid = sign(claims, OTHER);
+                authenticated(submit(game, revoked, player), invalid).andExpect(status().isUnauthorized());
+                authenticated(put(INSTALL + revoked).contentType(MediaType.APPLICATION_JSON).content(DEVICE), invalid)
+                        .andExpect(status().isUnauthorized());
                 request(token, null, output).andExpect(status().isOk())
                         .andExpect(jsonPath("$.playerId").value(player.toString()));
             }

@@ -90,22 +90,14 @@ class IdentityRepository {
                 playerId, accountId, Timestamp.from(now), Timestamp.from(now));
     }
 
-    Optional<InstallationRecord> findInstallation(UUID accountId, UUID installationId) {
-        List<InstallationRecord> installations = jdbc.query("""
-                SELECT installation_id, platform, app_version, core_version, locale,
-                       created_at, last_seen_at
-                FROM installations
+    // The account lock serializes first registration even when this row is absent.
+    Optional<Boolean> lockInstallationRevocation(UUID accountId, UUID installationId) {
+        return jdbc.query("""
+                SELECT revoked_at IS NOT NULL FROM installations
                 WHERE account_id = ? AND installation_id = ?
-                """, (result, row) -> new InstallationRecord(
-                        result.getObject("installation_id", UUID.class),
-                        result.getString("platform"),
-                        result.getString("app_version"),
-                        result.getString("core_version"),
-                        result.getString("locale"),
-                        result.getTimestamp("created_at").toInstant(),
-                        result.getTimestamp("last_seen_at").toInstant()),
-                accountId, installationId);
-        return installations.stream().findFirst();
+                FOR UPDATE
+                """, (result, row) -> result.getBoolean(1), accountId, installationId)
+                .stream().findFirst();
     }
 
     InstallationRecord insertInstallation(
@@ -125,16 +117,17 @@ class IdentityRepository {
 
     InstallationRecord updateInstallation(
             UUID accountId, UUID installationId, PutInstallationRequest request, Instant now) {
-        return jdbc.queryForObject("""
+        return jdbc.query("""
                 UPDATE installations
                 SET platform = ?, app_version = ?, core_version = ?, locale = ?,
-                    last_seen_at = ?, revoked_at = NULL
-                WHERE account_id = ? AND installation_id = ?
+                    last_seen_at = ?
+                WHERE account_id = ? AND installation_id = ? AND revoked_at IS NULL
                 RETURNING installation_id, platform, app_version, core_version, locale,
                           created_at, last_seen_at
                 """, installationRowMapper(),
                 request.platform(), request.appVersion(), request.coreVersion(), request.locale(),
-                Timestamp.from(now), accountId, installationId);
+                Timestamp.from(now), accountId, installationId).stream().findFirst()
+                .orElseThrow(AccountAccessException::installationRevoked);
     }
 
     private static org.springframework.jdbc.core.RowMapper<InstallationRecord> installationRowMapper() {
