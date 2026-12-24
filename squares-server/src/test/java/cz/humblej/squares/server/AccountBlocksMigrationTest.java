@@ -424,6 +424,75 @@ class AccountBlocksMigrationTest {
                 String.class, id, blockId));
     }
 
+    @Test
+    void blockedRevokeUpgrade() {
+        var db = database("blocked_upgrade");
+        flyway(db, "7").migrate();
+        Owner a = owner(db, null);
+        UUID block = UUID.randomUUID();
+        UUID request = UUID.randomUUID();
+        assertEquals("CREATED", db.queryForObject("SELECT block_account(?,?,'test','test')",
+                String.class, a.account, block));
+        assertEquals("BLOCKED", transition(db, a, "REVOKE", 0, request));
+        state(db, a, 0);
+        verifyUpgrade(db);
+        var before = protectedRows(db);
+        assertEquals("APPLIED", transition(db, a, "REVOKE", 0, request));
+        assertEquals("UNCHANGED", transition(db, a, "REVOKE", 1, UUID.randomUUID()));
+        assertEquals("STALE", transition(db, a, "REVOKE", 0, UUID.randomUUID()));
+        assertEquals("BLOCKED", transition(db, a, "ALLOW", 1, UUID.randomUUID()));
+        assertEquals("CONFLICT", transition(db, a, "ALLOW", 1, request));
+        assertEquals(before, protectedRows(db));
+        state(db, a, 1);
+        assertEquals("UNBLOCKED", db.queryForObject("SELECT unblock_account(?,?,'test','test')",
+                String.class, a.account, block));
+        assertEquals("DUPLICATE", transition(db, a, "REVOKE", 0, request));
+        UUID allow = UUID.randomUUID();
+        assertEquals("APPLIED", transition(db, a, "ALLOW", 1, allow));
+        assertEquals("CREATED", db.queryForObject("SELECT block_account(?,?,'test','test')",
+                String.class, a.account, UUID.randomUUID()));
+        var rows = installationSnapshot(db);
+        var replay = db.queryForMap(TRANSITION, a.account, a.device, "REVOKE", 0, request, "operator", "test");
+        assertEquals("DUPLICATE", replay.get("outcome"));
+        assertEquals(1L, replay.get("applied_revision"));
+        assertEquals(2L, replay.get("current_revision"));
+        assertNull(replay.get("current_revoked_at"));
+        assertEquals("DUPLICATE", transition(db, a, "ALLOW", 1, allow));
+        assertEquals("STALE", transition(db, a, "REVOKE", 0, UUID.randomUUID()));
+        assertEquals(rows, installationSnapshot(db));
+        state(db, a, 2);
+    }
+
+    private List<String> protectedRows(JdbcTemplate db) {
+        return db.queryForList("""
+                SELECT to_jsonb(a)::text FROM accounts a
+                UNION ALL SELECT to_jsonb(b)::text FROM account_blocks b
+                UNION ALL SELECT (to_jsonb(i)-'revoked_at')::text FROM installations i ORDER BY 1
+                """, String.class);
+    }
+
+    private List<Object> installationSnapshot(JdbcTemplate db) {
+        return List.of(snapshot(db), protectedRows(db), db.queryForList("""
+                SELECT to_jsonb(e)::text FROM installation_events e ORDER BY request_id
+                """, String.class));
+    }
+
+    private void verifyUpgrade(JdbcTemplate db) {
+        var before = installationSnapshot(db);
+        String permissions = """
+                SELECT oid,proowner,proacl::text,proconfig::text,prosecdef,pg_get_function_arguments(oid),
+                    pg_get_function_result(oid) FROM pg_proc WHERE proname='installation_transition'
+                """;
+        var rights = db.queryForMap(permissions);
+        assertEquals(1, flyway(db, "8").migrate().migrationsExecuted);
+        flyway(db, "8").validate();
+        assertEquals(0, flyway(db, "8").migrate().migrationsExecuted);
+        assertEquals(304763215, db.queryForObject(
+                "SELECT checksum FROM flyway_schema_history WHERE version='8' AND success", Integer.class));
+        assertEquals(rights, db.queryForMap(permissions));
+        assertEquals(before, installationSnapshot(db));
+    }
+
     private record Owner(UUID account, UUID player, UUID device) {}
 
     private static final String TRANSITION = "SELECT * FROM installation_transition(?,?,?,?,?,?,?)";
@@ -478,6 +547,7 @@ class AccountBlocksMigrationTest {
                     """, Integer.class));
             assertEquals("APPLIED", transition(db, a, "ALLOW", 1, UUID.randomUUID()));
             state(db, a, 2);
+            assertEquals("APPLIED", transition(db, b, "REVOKE", 0, UUID.randomUUID()));
         }
         flyway(db, "7").validate();
         assertEquals(0, flyway(db, "7").migrate().migrationsExecuted);
@@ -492,12 +562,14 @@ class AccountBlocksMigrationTest {
                 AND NOT EXISTS (SELECT FROM aclexplode(coalesce(proacl,acldefault('f',proowner))) acl
                                 WHERE acl.grantee<>proowner)
                 """, Integer.class));
+        verifyUpgrade(db);
     }
 
-    @Test
-    void v7AuditAndReplay() {
-        var db = database("audit7");
-        flyway(db, "7").migrate();
+    @ParameterizedTest
+    @ValueSource(strings = {"7", "8"})
+    void v7AuditAndReplay(String version) {
+        var db = database("audit" + version);
+        flyway(db, version).migrate();
         Owner a = owner(db, null);
         Owner b = owner(db, null);
         Owner y = new Owner(a.account, a.player, UUID.randomUUID());
@@ -563,10 +635,11 @@ class AccountBlocksMigrationTest {
         assertEquals(4, db.queryForObject("SELECT count(*) FROM installation_events", Integer.class));
     }
 
-    @Test
-    void v7RollbackAndAuditFailure() throws Exception {
-        var db = database("rollback7");
-        flyway(db, "7").migrate();
+    @ParameterizedTest
+    @ValueSource(strings = {"7", "8"})
+    void v7RollbackAndAuditFailure(String version) throws Exception {
+        var db = database("rollback" + version);
+        flyway(db, version).migrate();
         Owner a = owner(db, null);
         UUID request = UUID.randomUUID();
         try (Connection first = db.getDataSource().getConnection()) {
@@ -615,8 +688,12 @@ class AccountBlocksMigrationTest {
             "same,true,DUPLICATE", "stale,true,STALE", "other,true,CONFLICT",
             "same,false,APPLIED", "stale,false,APPLIED", "other,false,APPLIED"})
     void v7ConcurrentCommands(String mode, boolean commit, String expected) throws Exception {
-        var db = database("race7_" + mode + commit);
-        flyway(db, "7").migrate();
+        for (String version : List.of("7", "8")) concurrentCommands(mode, commit, expected, version);
+    }
+
+    private void concurrentCommands(String mode, boolean commit, String expected, String version) throws Exception {
+        var db = database("race" + version + "_" + mode + commit);
+        flyway(db, version).migrate();
         Owner a = owner(db, null);
         Owner next = mode.equals("other") ? owner(db, null) : a;
         UUID request = UUID.randomUUID();
@@ -646,6 +723,174 @@ class AccountBlocksMigrationTest {
                         db.queryForObject("SELECT request_id FROM installation_events", UUID.class));
             } finally {
                 first.rollback();
+            }
+        } finally {
+            worker.shutdownNow();
+            assertTrue(worker.awaitTermination(30, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void legacyBlockSurvivesRevoke() {
+        var db = database("legacy_block_revoke");
+        flyway(db, "3").migrate();
+        Owner a = owner(db, null);
+        db.update("UPDATE accounts SET status='BLOCKED' WHERE account_id=?", a.account);
+        assertEquals(5, flyway(db, "8").migrate().migrationsExecuted);
+        flyway(db, "8").validate();
+        assertEquals(0, flyway(db, "8").migrate().migrationsExecuted);
+        assertEquals(1, db.queryForObject("""
+                SELECT count(*) FROM account_blocks CROSS JOIN account_block_history_start
+                WHERE origin='LEGACY' AND blocked_at=started_at AND unblocked_at IS NULL
+                """, Integer.class));
+        var before = protectedRows(db);
+        assertEquals("APPLIED", transition(db, a, "REVOKE", 0, UUID.randomUUID()));
+        assertEquals("BLOCKED", transition(db, a, "ALLOW", 1, UUID.randomUUID()));
+        assertEquals(before, protectedRows(db));
+        state(db, a, 1);
+    }
+
+    @Test
+    void blockedMatrix() {
+        var db = database("block_matrix");
+        assertEquals(8, flyway(db, "8").migrate().migrationsExecuted);
+        flyway(db, "8").validate();
+        assertEquals(0, flyway(db, "8").migrate().migrationsExecuted);
+        for (String status : List.of("ACTIVE", "BLOCKED", "DELETED")) {
+            for (int rev : List.of(0, 1)) {
+                for (String action : List.of("REVOKE", "ALLOW")) {
+                    Owner a = owner(db, null);
+                    if (rev == 1) assertEquals("APPLIED", transition(db, a, "REVOKE", 0, UUID.randomUUID()));
+                    if (status.equals("BLOCKED")) {
+                        assertEquals("CREATED", db.queryForObject("SELECT block_account(?,?,'test','test')",
+                                String.class, a.account, UUID.randomUUID()));
+                    } else if (status.equals("DELETED")) {
+                        db.update("UPDATE accounts SET status='DELETED' WHERE account_id=?", a.account);
+                    }
+                    var rows = installationSnapshot(db);
+                    var protectedData = protectedRows(db);
+                    var missing = new Owner(a.account, a.player, UUID.randomUUID());
+                    assertEquals("MISSING", transition(db, missing, action, rev, UUID.randomUUID()));
+                    assertEquals(rows, installationSnapshot(db));
+                    String expected = status.equals("DELETED") ? "DELETED"
+                            : status.equals("BLOCKED") && action.equals("ALLOW") ? "BLOCKED"
+                            : action.equals("REVOKE") == (rev == 1) ? "UNCHANGED" : "APPLIED";
+                    UUID request = UUID.randomUUID();
+                    assertEquals(expected, transition(db, a, action, rev, request));
+                    assertEquals(protectedData, protectedRows(db));
+                    if (expected.equals("APPLIED")) {
+                        assertEquals(1, db.queryForObject("""
+                                SELECT count(*) FROM installation_events WHERE request_id=? AND action=?
+                                AND origin='ADMIN' AND actor='operator' AND reason='test' AND db_role='squares'
+                                """, Integer.class, request, action));
+                    } else assertEquals(rows, installationSnapshot(db));
+                    state(db, a, rev + (expected.equals("APPLIED") ? 1 : 0));
+                }
+            }
+        }
+        for (String fault : List.of("missing", "extra", "future", "closed", "installation")) {
+            Owner a = owner(db, null);
+            if (!fault.equals("extra") && !fault.equals("closed"))
+                db.update("UPDATE accounts SET status='BLOCKED' WHERE account_id=?", a.account);
+            if (!fault.equals("missing"))
+                block(db, a.account, fault.equals("future") ? "2099-01-01" : START, null,
+                        fault.equals("closed") ? "2099-01-02" : null);
+            if (fault.equals("installation"))
+                db.update("UPDATE installations SET revoked_at=now() WHERE account_id=?", a.account);
+            var before = installationSnapshot(db);
+            assertEquals("INCONSISTENT", transition(db, a, "REVOKE", 0, UUID.randomUUID()), fault);
+            assertEquals(before, installationSnapshot(db));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void timedRevoke(boolean alreadyDue) throws Exception {
+        var db = database("timed_" + alreadyDue);
+        flyway(db, "8").migrate();
+        Owner a = owner(db, null);
+        if (alreadyDue) {
+            db.update("UPDATE accounts SET status='BLOCKED' WHERE account_id=?", a.account);
+            block(db, a.account, START, END, null);
+        } else {
+            assertEquals("CREATED", db.queryForObject("SELECT block_account(?,?,'test','test',2)",
+                    String.class, a.account, UUID.randomUUID()));
+        }
+        var before = protectedRows(db);
+        assertEquals("APPLIED", transition(db, a, "REVOKE", 0, UUID.randomUUID()));
+        assertEquals("BLOCKED", transition(db, a, "ALLOW", 1, UUID.randomUUID()));
+        assertEquals(before, protectedRows(db));
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        while (!db.queryForObject("SELECT scheduled_end_at <= clock_timestamp() FROM account_blocks", Boolean.class)) {
+            assertTrue(System.nanoTime() < deadline);
+            Thread.sleep(100);
+        }
+        assertEquals("EXPIRED", db.queryForObject("SELECT expire_account(?)", String.class, a.account));
+        assertEquals("system:expiry", db.queryForObject("""
+                SELECT unblocked_by FROM account_blocks JOIN accounts USING(account_id) WHERE status='ACTIVE'
+                """, String.class));
+        state(db, a, 1);
+    }
+
+    private String raceStep(JdbcTemplate db, Owner a, UUID block, String step) {
+        return switch (step) {
+            case "block" -> db.queryForObject("SELECT block_account(?,?,'test','test')", String.class, a.account, block);
+            case "unblock" -> db.queryForObject("SELECT unblock_account(?,?,'test','test')", String.class, a.account, block);
+            case "expire" -> db.queryForObject("SELECT expire_account(?)", String.class, a.account);
+            case "allow" -> transition(db, a, "ALLOW", 1, UUID.randomUUID());
+            case "revoke" -> transition(db, a, "REVOKE", 0, UUID.randomUUID());
+            default -> throw new IllegalArgumentException(step);
+        };
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "revoke,unblock,true,APPLIED,UNBLOCKED,ACTIVE,1", "unblock,revoke,true,UNBLOCKED,APPLIED,ACTIVE,1",
+            "revoke,expire,true,APPLIED,EXPIRED,ACTIVE,1", "expire,revoke,true,EXPIRED,APPLIED,ACTIVE,1",
+            "block,allow,true,CREATED,BLOCKED,BLOCKED,1", "block,allow,false,CREATED,APPLIED,ACTIVE,2",
+            "unblock,allow,true,UNBLOCKED,APPLIED,ACTIVE,2", "unblock,allow,false,UNBLOCKED,BLOCKED,BLOCKED,1",
+            "revoke,unblock,false,APPLIED,UNBLOCKED,ACTIVE,0"})
+    void blockRace(String first, String second, boolean commit, String result1, String result2,
+                   String status, int revision) throws Exception {
+        var db = database("blockrace_" + first + second + commit);
+        flyway(db, "8").migrate();
+        Owner a = owner(db, null);
+        UUID block = UUID.randomUUID();
+        if (second.equals("allow")) assertEquals("APPLIED", raceStep(db, a, block, "revoke"));
+        boolean expiry = first.equals("expire") || second.equals("expire");
+        if (expiry) {
+            db.update("UPDATE accounts SET status='BLOCKED' WHERE account_id=?", a.account);
+            block(db, a.account, START, END, null);
+        } else if (!first.equals("block")) assertEquals("CREATED", raceStep(db, a, block, "block"));
+        var worker = Executors.newSingleThreadExecutor();
+        try (var one = db.getDataSource().getConnection(); var two = db.getDataSource().getConnection()) {
+            var left = new JdbcTemplate(new org.springframework.jdbc.datasource.SingleConnectionDataSource(one, true));
+            var right = new JdbcTemplate(new org.springframework.jdbc.datasource.SingleConnectionDataSource(two, true));
+            left.setQueryTimeout(25);
+            right.setQueryTimeout(25);
+            one.setAutoCommit(false);
+            int holder = pid(one);
+            int waiter = pid(two);
+            assertNotEquals(holder, waiter);
+            try {
+                assertEquals(result1, raceStep(left, a, block, first));
+                var pending = worker.submit(() -> raceStep(right, a, block, second));
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (!db.queryForObject("SELECT ?=ANY(pg_blocking_pids(?))", Boolean.class, holder, waiter)) {
+                    if (pending.isDone()) fail("Did not wait: " + pending.get());
+                    assertTrue(System.nanoTime() < deadline);
+                }
+                if (commit) one.commit();
+                else one.rollback();
+                assertEquals(result2, pending.get(10, TimeUnit.SECONDS));
+                assertEquals(status, db.queryForObject("SELECT status FROM accounts", String.class));
+                assertEquals(status.equals("BLOCKED") ? 1 : 0, db.queryForObject(
+                        "SELECT count(*) FROM account_blocks WHERE unblocked_at IS NULL", Integer.class));
+                if (expiry) assertEquals("system:expiry", db.queryForObject(
+                        "SELECT unblocked_by FROM account_blocks", String.class));
+                state(db, a, revision);
+            } finally {
+                one.rollback();
             }
         } finally {
             worker.shutdownNow();

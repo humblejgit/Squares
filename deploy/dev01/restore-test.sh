@@ -74,6 +74,7 @@ DECLARE
     v5 constant text[] := array_append(v4, '5:V5__account_block_transitions.sql:1430792551');
     v6 constant text[] := array_append(v5, '6:V6__create_unscored_game_submissions.sql:1064014483');
     v7 constant text[] := array_append(v6, '7:V7__installation_events.sql:-171586797');
+    v8 constant text[] := array_append(v7, '8:V8__revoke_during_block.sql:304763215');
     test_game uuid := gen_random_uuid();
     test_player uuid;
     test_device uuid;
@@ -82,15 +83,15 @@ BEGIN
         version || ':' || script || ':' || checksum END ORDER BY installed_rank)
     INTO history FROM flyway_schema_history;
 
-    IF history IS NULL OR history NOT IN (v3,v4,v5,v6,v7) THEN
+    IF history IS NULL OR history NOT IN (v3,v4,v5,v6,v7,v8) THEN
         RAISE EXCEPTION 'Unexpected Flyway history';
     END IF;
-    IF history <> v7 AND (to_regclass('public.installation_events') IS NOT NULL
+    IF history NOT IN (v7,v8) AND (to_regclass('public.installation_events') IS NOT NULL
        OR EXISTS (SELECT FROM pg_proc WHERE pronamespace='public'::regnamespace
           AND proname IN ('installation_transition','installation_audit_text','protect_installation_events'))) THEN
         RAISE EXCEPTION 'Unexpected V7 objects';
     END IF;
-    IF history NOT IN (v6,v7) AND to_regclass('public.unscored_game_submissions') IS NOT NULL THEN
+    IF history NOT IN (v6,v7,v8) AND to_regclass('public.unscored_game_submissions') IS NOT NULL THEN
         RAISE EXCEPTION 'Unexpected V6 table';
     END IF;
     IF history IN (v3,v4) AND (to_regclass('public.account_blocks_due') IS NOT NULL
@@ -115,7 +116,7 @@ BEGIN
             RAISE EXCEPTION 'Unexpected V4 objects in V3';
         END IF;
         RAISE NOTICE 'Validated historical V3 without upgrade';
-    ELSIF history IN (v4,v5,v6,v7) THEN
+    ELSIF history IN (v4,v5,v6,v7,v8) THEN
         PERFORM block_id, account_id, blocked_at, scheduled_end_at, unblocked_at,
                 reason, blocked_by, unblocked_by, unblock_reason, origin, effective_period
         FROM account_blocks LIMIT 0;
@@ -248,7 +249,7 @@ BEGIN
             RAISE EXCEPTION 'V4 invalid manual period';
         END IF;
         RAISE NOTICE 'Validated V4 account block history';
-        IF history IN (v5,v6,v7) THEN
+        IF history IN (v5,v6,v7,v8) THEN
             FOREACH signature IN ARRAY ARRAY[
                 'public.account_block_transition(text,uuid,uuid,text,text,bigint)',
                 'public.block_account(uuid,uuid,text,text,bigint)',
@@ -329,7 +330,7 @@ BEGIN
             RAISE NOTICE 'Validated V5 transitions and privileges';
         END IF;
     END IF;
-    IF history IN (v6,v7) THEN
+    IF history IN (v6,v7,v8) THEN
         IF to_regclass('public.unscored_game_submissions') IS NULL THEN
             RAISE EXCEPTION 'Missing V6 table';
         END IF;
@@ -418,7 +419,7 @@ BEGIN
         END IF;
         RAISE NOTICE 'Validated V6 unscored submissions';
     END IF;
-    IF history = v7 THEN
+    IF history IN (v7,v8) THEN
         IF to_regclass('public.installation_events') IS NULL THEN
             RAISE EXCEPTION 'Missing V7 table';
         END IF;
@@ -518,6 +519,35 @@ BEGIN
             RAISE EXCEPTION 'V7 mutable history';
         EXCEPTION WHEN SQLSTATE '55000' THEN NULL;
         END;
+        -- Same signature in V7 and V8. Exercise the policy on the synthetic pair only.
+        test_block := gen_random_uuid();
+        IF block_account(test_account,test_block,'test','test') IS DISTINCT FROM 'CREATED' THEN
+            RAISE EXCEPTION 'Cannot prepare blocked installation probe';
+        END IF;
+        IF (SELECT outcome FROM installation_transition(test_account,test_device,'REVOKE',2,
+                gen_random_uuid(),'test','test')) IS DISTINCT FROM
+                (CASE WHEN history = v8 THEN 'APPLIED' ELSE 'BLOCKED' END) THEN
+            RAISE EXCEPTION 'Blocked revoke policy mismatch';
+        END IF;
+        IF (SELECT outcome FROM installation_transition(test_account,test_device,'ALLOW',
+                CASE WHEN history = v8 THEN 3 ELSE 2 END,gen_random_uuid(),'test','test'))
+                IS DISTINCT FROM 'BLOCKED' THEN
+            RAISE EXCEPTION 'Blocked allow policy mismatch';
+        END IF;
+        IF unblock_account(test_account,test_block,'test','test') IS DISTINCT FROM 'UNBLOCKED' THEN
+            RAISE EXCEPTION 'Cannot release probe block';
+        END IF;
+        IF (SELECT count(*) FROM installation_events WHERE account_id=test_account AND installation_id=test_device)
+                <> (CASE WHEN history = v8 THEN 3 ELSE 2 END)
+            OR NOT EXISTS (
+                SELECT FROM installations i JOIN accounts a USING(account_id)
+                WHERE account_id=test_account AND installation_id=test_device AND a.status='ACTIVE'
+                AND ((history = v7 AND i.revoked_at IS NULL) OR (history = v8 AND EXISTS (
+                    SELECT FROM installation_events e WHERE e.account_id=test_account
+                    AND e.installation_id=test_device AND e.revision=3 AND e.action='REVOKE'
+                    AND e.origin='ADMIN' AND e.occurred_at=i.revoked_at)))) THEN
+            RAISE EXCEPTION 'Invalid installation after unblock';
+        END IF;
         RAISE NOTICE 'Validated V7 installation history';
     END IF;
 END

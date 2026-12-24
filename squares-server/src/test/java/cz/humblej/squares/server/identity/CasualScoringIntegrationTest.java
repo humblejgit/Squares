@@ -763,6 +763,55 @@ class CasualScoringIntegrationTest {
                 """, String.class, account(a), a.installation, action, revision));
     }
 
+    @Test
+    void lostComputerRemainsRevokedAfterUnblock() throws Exception {
+        players(true);
+        Player y = new Player(a.subject, a.id, registerInstallation(a.subject));
+        registration(b.subject, a.installation).andExpect(status().isCreated());
+        Player bx = new Player(b.subject, b.id, a.installation);
+        Game game = new Game("NETWORK", 8, 4);
+        var pending = response(game.request(bx, game.body(b)), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        var rows = allRows(game);
+        UUID id = account(a);
+        UUID block = UUID.randomUUID();
+        assertEquals("CREATED", jdbc.queryForObject("SELECT block_account(?,?,'test','test')",
+                String.class, id, block));
+        String sql = """
+                SELECT to_jsonb(a)::text, to_jsonb(h)::text AS history
+                FROM accounts a JOIN account_blocks h USING(account_id) WHERE block_id=?
+                """;
+        var before = jdbc.queryForMap(sql, block);
+        String others = """
+                SELECT * FROM installations WHERE account_id<>? OR installation_id<>?
+                ORDER BY account_id, installation_id
+                """;
+        var other = jdbc.queryForList(others, id, a.installation);
+        installation("REVOKE", 0, "APPLIED");
+        installation("ALLOW", 1, "BLOCKED");
+        for (String code : List.of("account-blocked", "installation-revoked")) {
+            registration(a.subject, a.installation).andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.code").value(code));
+            game.request(a, game.body(a)).andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.code").value(code));
+            assertEquals(rows, allRows(game));
+            assertEquals(pending, response(read(game, bx), game, 200, true, "PENDING_PEER", "UNVERIFIED"));
+            if (code.equals("account-blocked")) {
+                error(read(game, a), 403);
+                assertEquals(before, jdbc.queryForMap(sql, block));
+                assertEquals("UNBLOCKED", jdbc.queryForObject("SELECT unblock_account(?,?,'test','test')",
+                        String.class, id, block));
+            } else error(read(game, a), 404);
+        }
+        assertEquals(other, jdbc.queryForList(others, id, a.installation));
+        standings(null, LOSS);
+        response(game.request(y, game.body(a)), game, 201, true, "MATCHED", "PEER_CONFIRMED");
+        standings(WIN, LOSS);
+        installation("ALLOW", 1, "APPLIED");
+        registration(a.subject, a.installation).andExpect(status().isOk());
+        response(game.request(a, game.body(a)), game, 200, true, "MATCHED", "PEER_CONFIRMED");
+        standings(WIN, LOSS);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"BLOCKED", "DELETED"})
     void v7AccountPolicy(String status) throws Exception {
@@ -777,7 +826,7 @@ class CasualScoringIntegrationTest {
             jdbc.update("UPDATE accounts SET status='DELETED' WHERE account_id=?", id);
         }
         installation("ALLOW", 1, status);
-        installation("REVOKE", 1, status);
+        installation("REVOKE", 1, status.equals("BLOCKED") ? "UNCHANGED" : status);
         Game game = new Game("LOCAL", 8, 4);
         game.request(a, game.body(a)).andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value(status.equals("BLOCKED") ? "account-blocked" : "account-deleted"));
@@ -1199,15 +1248,18 @@ class CasualScoringIntegrationTest {
 
     private UUID registerInstallation(String subject) throws Exception {
         UUID installationId = UUID.randomUUID();
-        mockMvc.perform(put("/api/v1/me/installations/{installationId}", installationId)
-                        .with(identity(subject))
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"platform":"WINDOWS","appVersion":"4.5.0",
-                                 "coreVersion":"4.5.0","locale":"cs-CZ"}
-                                """))
-                .andExpect(status().isCreated());
+        registration(subject, installationId).andExpect(status().isCreated());
         return installationId;
+    }
+
+    private ResultActions registration(String subject, UUID installationId) throws Exception {
+        return mockMvc.perform(put("/api/v1/me/installations/{installationId}", installationId)
+                .with(identity(subject))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                        {"platform":"WINDOWS","appVersion":"4.5.0",
+                         "coreVersion":"4.5.0","locale":"cs-CZ"}
+                        """));
     }
 
     private void putProfile(String subject, String handle, String displayName) throws Exception {

@@ -208,6 +208,39 @@ sed '/^BEGIN;$/i GRANT EXECUTE ON FUNCTION public.protect_installation_events() 
 check_archive V7acl file 'Invalid V7 function or permissions'
 cp restore-test.sh "$tmp/restore-test.sh"
 
+v8="$identity/V8__revoke_during_block.sql"
+reset_source
+{ echo 'SET ROLE squares;'; cat "$v8"; } | sql squares
+check_archive V7withV8 file 'Blocked revoke policy mismatch'
+sql squares <<'SQL'
+SET ROLE squares;
+INSERT INTO flyway_schema_history VALUES (8,'8','SQL','V8__revoke_during_block.sql',304763215,true);
+DO $$
+DECLARE
+    pair installations%ROWTYPE;
+BEGIN
+    SELECT i.* INTO STRICT pair FROM installations i JOIN accounts USING(account_id) WHERE status='ACTIVE';
+    IF block_account(pair.account_id,gen_random_uuid(),'test','test') IS DISTINCT FROM 'CREATED' THEN
+        RAISE EXCEPTION 'V8 fixture block failed';
+    END IF;
+    IF (SELECT outcome FROM installation_transition(pair.account_id,pair.installation_id,
+            'REVOKE',2,gen_random_uuid(),'test','test')) IS DISTINCT FROM 'APPLIED' THEN
+        RAISE EXCEPTION 'V8 fixture revoke failed';
+    END IF;
+END $$;
+SQL
+check_archive V8blocked stdin pass
+sql postgres <<< 'DROP DATABASE pristine; CREATE DATABASE pristine TEMPLATE squares OWNER squares;'
+fault V8checksum "UPDATE flyway_schema_history SET checksum=0 WHERE version='8';" 'Unexpected Flyway history'
+fault V8oldGuard 'DROP TRIGGER installation_events_immutable ON installation_events;' 'Incomplete V7 protections'
+reset_source
+{
+    echo 'SET ROLE squares;'
+    sed -n '/^CREATE FUNCTION public.installation_transition(/,/^\$transition\$;$/p' "$identity/V7__installation_events.sql" |
+        sed 's/^CREATE FUNCTION/CREATE OR REPLACE FUNCTION/'
+} | sql squares
+check_archive V8withV7 file 'Blocked revoke policy mismatch'
+
 # Optional archive exported by AccountBlocksMigrationTest with real Flyway metadata.
 if [[ -n ${1:-} ]]; then
     cp -- "$1" "$tmp/pair.tar"
