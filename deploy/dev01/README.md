@@ -261,7 +261,7 @@ jedinou konkrétní blokaci. Používejte UUID ve formátu 8-4-4-4-12.
   neopakujte block naslepo. Ověřte status a history podle vypsaných UUID,
   případně projděte starší stránky. Nástroj neopakuje zápis.
 - Nástroj používá docker compose exec -T a nesuperuživatelskou roli squares.
-  Zapisuje pouze přes V5. Parametry předává přes stdin pomocí psql `\bind`.
+  Blokace účtu zapisuje přes V5, změny instalace přes funkci V8. Parametry předává přes stdin pomocí psql `\bind`.
   Při riziku standardního logování hodnot parametrů odmítne změnu. Důvody
   zůstávají dostupné v DB, zálohách a výstupu history. Chraňte terminál,
   nepřesměrovávejte historii do logů a prověřte případné auditní moduly,
@@ -318,7 +318,7 @@ Osobní požadavky kontrolují termín nezávisle na dostupnosti a vytížení d
 
 EXECUTE je ve V5 odebráno PUBLIC u všech čtyř funkcí. Oprávnění vlastníka
 squares zůstávají. Role identity_app nemá přístup k aplikační databázi.
-Staré uzavřené intervaly nesmí budoucí nástroj měnit ani mazat.
+Staré uzavřené intervaly nástroj nemění ani nemaže.
 Vlastník DB může řádky přímo změnit či odstranit a upravit ochranná omezení.
 Historie proto není nezměnitelný audit. Pro pozdější čtení v R4B.2c se počítá
 s dotazem na existenci řádku podle account_id a `effective_period @> finishedAt`
@@ -382,7 +382,68 @@ po bodu zálohy budou chybět. Před přepnutím vyčíslete rozdíl a dohodnět
 jejich případnou řízenou obnovu. Nepoužívejte repair, mazání historie Flyway
 ani automatické odstraňování objektů.
 
-### V7, V8 a budoucí správa instalací
+### Správa instalací ve V8
+
+Příkazy vyžadují přesnou úspěšnou historii Flyway V1–V8, checksum V8
+304763215 a odpovídající podpis funkce. Při chybě zastavte a prověřte
+migrace. Kontrola nepřepisuje historii a nezkouší zápis. Původní příkazy
+správy účtu na V5 tuto podmínku nemají.
+
+V následujících příkladech Bash je A celé account_id (111…), X celé
+installation_id (333…) a R celé request_id (444…). UUID hráče player_id
+ani UUID blokace block_id je nenahrazují. Stejné X u jiného účtu je jiná
+registrace. Příklady jsou samostatné, nejde o dávku příkazů.
+
+```bash
+./account-admin.sh installations 11111111-1111-4111-8111-111111111111
+./account-admin.sh installations 11111111-1111-4111-8111-111111111111 --after 33333333-3333-4333-8333-333333333333
+./account-admin.sh installation 11111111-1111-4111-8111-111111111111 33333333-3333-4333-8333-333333333333
+./account-admin.sh installation-history 11111111-1111-4111-8111-111111111111 33333333-3333-4333-8333-333333333333
+./account-admin.sh installation-history 11111111-1111-4111-8111-111111111111 33333333-3333-4333-8333-333333333333 --before 21
+./account-admin.sh installation-history 11111111-1111-4111-8111-111111111111 33333333-3333-4333-8333-333333333333 --request 44444444-4444-4444-8444-444444444444
+./account-admin.sh revoke-installation 11111111-1111-4111-8111-111111111111 33333333-3333-4333-8333-333333333333
+./account-admin.sh allow-installation 11111111-1111-4111-8111-111111111111 33333333-3333-4333-8333-333333333333
+```
+
+Každý výpis čte v READ ONLY jeden snímek v UTC. Seznam řadí vzestupně
+podle UUID instalace, historie sestupně podle revize. Další stránka
+začíná až za poslední z 20 položek. Použijte vypsaný příkaz. Hranice
+--before je kladné číslo do 9223372036854775807 a nelze ji kombinovat
+s --request. Stránky mohou odrážet mezitím provedené změny. Historie
+obsahuje citlivé údaje včetně důvodů. Nezapisujte ji do běžných logů.
+
+Před potvrzením porovnejte účet, hráče, platformu, poslední aktivitu,
+obě ID, oba stavy a revizi. ALLOWED označuje jen stav dvojice. Účet
+BLOCKED brání přístupu i při EXPIRED_PENDING. Každý nový zásah má vlastní
+request_id. Uschovejte vypsaný příkaz s --request. Zadejte operátora,
+skrytý důvod a přesné REVOKE či ALLOW. Platí stejné délky, pravidla
+prefixů a ochrana vstupů jako u blokace. Operátor je deklarované jméno,
+db_role je databázová role squares. Totožnost přihlášeného správce musí
+doložit oddělená evidence přihlášení.
+
+Při ztrátě počítače nejprve použijte block pro A. Zkontrolujte X a použijte
+revoke-installation pro A/X. Ověřte potvrzenou událost a aktuální REVOKED.
+Teprve potom účet odblokujte pomocí unblock se správným block_id. A/X zůstává
+odvolaná. Povolení vyžaduje samostatné rozhodnutí a allow-installation.
+Povolení nezaručuje okamžité obnovení lokální synchronizace.
+
+| Kód | REVOKE a ALLOW |
+|---|---|
+| 0 | APPLIED po COMMIT, UNCHANGED nebo DUPLICATE při shodě aktuálního stavu s cílem. |
+| 2 | Chybné argumenty, vstup nebo INVALID. |
+| 3 | MISSING, chybí účet, dvojice či hledaná událost. |
+| 4 | STALE, INCONSISTENT, CONFLICT, DELETED, DUPLICATE s opačným stavem nebo BLOCKED při ALLOW. |
+| 5 | Zrušení, EOF, přerušení před zápisem, chybné potvrzení. |
+| 6 | Nedostupná DB, neověřená V8 nebo nejistý výsledek zápisu. |
+
+Při nejistotě zásah neopakujte. Použijte přesně vypsaný příkaz
+installation-history A X --request R. Porovnejte nalezenou původní revizi
+se současnou revizí a stavem. Nenalezené R nedokazuje rollback. Původní
+proces může dobíhat. Po jeho skončení znovu ověřte R. Poté načtěte detail
+a před případným novým zásahem vyžádejte nové rozhodnutí správce.
+Při INCONSISTENT je dostupná diagnostická historie, zápis je zastaven.
+
+### Revize a ochrany V7 a V8
 
 Migrace V7 uchovává `installations.revoked_at` pro server a přidává
 `public.installation_events`. Aktivní registrace bez události má revizi 0.
@@ -392,26 +453,6 @@ události ADMIN se řadí výhradně podle revize dvojice, i při shodě času.
 Liché revize znamenají REVOKE, sudé ALLOW. Složený cizí klíč váže každé
 povolení na bezprostředně předchozí odvolání téže dvojice. Změny metadat
 registrace nemění revizi.
-
-Seznam a detail čtěte v jednom snímku. Pro detail přidejte do WHERE také
-`i.installation_id = $2`. Při neshodě poslední události se stavem zastavte
-zásah. Příklad čtení pro budoucí nástroj s vázanými parametry:
-
-```sql
-SELECT i.installation_id, i.platform, i.app_version, i.last_seen_at, i.revoked_at,
-       coalesce(e.revision,0) AS revision, e.request_id, e.action, e.occurred_at
-FROM public.installations i
-LEFT JOIN LATERAL (
-    SELECT revision, request_id, action, occurred_at FROM public.installation_events
-    WHERE account_id=i.account_id AND installation_id=i.installation_id
-    ORDER BY revision DESC LIMIT 1
-) e ON true
-WHERE i.account_id=$1 ORDER BY i.installation_id;
-
-SELECT revision, previous_revision, request_id, action, occurred_at, origin, actor, reason, db_role
-FROM public.installation_events
-WHERE account_id=$1 AND installation_id=$2 ORDER BY revision DESC;
-```
 
 Potvrzení člověkem proběhne **mimo transakci**. Jedna potvrzená operace
 v jedné krátké transakci READ COMMITTED volá
@@ -428,8 +469,7 @@ Funkce zamkne účet, poté existující instalaci FOR UPDATE a transakčně
 serializuje ID požadavku i napříč účty. Čas poskytne clock_timestamp()
 po čekání. Souběžná první registrace používá společný zámek účtu a primární
 klíč. Správa chybějící dvojici nezakládá. Výsledek platí až po COMMIT.
-Při nejasném výsledku opakujte stejný příkaz se stejnými hodnotami všech
-sedmi parametrů. Evidují se jen provedené přechody.
+CLI zápis automaticky neopakuje. Evidují se jen provedené přechody.
 
 Výstup je jeden řádek `(outcome text, applied_revision bigint, current_revision bigint, current_revoked_at timestamptz)`.
 Poslední dvě hodnoty popisují stav při rozhodnutí, nikoli při případném dřívějším
@@ -468,7 +508,7 @@ Při ztrátě počítače zablokujte účet A, odvolejte A/X a ověřte potvrzen
 Po odblokování A zůstává A/X odvolaná až do výslovného ALLOW.
 A/Y a B/X mají vlastní stav. Odvolání neukončuje relace Keycloaku,
 nerozlišuje fyzické kopie stejného ID, nemá expiraci a neurčuje historické
-bodování. CLI přijde samostatně, stejně jako ověření původní dvojice na desktopu.
+bodování. Výslovné ověření původní dvojice po povolení na desktopu patří do R4B.3-3.
 
 Přesné opakování dříve potvrzeného ALLOW během blokace i REVOKE po
 pozdějším povolení vrátí DUPLICATE bez zápisu. Původní applied_revision

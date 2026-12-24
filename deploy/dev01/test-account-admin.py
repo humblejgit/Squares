@@ -1,5 +1,12 @@
 """Run the packaged CLI against a disposable, offline Compose project."""
+import contextlib
+from concurrent.futures import ThreadPoolExecutor
+import io
+import json
 import os
+import runpy
+import sys
+from unittest.mock import patch
 from pathlib import Path
 import re
 import shutil
@@ -38,10 +45,12 @@ def sql(statement, admin=False):
 def cli(*args, data='', code=0):
     r = subprocess.run([*CLI, *args], input=data.encode(), capture_output=True, env=ENV, timeout=90)
     assert r.returncode == code, (args[0], r.returncode, code, r.stderr.decode()[-180:])
-    assert REASON.encode() not in r.stderr
-    if args[0] != 'history':
+    assert REASON.encode() not in r.stderr and b'Traceback' not in r.stderr
+    if args[0] == HIST and code == 4:
+        assert b'INCONSISTENT' in r.stderr
+    if args[0] not in ('history', 'installation-history'):
         assert REASON.encode() not in r.stdout
-    return r.stdout.decode()
+    return r.stdout.decode().replace('\r\n', '\n')
 
 
 def setup():
@@ -94,11 +103,6 @@ def snapshot():
 
 def transport_checks():
     """Inspect the exact Compose invocation and simulate a lost or invalid reply."""
-    import contextlib
-    import io
-    import runpy
-    from unittest.mock import patch
-
     module = runpy.run_path('account-admin.py')
     for reply in (b'"UNRECOGNIZED"\n', b'', subprocess.TimeoutExpired('docker', 35)):
         def inspect(argv, **kwargs):
@@ -132,13 +136,6 @@ def transport_checks():
 
 def transition_checks():
     """Drive real prompts, serialization and response parsing, replacing only Docker."""
-    import contextlib
-    import io
-    import json
-    import runpy
-    import sys
-    from unittest.mock import patch
-
     change = runpy.run_path('account-admin.py')['change']
     # Each pair gives the expected exit code for block and unblock, respectively.
     cases = {
@@ -250,15 +247,10 @@ def check():
     assert 'EXPIRED' in cli('unblock', DUE, due, data=UNBLOCK)
 
     # Both operators see the same ACTIVE row. The second commit must be refused.
-    processes = [subprocess.Popen([*CLI, 'block', A], env=ENV, stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(2)]
+    processes = []
     try:
-        for proc in processes:
-            while True:
-                line = proc.stdout.readline()
-                assert line
-                if line.startswith(b'BLOCK '):
-                    break
+        for _ in range(2):
+            processes.append(paused_command(('block', A), b'BLOCK '))
         for proc, code, word in zip(processes, [0, 4], [b'CREATED', b'STALE']):
             out, err = proc.communicate(BLOCK.encode(), timeout=70)
             assert proc.returncode == code and word in out and REASON.encode() not in err
@@ -292,11 +284,452 @@ def check():
     cli('block', EMPTY, data=BLOCK, code=6)
     assert snapshot() == before
     sql("ALTER ROLE squares RESET log_parameter_max_length_on_error;", True)
+    upgrade()
+    installation_checks()
+    lost_device()
+    for _ in range(2):
+        races()
+    uncertain()
+    broken_data()
     logs = compose('logs', 'db').stdout
     assert REASON.encode() not in logs and REASON.encode().hex().encode() not in logs
     compose('stop', 'db')
     cli('status', A, code=6)
     cli('block', A, data=BLOCK, code=6)
+
+
+X, Y, B, OLD = [str(uuid.uuid4()) for _ in range(4)]
+REVOKE = f'{ACTOR}\n{REASON}\nREVOKE\n'
+ALLOW = f'{ACTOR}\n{REASON}\nALLOW\n'
+REVOKE_CMD = ('revoke-installation', A, X)
+ALLOW_CMD = ('allow-installation', A, X)
+HIST = 'installation-history'
+
+
+def upgrade():
+    # Synthetic Flyway metadata for the exact scripts executed in this disposable database.
+    migrations = sorted(ROOT.glob('*-server/src/main/resources/db/migration/V[1-8]__*.sql'),
+                        key=lambda file: file.name)
+    checksums = [978026197, -475367721, -2099425115, 1251638628, 1430792551,
+                 1064014483, -171586797, 304763215]
+    assert len(migrations) == 8
+    sql(f"""
+        CREATE TABLE flyway_schema_history(installed_rank int PRIMARY KEY, version text,
+            type text, script text, checksum int, success boolean);
+        INSERT INTO accounts VALUES ('{B}','ACTIVE',now(),now());
+        INSERT INTO installations
+            SELECT a,x,'WINDOWS','4.7.1','4.7.1','cs',now(),now(),NULL
+            FROM (VALUES ('{A}'::uuid,'{X}'::uuid),('{A}','{Y}'),('{B}','{X}'),
+                         ('{GONE}','{X}'),('{BAD}','{X}'),('{DUE}','{X}')) t(a,x);
+        INSERT INTO installations SELECT '{A}',gen_random_uuid(),'ANDROID','test','test','cs',now(),now(),NULL
+            FROM generate_series(1,19);
+        INSERT INTO installations VALUES ('{B}','{OLD}','WINDOWS',E'bad\\033[31m','test','cs',now(),now(),
+                                          '2025-01-02T03:04:05.123456Z');
+        INSERT INTO games VALUES (gen_random_uuid(),'{{}}',sha256('game'),'UNVERIFIED',false,
+            '2025-01-01','2025-01-02',now(),now());
+    """)
+    for n, migration in enumerate(migrations, 1):
+        script = migration.read_text(encoding='utf8') if n > 5 else ''
+        sql(f"""BEGIN;
+            {script}
+            INSERT INTO flyway_schema_history VALUES
+                ({n},'{n}','SQL','{migration.name}',{checksums[n-1]},true);
+            COMMIT;""")
+        if n == 7:
+            cli(*REVOKE_CMD, data=REVOKE, code=6)
+            assert A in cli('status', A)
+    sql("UPDATE flyway_schema_history SET checksum=0 WHERE version='8'")
+    cli(*REVOKE_CMD, data=REVOKE, code=6)
+    sql("UPDATE flyway_schema_history SET checksum=304763215 WHERE version='8'")
+    assert revision() == 0
+    print('V7 and invalid V8 rejected.', flush=True)
+
+
+def revision(account=A, device=X):
+    return int(sql(f"SELECT count(*) FROM installation_events WHERE account_id='{account}' AND installation_id='{device}'"))
+
+
+def protected(all_rows=False):
+    include = 'true' if all_rows else f"(account_id,installation_id)<>('{A}','{X}')"
+    return sql(f"""SELECT to_jsonb(i),xmin FROM installations i WHERE {include} ORDER BY account_id,installation_id;
+        SELECT to_jsonb(e),xmin FROM installation_events e WHERE {include} ORDER BY request_id;
+        SELECT to_jsonb(g),xmin FROM games g ORDER BY game_id;
+        TABLE casual_leaderboard;""")
+
+
+def request_id(output):
+    request = re.search(r'^request_id = ([a-f0-9-]+)$', output, re.M)[1]
+    assert uuid.UUID(request).version == 4 and f'--request {request}' in output
+    return request
+
+
+def installation_checks():
+    before = snapshot(), protected(True)
+    cli('installations', P, code=3)
+    assert 'nemá instalace' in cli('installations', EMPTY)
+    cli('installation', B, Y, code=3)
+    cli('revoke-installation', B, Y, data=REVOKE, code=3)
+    assert 'player_id = null' in cli('installation', B, X)
+    detail = cli('installation', A, X)
+    assert 'revision = 0' in detail and 'hra_42' in detail and '+00:00' in detail
+    legacy = cli(HIST, B, OLD)
+    assert 'Import LEGACY' in legacy and '05.123456+00:00' in legacy and '\x1b' not in legacy
+    first = cli('installations', A)
+    after = first.split('--after ')[1].strip()
+    second = cli('installations', A, '--after', after)
+    ids = re.findall(r'^installation_id = "([^"]+)"', first + second, re.M)
+    assert len(ids) == len(set(ids)) == 21 and ids[19] == after and sorted(ids) == ids
+    assert X in ids and Y in ids and before == (snapshot(), protected(True))
+    others = protected()
+    out = cli(*REVOKE_CMD, data=REVOKE)
+    request = request_id(out)
+    assert 'APPLIED' in out and sql(f"""
+        SELECT actor,reason FROM installation_events JOIN installations USING(account_id,installation_id)
+        WHERE account_id='{A}' AND installation_id='{X}' AND revision=1 AND request_id='{request}'
+        AND occurred_at=revoked_at AND db_role='squares' AND origin='ADMIN'""") == ACTOR+'|'+REASON
+    assert 'UNCHANGED' in cli(*REVOKE_CMD, data=REVOKE) and revision() == 1
+    assert 'APPLIED' in cli(*ALLOW_CMD, data=ALLOW)
+    assert 'UNCHANGED' in cli(*ALLOW_CMD, data=ALLOW) and revision() == 2
+    assert others == protected() and not Path('injected').exists()
+    # Equal timestamps exercise ordering by revision alone.
+    sql(f"""INSERT INTO installation_events
+        SELECT gen_random_uuid(),'{A}','{X}',n,n-1,CASE WHEN n%2=1 THEN 'REVOKE' ELSE 'ALLOW' END,
+               now(),'ADMIN','test','synthetic',current_user FROM generate_series(3,22) n""")
+    before = snapshot(), protected(True)
+    first = cli(HIST, A, X)
+    assert '--before 3' in first
+    second = cli(HIST, A, X, '--before', '3')
+    assert [int(n) for n in re.findall(r'^revision = (\d+)$', first + second, re.M)] == [
+        22, *range(22, 2, -1), 22, 2, 1]
+    assert request in cli(HIST, A, X, '--request', request)
+    assert request not in cli(HIST, B, X, '--request', request, code=3)
+    assert before == (snapshot(), protected(True))
+    print('Reads, paging, audit, active transitions and isolation passed.', flush=True)
+
+
+def lost_device():
+    assert 'CREATED' in cli('block', A, data=BLOCK)
+    block = sql(f"SELECT block_id FROM account_blocks WHERE account_id='{A}' AND unblocked_at IS NULL")
+    before = snapshot(), protected()
+    assert 'APPLIED' in cli(*REVOKE_CMD, data=REVOKE)
+    cli(*ALLOW_CMD, data=ALLOW, code=4)
+    cli('allow-installation', A, Y, data=ALLOW, code=4)
+    assert before == (snapshot(), protected())
+    assert 'UNBLOCKED' in cli('unblock', A, block, data=UNBLOCK)
+    assert 'REVOKED' in cli('installation', A, X)
+    assert 'APPLIED' in cli(*ALLOW_CMD, data=ALLOW)
+    for command in ('revoke-installation', 'allow-installation'):
+        cli(command, GONE, X, data=REVOKE, code=4)
+    assert sql(f"SELECT block_account('{DUE}',gen_random_uuid(),'test','test',1)") == 'CREATED'
+    sql(f"""UPDATE account_blocks SET blocked_at=now()-interval '10 minutes',
+        scheduled_end_at=now()-interval '1 minute' WHERE account_id='{DUE}' AND unblocked_at IS NULL""")
+    before = snapshot()
+    assert 'EXPIRED_PENDING' in cli('revoke-installation', DUE, X, data=REVOKE)
+    cli('allow-installation', DUE, X, data=ALLOW, code=4)
+    assert snapshot() == before and sql(f"SELECT expire_account('{DUE}')") == 'EXPIRED'
+    assert 'REVOKED' in cli('installation', DUE, X)
+    print('Blocked, deleted and due accounts passed.', flush=True)
+
+
+def paused_command(args=REVOKE_CMD, marker=b'./account-admin.sh installation-history '):
+    proc = subprocess.Popen([*CLI, *args], env=ENV, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        # A blocking pipe read also needs a deadline if the preview fails.
+        with ThreadPoolExecutor(1) as reader:
+            try:
+                while True:
+                    line = reader.submit(proc.stdout.readline).result(timeout=60)
+                    assert line, 'Missing confirmation preview'
+                    if line.startswith(marker):
+                        break
+            except BaseException:
+                proc.kill()
+                proc.wait(timeout=10)
+                raise
+        return proc
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+        raise
+
+
+def finish(proc):
+    out, err = proc.communicate(REVOKE.encode(), timeout=70)
+    assert REASON.encode() not in out + err
+    assert (proc.returncode, out.split()[0]) in ((0, b'APPLIED'), (4, b'STALE'))
+    return proc.returncode
+
+
+def races():
+    # An idle preview must not retain an account or installation lock.
+    for case in ('aba', 'account', 'block', 'metadata', 'two'):
+        if case == 'block':
+            sql(f"SELECT block_account('{A}',gen_random_uuid(),'test','test')")
+        n = revision()
+        assert n % 2 == 0
+        processes = []
+        try:
+            processes.append(paused_command())
+            guard = "SET lock_timeout='2s'; SET statement_timeout='5s';"
+            if case == 'two':
+                processes.append(paused_command())
+                with ThreadPoolExecutor(2) as workers:
+                    assert sorted(workers.map(finish, processes)) == [0, 4]
+            else:
+                if case == 'aba':
+                    for action, rev in [('REVOKE', n), ('ALLOW', n+1)]:
+                        assert sql(guard + f"""SELECT outcome FROM installation_transition(
+                            '{A}','{X}','{action}',{rev},gen_random_uuid(),'test','test')""") == 'APPLIED'
+                elif case == 'account':
+                    assert sql(guard + f"SELECT block_account('{A}',gen_random_uuid(),'test','test')") == 'CREATED'
+                elif case == 'block':
+                    sql(guard + f"""UPDATE account_blocks SET reason='updated'
+                        WHERE account_id='{A}' AND unblocked_at IS NULL""")
+                else:
+                    sql(guard + f"""UPDATE installations SET last_seen_at=now(),app_version='4.7.2'
+                        WHERE account_id='{A}' AND installation_id='{X}'""")
+                assert finish(processes[0]) == (0 if case == 'metadata' else 4)
+        finally:
+            for proc in processes:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=10)
+        assert revision() == n + {'aba': 2, 'two': 1, 'metadata': 1}.get(case, 0)
+        if case in ('account', 'block'):
+            assert sql(f"""SELECT unblock_account('{A}',block_id,'test','test') FROM account_blocks
+                WHERE account_id='{A}' AND unblocked_at IS NULL""") == 'UNBLOCKED'
+        if case in ('metadata', 'two'):
+            assert 'APPLIED' in cli(*ALLOW_CMD, data=ALLOW)
+    print('ABA, account, block, metadata and concurrent confirmations passed.', flush=True)
+
+
+def attempt(function, data):
+    messages = io.StringIO()
+    stream = io.TextIOWrapper(io.BytesIO(data))
+    with patch.object(sys, 'stdin', stream), contextlib.redirect_stderr(messages), contextlib.redirect_stdout(messages):
+        try:
+            code = function()
+        except SystemExit as error:
+            code = error.code
+    output = messages.getvalue()
+    assert REASON not in output and REASON.encode().hex() not in output and 'Traceback' not in output
+    return code, output
+
+
+def uncertain():
+    # Only intercept the client transport. Run both SQL transactions against PostgreSQL.
+    main = runpy.run_path('account-admin.py')['main']
+    run = subprocess.run
+    for commit in (False, True):
+        writes = []
+        n = revision()
+
+        def transport(argv, **kwargs):
+            kwargs['env'] = ENV
+            if b'public.installation_transition(' not in kwargs['input'].split(b'$schema$;')[-1]:
+                return run(argv, **kwargs)
+            writes.append(1)
+            if not commit:
+                kwargs['input'] = kwargs['input'].replace(b'COMMIT;', b'SELECT 1/0;\nCOMMIT;')
+            result = run(argv, **kwargs)
+            assert commit and b'APPLIED' in result.stdout
+            raise subprocess.TimeoutExpired(argv, 35)
+
+        with patch.object(subprocess, 'run', side_effect=transport):
+            code, output = attempt(lambda: main(REVOKE_CMD), REVOKE.encode())
+        request = request_id(output)
+        assert code == 6 and writes == [1] and output.count('--request ' + request) == 2
+        assert revision() == n + int(commit)
+        if commit:
+            assert 'APPLIED' in cli(*ALLOW_CMD, data=ALLOW)
+            found = cli(HIST, A, X, '--request', request)
+            assert request in found and 'ALLOWED' in found and 'REVOKE' in found
+            assert f'revision = {n+2}\n' in found and f'revision = {n+1}\n' in found
+        else:
+            assert request not in cli(HIST, A, X, '--request', request, code=3)
+    print('Pre-commit error and lost response after real COMMIT passed.', flush=True)
+
+
+def broken_data():
+    sql("ALTER ROLE squares SET log_parameter_max_length_on_error=64", True)
+    before = protected(True)
+    cli(*REVOKE_CMD, data=REVOKE, code=6)
+    assert before == protected(True)
+    sql("ALTER ROLE squares RESET log_parameter_max_length_on_error", True)
+    # Destructive fixtures only in this temporary Compose database, after all normal tests.
+    sql(f"""UPDATE installations SET revoked_at=revoked_at+interval '1 microsecond'
+               WHERE account_id='{B}' AND installation_id='{OLD}';
+            ALTER TABLE installation_events DISABLE TRIGGER installation_events_immutable;
+            ALTER TABLE installation_events DROP CONSTRAINT installation_events_link;
+            DELETE FROM installation_events WHERE account_id='{A}' AND installation_id='{X}' AND revision=5;
+            ALTER TABLE installation_events DROP CONSTRAINT installation_events_order;
+            UPDATE installation_events SET previous_revision=1 WHERE account_id='{DUE}' AND revision=1;
+            ALTER TABLE installation_events ENABLE TRIGGER installation_events_immutable;""")
+    before = snapshot(), protected(True)
+    for account, device in [(B, OLD), (A, X), (DUE, X), (BAD, X)]:
+        out = cli(HIST, account, device, code=4)
+        if account != BAD:
+            assert 'db_role' in out
+        cli('revoke-installation', account, device, data=REVOKE, code=4)
+    assert before == (snapshot(), protected(True))
+    print('Logging guard and diagnostic reads of inconsistent data passed.', flush=True)
+
+
+def installation_protocol():
+    module = runpy.run_path('account-admin.py')
+    with patch.object(subprocess, 'run') as invoke:
+        for args in [('installations', A, '--after', 'broken'), ('installation', A),
+                     ('installation', A, X, '--request', P), ('installations', A, '--after', X, '--after', Y),
+                     (*REVOKE_CMD, '--reason', 'x'), ('allow-installation', A, X[:8]),
+                     (HIST, A, X, '--request', P, '--before', '2'), (HIST, A, X, '--request', 'x'),
+                     (HIST, A, X, '--before', '1', '--before', '2'),
+                     *((HIST, A, X, '--before', v) for v in ('0', '-1', '01', '1.0', '9223372036854775808', '9'*200))]:
+            assert attempt(lambda: module['main'](args), b'')[0] == 2
+        invoke.assert_not_called()
+    change = module['installation_change']
+
+    def submit(action='REVOKE', expected=0):
+        return change(A, X, action, expected, [])
+
+    for data, code in [(b'', 5), (b'a\n', 5), (b'a\nb\n', 5), (b'a\nb\nALLOW\n', 5),
+                       (b'a\nb\n REVOKE\n', 5), (b'\xff\n', 2), (b'a\nb\x00\n', 2),
+                       (b'a\n\x1b\n', 2), (b' \n', 2), (b'a\n \n', 2),
+                       ('\u2003SySTem:a\n'.encode(), 2), (b' MIGRATION:x\n', 2),
+                       ('a\nb\u202ec\n'.encode(), 2), (b'a'*101+b'\n', 2), (b'a\n'+b'x'*501+b'\n', 2)]:
+        with patch.object(subprocess, 'run') as invoke:
+            assert attempt(submit, data)[0] == code
+            invoke.assert_not_called()
+    stamp = '2026-01-01T12:00:00.123456+00:00'
+
+    def reply(outcome, applied=None, current=None, when=None):
+        return json.dumps(dict(outcome=outcome, applied_revision=applied, current_revision=current,
+                               current_revoked_at=when)).encode()
+
+    def simulate(payload, code, action='REVOKE', expected=0, data=None):
+        def inspect(argv, **kwargs):
+            for token in (REASON, REASON.encode().hex(), ACTOR, ACTOR.encode().hex()):
+                assert token not in ' '.join(argv) and all(token not in value for value in os.environ.values())
+            assert kwargs['stderr'] == subprocess.DEVNULL and kwargs['check']
+            assert kwargs['input'].count(b'FROM public.installation_transition(') == 1
+            if data is None:
+                assert REASON.encode().hex().encode() in kwargs['input']
+            if isinstance(payload, BaseException):
+                raise payload
+            return subprocess.CompletedProcess(argv, 0, stdout=payload)
+
+        with patch.object(subprocess, 'run', side_effect=inspect) as invoke:
+            actual, out = attempt(lambda: submit(action, expected),
+                                  data or f'{ACTOR}\n{REASON}\n{action}\n'.encode())
+        assert (actual, invoke.call_count) == (code, 1), (code, actual)
+        if code == 6:
+            assert out.count('--request ' + request_id(out)) == 2 and 'APPLIED' not in out
+        return out
+
+    simulate(reply('APPLIED', 1, 1, stamp), 0, data=('Ž'*100+'\n'+'ě'*500+'\nREVOKE\n').encode())
+    simulate(reply('APPLIED', 2, 2), 0, 'ALLOW', 1)
+    simulate(reply('UNCHANGED', None, 1, stamp), 0, expected=1)
+    simulate(reply('UNCHANGED', None, 0), 0, 'ALLOW')
+    simulate(reply('DUPLICATE', 1, 3, stamp), 0)
+    assert 'nyní neplatí' in simulate(reply('DUPLICATE', 1, 2), 4)
+    simulate(reply('DUPLICATE', 2, 3, stamp), 4, 'ALLOW', 1)
+    for result, code in [('CONFLICT', 4), ('INVALID', 2), ('MISSING', 3)]:
+        simulate(reply(result), code)
+    for result in ('STALE', 'DELETED', 'INCONSISTENT'):
+        simulate(reply(result, None, 2), 4)
+    simulate(reply('BLOCKED', None, 0), 4, 'ALLOW')
+    valid = reply('APPLIED', 1, 1, stamp)
+    for fault in [b'', b'{}', b'{', b'"STALE"', valid+valid, valid[:-1]+b',"outcome":"APPLIED"}',
+                  valid[:-1]+b',"extra":1}', reply('OTHER'), reply('BLOCKED', None, 0),
+                  reply('APPLIED', True, 1, stamp), reply('APPLIED', 1, True, stamp),
+                  reply('APPLIED', 1, 1), reply('APPLIED', 1, 1, 'bad'),
+                  reply('APPLIED', 1, 3, stamp), reply('APPLIED', 2, 2), reply('DUPLICATE', 1, 0),
+                  reply('UNCHANGED', None, 0), reply('CONFLICT', 1), reply('INVALID', None, 0),
+                  subprocess.TimeoutExpired('docker', 35), KeyboardInterrupt(),
+                  subprocess.CalledProcessError(1, 'docker', output=valid)]:
+        simulate(fault, 6)
+    print('Installation inputs, sensitive transport and result protocol passed.', flush=True)
+
+
+def request_lookup_checks():
+    """Exercise the packaged entry point, including its exception and exit-code handling."""
+    r, s, t = (str(uuid.uuid4()) for _ in range(3))
+    start = '2026-01-01T10:00:00+00:00'
+    end = '2026-01-01T11:00:00+00:00'
+    actor, reason = 'lookup-actor-marker', 'lookup-reason-marker'
+    account = dict(account_id=A, status='ACTIVE', player_id=P, handle='hra_42', display_name='Test',
+                   block_id=None, blocked_at=None, scheduled_end_at=None, state='NONE',
+                   version=['10', start, P, '11', None, None])
+    pair = dict(installation_id=X, platform='WINDOWS', app_version='4.7.1', core_version='4.7.1',
+                locale='cs', created_at=start, last_seen_at=end, revoked_at=None, revision=2,
+                action='ALLOW', occurred_at=end, origin='ADMIN', request_id=t, consistent=True)
+    old = dict(revision=1, previous_revision=None, action='REVOKE', occurred_at=start,
+               origin='ADMIN', actor=actor, reason=reason, db_role='squares')
+    wanted = dict(old, request_id=r)
+    foreign = dict(old, request_id=s)
+    current = dict(old, request_id=t, revision=2, previous_revision=1, action='ALLOW', occurred_at=end)
+    failures = []
+
+    def check(label, events, expected, request=r, consistent=True):
+        page = dict(account=account, pairs=[dict(pair, consistent=consistent)], events=events)
+        reply = subprocess.CompletedProcess([], 0, stdout=json.dumps(page).encode())
+        stdout, stderr = io.StringIO(), io.StringIO()
+        saved = sys.argv
+        sys.argv = ['account-admin.py', HIST, A, X]
+        if request:
+            sys.argv.extend(['--request', request])
+        try:
+            with patch.object(subprocess, 'run', return_value=reply) as invoke, \
+                    contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                try:
+                    runpy.run_path('account-admin.py', run_name='__main__')
+                except SystemExit as error:
+                    code = error.code
+                else:
+                    raise AssertionError('CLI did not exit')
+        finally:
+            sys.argv = saved
+        invoke.assert_called_once()
+        script = invoke.call_args.kwargs['input'].decode()
+        assert 'READ ONLY;' in script and 'FROM public.installation_events' in script
+        assert 'FOR UPDATE' not in script and 'FROM public.installation_transition(' not in script
+        assert not re.search(r'\b(INSERT|UPDATE|DELETE|CALL)\b', script, re.I)
+        if request:
+            assert f'\\bind {A} {X} 0 {request}\n' in script
+        out, err = stdout.getvalue(), stderr.getvalue()
+        ok = code == expected and all(token not in out + err for token in (s, 'Traceback', '"events":'))
+        if expected == 6:
+            ok &= bool(err.strip()) and 'dobíhat' not in err
+            ok &= all(token not in out + err for token in (actor, reason, r, 'db_role ='))
+        elif expected == 3:
+            ok &= 'dobíhat' in err and actor not in out + err and reason not in out + err
+        else:
+            ok &= actor not in err and reason not in err and out.count(reason) == len(events or [])
+            ok &= all(event['request_id'] in out for event in events or [])
+            ok &= 'ALLOWED' in out if consistent else 'INCONSISTENT' in err
+        if not ok:
+            failures.append((label, expected, code, s in out, actor in out, reason in out, bool(err)))
+
+    check('foreign', [foreign], 6)
+    check('mixed', [wanted, foreign], 6)
+    check('duplicate', [wanted, wanted], 6)
+    check('missing id', [old], 6)
+    for value in (None, False, 0, '', 'not-uuid', {}, []):
+        check('bad id ' + repr(value), [dict(old, request_id=value)], 6)
+    for value in (False, 0, '', 'text', {}, wanted, 1):
+        check('bad events ' + type(value).__name__, value, 6)
+    for value in (None, False, 0, 'text', []):
+        check('bad item ' + repr(value), [value], 6)
+    check('current', [current], 0, t)
+    check('historical', [wanted], 0)
+    check('null', None, 3)
+    check('empty', [], 3)
+    check('inconsistent', [wanted], 4, consistent=False)
+    check('inconsistent empty', None, 4, consistent=False)
+    check('ordinary history', [current, wanted], 0, request=None)
+    assert not failures, ('case, expected, actual, foreign UUID, actor, reason, stderr', failures)
+    print('Request lookup validation and ordinary history passed.', flush=True)
 
 
 if __name__ == '__main__':
@@ -309,11 +742,14 @@ if __name__ == '__main__':
             with tarfile.open(ROOT / 'target/squares-dev01-4.7.1.tar.gz') as package:
                 for name in ('account-admin.py', 'account-admin.sh'):
                     entry = package.getmember(name)
-                    assert entry.isfile()
+                    assert entry.isfile() and entry.mode == (0o700 if name.endswith('.sh') else 0o600)
+                    assert package.extractfile(entry).read() == (SOURCE / name).read_bytes()
                     Path(name).write_bytes(package.extractfile(entry).read())
                     Path(name).chmod(entry.mode)
             transport_checks()
             transition_checks()
+            installation_protocol()
+            request_lookup_checks()
             setup()
             operator_checks()
             check()
