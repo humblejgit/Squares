@@ -331,11 +331,11 @@ do čistého izolovaného PostgreSQL jako squares a identity_app. Záloha musí
 pocházet z důvěryhodného zdroje. Kontrolní součet sám původ nedokazuje.
 Čistá obnova nepotřebuje předinstalovat rozšíření. pg_restore ho vytvoří
 pod rolí squares včetně komentáře. Ponechte oddělená práva CONNECT.
-Test přijme přesnou úspěšnou historii od V1 po V3, V4, V5 nebo V6 včetně názvů
+Test přijme přesnou úspěšnou historii od V1 po V3, V4, V5, V6 nebo V7 včetně názvů
 a kontrolních součtů. Obnova ze souboru i ze stdin zachovává původní verzi
 bez spuštění Flyway. Před upgradem ověřte samostatnou zálohu obou databází
 pomocí restore-test.sh v izolovaném kontejneru. Upgrade vyzkoušejte zvlášť
-na obnovené kopii. Kompatibilita starého serveru s V6 není zaručena.
+na obnovené kopii. Zapisující server 4.7.0 nesmí běžet nad V6 ani V7.
 
 V6 přidává prázdnou evidenci unscored_game_submissions. Test kontroluje
 strukturu, vlastnictví hráče a nepřítomnost stejné dvojice hry a hráče v obou
@@ -346,14 +346,14 @@ Záloha s --no-acl neobsahuje REVOKE funkcí. Před obnovou čisté databáze
 squares nastavte výchozí oprávnění vlastníka podle příkladu nouzové obnovy níže.
 Bez tohoto kroku by nově vytvořené funkce mohly být spustitelné pro PUBLIC.
 Nastavení platí i pro další funkce vytvořené rolí squares v této databázi.
-Skript je nastavuje před pg_restore. U V5 a V6 ověří podpisy, vlastníka, režim
+Skript je nastavuje před pg_restore. U V5 až V7 ověří podpisy, vlastníka, režim
 SECURITY INVOKER, efektivní EXECUTE a nepřítomnost cizích grantů a oba indexy.
 V transakci s rollbackem provede blokaci, ruční ukončení a expiraci. Po blokaci
 a ručním ukončení ověří také stav účtu a čas změny, identifikátory, původce,
 důvody, plán na 86 400 sekund, hranice účinnosti a zachování staršího záznamu.
 Při chybě nastavení nepřipojujte aplikaci. Starší zálohy se při testu nepovyšují.
 
-U V4 až V6 skript prověří hranici evidence, rozšíření, klíče, povinné sloupce obou
+U V4 až V7 skript prověří hranici evidence, rozšíření, klíče, povinné sloupce obou
 nových tabulek, generovaný rozsah, omezení a index. V PostgreSQL 18 vyžaduje
 u omezení současně vynucování (`conenforced`) a dokončenou validaci
 (`convalidated`). Samotné `attnotnull` může označovat i dosud nevalidované
@@ -381,6 +381,93 @@ a konfigurací. Ověřte V3, identity, data a přístup před přepnutím. Zápi
 po bodu zálohy budou chybět. Před přepnutím vyčíslete rozdíl a dohodněte
 jejich případnou řízenou obnovu. Nepoužívejte repair, mazání historie Flyway
 ani automatické odstraňování objektů.
+
+### V7 a budoucí správa instalací
+
+Migrace V7 uchovává `installations.revoked_at` pro server a přidává
+`public.installation_events`. Aktivní registrace bez události má revizi 0.
+Původní odvolání má revizi 1, původ LEGACY, přesný původní čas a neznámého
+aktéra i důvod (NULL). UUID této výchozí události označuje import. Nové
+události ADMIN se řadí výhradně podle revize dvojice, i při shodě času.
+Liché revize znamenají REVOKE, sudé ALLOW. Složený cizí klíč váže každé
+povolení na bezprostředně předchozí odvolání téže dvojice. Změny metadat
+registrace nemění revizi.
+
+Seznam a detail čtěte v jednom snímku. Pro detail přidejte do WHERE také
+`i.installation_id = $2`. Při neshodě poslední události se stavem zastavte
+zásah. Příklad čtení pro budoucí nástroj s vázanými parametry:
+
+```sql
+SELECT i.installation_id, i.platform, i.app_version, i.last_seen_at, i.revoked_at,
+       coalesce(e.revision,0) AS revision, e.request_id, e.action, e.occurred_at
+FROM public.installations i
+LEFT JOIN LATERAL (
+    SELECT revision, request_id, action, occurred_at FROM public.installation_events
+    WHERE account_id=i.account_id AND installation_id=i.installation_id
+    ORDER BY revision DESC LIMIT 1
+) e ON true
+WHERE i.account_id=$1 ORDER BY i.installation_id;
+
+SELECT revision, previous_revision, request_id, action, occurred_at, origin, actor, reason, db_role
+FROM public.installation_events
+WHERE account_id=$1 AND installation_id=$2 ORDER BY revision DESC;
+```
+
+Potvrzení člověkem proběhne **mimo transakci**. Jedna potvrzená operace
+v jedné krátké transakci READ COMMITTED volá
+`public.installation_transition(p_account uuid, p_installation uuid, p_action text, p_expected bigint, p_request uuid, p_actor text, p_reason text)`.
+Očekávaná revize je povinná včetně nuly. Akce je přesně REVOKE nebo ALLOW.
+UUID požadavku je globální. Aktér (1–100 znaků, bez rezervovaných prefixů
+system: a migration:) je deklarace operátora, db_role je efektivní DB role.
+Důvod má 1–500 znaků. Nevkládejte tajné údaje. Odmítněte prázdné a čistě
+bílé řetězce, řídicí a formátovací znaky i oddělovače řádků a odstavců.
+Použijte parametrizované dotazy, nezapisujte důvody, parametry ani celé
+požadavky do logů. Vlastní diagnostika CLI nesmí vypisovat syrové chyby DB.
+
+Funkce zamkne účet, poté existující instalaci FOR UPDATE a transakčně
+serializuje ID požadavku i napříč účty. Čas poskytne clock_timestamp()
+po čekání. Souběžná první registrace používá společný zámek účtu a primární
+klíč. Správa chybějící dvojici nezakládá. Výsledek platí až po COMMIT.
+Při nejasném výsledku opakujte stejný příkaz se stejnými hodnotami všech
+sedmi parametrů. Evidují se jen provedené přechody.
+
+Výstup je jeden řádek `(outcome text, applied_revision bigint, current_revision bigint, current_revoked_at timestamptz)`.
+Poslední dvě hodnoty popisují stav při rozhodnutí, nikoli při případném dřívějším
+provedení. U INVALID, MISSING a CONFLICT není stav k dispozici.
+
+| outcome | Postup |
+|---|---|
+| APPLIED | Uložena nová revize i stav. Zkontrolujte potvrzení transakce. |
+| DUPLICATE | Původní úspěch v applied_revision, bez další změny. Porovnejte s aktuální revizí, která již může být jiná. |
+| STALE | Znovu načtěte detail a vyžádejte nové potvrzení, i když se stav mezitím vrátil. |
+| UNCHANGED | Při správné revizi už platí požadovaný stav. Žádná nová událost. |
+| MISSING | Ověřte seznam a obě ID. Nehlaste úspěch. |
+| INVALID | Opravte vstupy. |
+| CONFLICT | UUID patří jinému obsahu nebo importu. Zastavte, prověřte původ a znovu načtěte detail. |
+| INCONSISTENT | Zastavte a prověřte historii a stav, bez automatické opravy. |
+| BLOCKED, DELETED | Žádná nová změna instalace. Neobnovujte účet. Ověřte stav účtu před novou volbou. |
+
+Přesná duplicita potvrzuje dřívější úspěch i po změně stavu účtu, sama nic
+nezapisuje. V7 neprovádí expiraci účtu. Povolení zásahů u neaktivních účtů
+zůstává otevřené. Odvolání nemá vlastní expiraci, neurčuje historické
+bodování a nerozlišuje fyzické kopie stejného ID. CLI a výslovné ověření
+původní dvojice na desktopu dosud nejsou součástí tohoto kroku.
+
+Trigger chrání historii před UPDATE, DELETE a TRUNCATE. Funkce jsou
+SECURITY INVOKER s omezeným search_path a bez EXECUTE pro PUBLIC.
+Vlastník může přímo měnit stav, vložit řádek, změnit funkce nebo vypnout
+ochrany. Nejde o nezměnitelný externí audit. Přímé zápisy nejsou podporovanou
+správou. Záloha obsahuje citlivé auditní údaje.
+
+Kontrola V7 navíc ověřuje řetězec revizí a přesný čas otevřeného odvolání,
+ochrany, práva a skutečné přechody s rollbackem. Konzistence snímku
+nezaručuje aktuálnost. Před obnovením zápisů ověřte proti nezávislému
+zdroji všechna pozdější rozhodnutí. Starší záloha sama nedokáže
+rekonstruovat chybějící odvolání ani povolení. Při nejistotě zápisy
+neotevírejte. Shoda identit obou DB zůstává samostatnou kontrolou RESTORE-01.
+Před používáním zákazů je nutná řízená aktualizace zapisujících klientů,
+protože 4.7.0 může po 403 vyřadit výsledek do DEAD. Laboratorní ověření
+samo o sobě nepovoluje provozní aktivaci.
 
 ## Aktualizace z 4.7.0
 
@@ -458,7 +545,7 @@ manifestu a konfigurace. Neznámou nebo neúplnou variantu odmítnout.
   kontrolu vlastníka admin, režimů 0700 a 0600, LF, neprázdnosti, běžných souborů
   bez symlinků a shody s důvěryhodným manifestem. Ověřte také TRAEFIK_TRUSTED_IP.
   Zachovejte samostatné seznamy pro 16, 20 a 22 souborů. Pro databáze ověřte
-  verze V3 až V6 včetně příslušných funkcí, práv a skutečných přechodů po obnově
+  verze V3 až V7 včetně příslušných funkcí, práv a skutečných přechodů po obnově
   bez ACL. Záloha nesmí být zdrojem spouštěného administrátorského kódu.
 - Pouze u nové varianty může být po schválení identity_admin volitelný. Je-li přítomen,
   vždy ověřte běžný soubor bez symlinků, neprázdnost, očekávaného vlastníka a 0444.

@@ -426,6 +426,233 @@ class AccountBlocksMigrationTest {
 
     private record Owner(UUID account, UUID player, UUID device) {}
 
+    private static final String TRANSITION = "SELECT * FROM installation_transition(?,?,?,?,?,?,?)";
+
+    private String transition(JdbcTemplate db, Owner o, String action, long expected, UUID request) {
+        return db.queryForObject("SELECT outcome FROM installation_transition(?,?,?,?,?,'operator','test')",
+                String.class, o.account, o.device, action, expected, request);
+    }
+
+    private void state(JdbcTemplate db, Owner o, int revision) {
+        assertEquals(revision, db.queryForObject("""
+                SELECT count(*) FROM installation_events WHERE account_id=? AND installation_id=?
+                """, Integer.class, o.account, o.device));
+        assertEquals(true, db.queryForObject("""
+                SELECT i.revoked_at IS NOT DISTINCT FROM
+                    (SELECT occurred_at FROM installation_events e WHERE e.account_id=i.account_id
+                     AND e.installation_id=i.installation_id AND revision=? AND action='REVOKE')
+                FROM installations i WHERE account_id=? AND installation_id=?
+                """, Boolean.class, revision, o.account, o.device));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 3, 6})
+    void v7Upgrade(int from) {
+        var db = database("upgrade7_" + from);
+        if (from == 0) {
+            assertEquals(7, flyway(db, "7").migrate().migrationsExecuted);
+            assertEquals(0, db.queryForObject("SELECT count(*) FROM installation_events", Integer.class));
+        } else {
+            flyway(db, Integer.toString(from)).migrate();
+            Owner a = owner(db, "first");
+            Owner b = owner(db, "second");
+            ordinary(db, UUID.randomUUID(), a, b, "PEER_CONFIRMED");
+            UUID game = UUID.randomUUID();
+            if (from == 6) receipt(db, game, a);
+            db.update("""
+                    INSERT INTO installations SELECT ?,installation_id,platform,app_version,core_version,
+                    locale,created_at,last_seen_at,NULL FROM installations WHERE account_id=?
+                    """, b.account, a.account);
+            db.update("UPDATE installations SET revoked_at='2025-01-02 03:04:05.123456Z' WHERE account_id=?", a.account);
+            var before = snapshot(db);
+            assertEquals(7 - from, flyway(db, "7").migrate().migrationsExecuted);
+            assertEquals(before, snapshot(db));
+            if (from == 6) checkReceipt(db, game, a);
+            flyway(db, "7").validate();
+            assertEquals(0, flyway(db, "7").migrate().migrationsExecuted);
+            state(db, a, 1);
+            state(db, new Owner(b.account, b.player, a.device), 0);
+            assertEquals(1, db.queryForObject("""
+                    SELECT count(*) FROM installation_events WHERE origin='LEGACY' AND actor IS NULL
+                    AND reason IS NULL AND occurred_at='2025-01-02 03:04:05.123456Z' AND action='REVOKE'
+                    """, Integer.class));
+            assertEquals("APPLIED", transition(db, a, "ALLOW", 1, UUID.randomUUID()));
+            state(db, a, 2);
+        }
+        flyway(db, "7").validate();
+        assertEquals(0, flyway(db, "7").migrate().migrationsExecuted);
+        assertEquals("V7__installation_events.sql:-171586797", db.queryForObject(
+                "SELECT script||':'||checksum FROM flyway_schema_history WHERE version='7' AND success", String.class));
+        assertEquals(3, db.queryForObject("""
+                SELECT count(*) FROM pg_proc WHERE pronamespace='public'::regnamespace
+                AND proname IN ('installation_transition','installation_audit_text','protect_installation_events')
+                AND proowner='squares'::regrole AND NOT prosecdef
+                AND has_function_privilege('squares',oid,'EXECUTE')
+                AND NOT has_function_privilege('identity_app',oid,'EXECUTE')
+                AND NOT EXISTS (SELECT FROM aclexplode(coalesce(proacl,acldefault('f',proowner))) acl
+                                WHERE acl.grantee<>proowner)
+                """, Integer.class));
+    }
+
+    @Test
+    void v7AuditAndReplay() {
+        var db = database("audit7");
+        flyway(db, "7").migrate();
+        Owner a = owner(db, null);
+        Owner b = owner(db, null);
+        Owner y = new Owner(a.account, a.player, UUID.randomUUID());
+        assertEquals("MISSING", transition(db, y, "REVOKE", 0, UUID.randomUUID()));
+        db.update("INSERT INTO installations VALUES (?,?,'WINDOWS','1','1','cs',now(),now(),NULL)", a.account, y.device);
+        db.update("INSERT INTO installations VALUES (?,?,'WINDOWS','1','1','cs',now(),now(),NULL)", b.account, a.device);
+        var bx = new Owner(b.account, b.player, a.device);
+        UUID first = UUID.randomUUID();
+        for (int rev = 0; rev < 4; rev++) {
+            boolean active = rev % 2 == 0;
+            assertEquals("UNCHANGED", transition(db, a, active ? "ALLOW" : "REVOKE", rev, UUID.randomUUID()));
+            if (rev >= 2) {
+                assertEquals("STALE", transition(db, a, active ? "REVOKE" : "ALLOW", rev - 2, UUID.randomUUID()));
+            }
+            assertEquals("APPLIED", transition(db, a, active ? "REVOKE" : "ALLOW", rev,
+                    rev == 0 ? first : UUID.randomUUID()));
+            state(db, a, rev + 1);
+        }
+        var replay = db.queryForMap(TRANSITION, a.account, a.device, "REVOKE", 0, first, "operator", "test");
+        assertEquals("DUPLICATE", replay.get("outcome"));
+        assertEquals(1L, replay.get("applied_revision"));
+        assertEquals(4L, replay.get("current_revision"));
+        assertNull(replay.get("current_revoked_at"));
+        for (Owner other : List.of(y, bx)) {
+            assertEquals("CONFLICT", transition(db, other, "REVOKE", 0, first));
+            state(db, other, 0);
+        }
+        Object[] original = {a.account, a.device, "REVOKE", 0L, first, "operator", "test"};
+        Object[] alternatives = {b.account, y.device, "ALLOW", 4L, first, "other", "different"};
+        for (int i = 0; i < original.length; i++) {
+            Object[] args = original.clone();
+            args[i] = null;
+            assertEquals("INVALID", db.queryForMap(TRANSITION, args).get("outcome"));
+            if (i != 4) {
+                args[i] = alternatives[i];
+                assertEquals("CONFLICT", db.queryForMap(TRANSITION, args).get("outcome"));
+            }
+        }
+        for (String invalid : List.of("", " ", "\u00a0\u2003", "a\tb", "a\u202eb", "x".repeat(501))) {
+            for (int index : List.of(5, 6)) {
+                Object[] args = original.clone();
+                args[index] = invalid;
+                assertEquals("INVALID", db.queryForMap(TRANSITION, args).get("outcome"));
+            }
+        }
+        for (String actor : List.of(" System:fake", "MIGRATION:7", "x".repeat(101))) {
+            assertEquals("INVALID", db.queryForMap(TRANSITION, a.account, a.device, "REVOKE", 4,
+                    UUID.randomUUID(), actor, "test").get("outcome"));
+        }
+        assertEquals("INVALID", transition(db, a, "BAD", 4, UUID.randomUUID()));
+        assertEquals("INVALID", transition(db, a, "REVOKE", -1, UUID.randomUUID()));
+        state(db, a, 4);
+        assertEquals(4, db.queryForObject("""
+                SELECT count(*) FROM installation_events WHERE origin='ADMIN' AND actor='operator'
+                AND reason='test' AND db_role='squares' AND occurred_at<=clock_timestamp()
+                """, Integer.class));
+        for (String sql : List.of("DELETE FROM installation_events", "UPDATE installation_events SET actor='x'",
+                "TRUNCATE installation_events")) {
+            assertThrows(DataAccessException.class, () -> db.execute(sql));
+        }
+        db.update("UPDATE installations SET revoked_at=now() WHERE installation_id=?", a.device);
+        assertEquals("INCONSISTENT", transition(db, a, "REVOKE", 4, UUID.randomUUID()));
+        assertEquals(4, db.queryForObject("SELECT count(*) FROM installation_events", Integer.class));
+    }
+
+    @Test
+    void v7RollbackAndAuditFailure() throws Exception {
+        var db = database("rollback7");
+        flyway(db, "7").migrate();
+        Owner a = owner(db, null);
+        UUID request = UUID.randomUUID();
+        try (Connection first = db.getDataSource().getConnection()) {
+            first.setAutoCommit(false);
+            try {
+                assertEquals("APPLIED", command(first, a, request));
+                state(db, a, 0);
+            } finally {
+                first.rollback();
+            }
+        }
+        state(db, a, 0);
+        db.execute("ALTER TABLE installation_events ADD CONSTRAINT force_failure CHECK(false)");
+        var failure = assertThrows(DataAccessException.class, () -> transition(db, a, "REVOKE", 0, request));
+        assertEquals("23514", assertInstanceOf(SQLException.class, failure.getRootCause()).getSQLState());
+        state(db, a, 0);
+        db.execute("ALTER TABLE installation_events DROP CONSTRAINT force_failure");
+        assertEquals("APPLIED", transition(db, a, "REVOKE", 0, request));
+        state(db, a, 1);
+    }
+
+    private String command(Connection c, Owner a, UUID request) throws SQLException {
+        try (var stmt = c.prepareStatement("""
+                SELECT outcome FROM installation_transition(?,?,'REVOKE',0,?,'operator','test')
+                """)) {
+            stmt.setQueryTimeout(25);
+            stmt.setObject(1, a.account);
+            stmt.setObject(2, a.device);
+            stmt.setObject(3, request);
+            try (var rows = stmt.executeQuery()) {
+                assertTrue(rows.next());
+                return rows.getString(1);
+            }
+        }
+    }
+
+    private int pid(Connection connection) throws SQLException {
+        try (var stmt = connection.createStatement(); var rs = stmt.executeQuery("SELECT pg_backend_pid()")) {
+            assertTrue(rs.next());
+            return rs.getInt(1);
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "same,true,DUPLICATE", "stale,true,STALE", "other,true,CONFLICT",
+            "same,false,APPLIED", "stale,false,APPLIED", "other,false,APPLIED"})
+    void v7ConcurrentCommands(String mode, boolean commit, String expected) throws Exception {
+        var db = database("race7_" + mode + commit);
+        flyway(db, "7").migrate();
+        Owner a = owner(db, null);
+        Owner next = mode.equals("other") ? owner(db, null) : a;
+        UUID request = UUID.randomUUID();
+        UUID secondId = mode.equals("stale") ? UUID.randomUUID() : request;
+        var worker = Executors.newSingleThreadExecutor();
+        try (Connection first = db.getDataSource().getConnection();
+             Connection second = db.getDataSource().getConnection()) {
+            first.setAutoCommit(false);
+            int one = pid(first);
+            int two = pid(second);
+            assertNotEquals(one, two);
+            try {
+                assertEquals("APPLIED", command(first, a, request));
+                var pending = worker.submit(() -> command(second, next, secondId));
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (!db.queryForObject("SELECT ?=ANY(pg_blocking_pids(?))", Boolean.class, one, two)) {
+                    if (pending.isDone()) fail("Command did not wait: " + pending.get());
+                    assertTrue(System.nanoTime() < deadline, "Expected lock wait");
+                }
+                if (commit) first.commit();
+                else first.rollback();
+                assertEquals(expected, pending.get(10, TimeUnit.SECONDS));
+                state(db, a, commit || a == next ? 1 : 0);
+                if (a != next) state(db, next, commit ? 0 : 1);
+                assertEquals(1, db.queryForObject("SELECT count(*) FROM installation_events", Integer.class));
+                assertEquals(commit ? request : secondId,
+                        db.queryForObject("SELECT request_id FROM installation_events", UUID.class));
+            } finally {
+                first.rollback();
+            }
+        } finally {
+            worker.shutdownNow();
+            assertTrue(worker.awaitTermination(30, TimeUnit.SECONDS));
+        }
+    }
+
     private Owner owner(JdbcTemplate db, String handle) {
         Owner o = new Owner(account(db, "ACTIVE"), UUID.randomUUID(), UUID.randomUUID());
         db.update("INSERT INTO player_identities VALUES (?,?,now(),now())", o.player, o.account);

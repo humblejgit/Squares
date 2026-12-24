@@ -757,6 +757,67 @@ class CasualScoringIntegrationTest {
         }
     }
 
+    private void installation(String action, int revision, String outcome) {
+        assertEquals(outcome, jdbc.queryForObject("""
+                SELECT outcome FROM installation_transition(?,?,?,?,gen_random_uuid(),'test','test')
+                """, String.class, account(a), a.installation, action, revision));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"BLOCKED", "DELETED"})
+    void v7AccountPolicy(String status) throws Exception {
+        players(true);
+        UUID id = account(a);
+        installation("REVOKE", 0, "APPLIED");
+        UUID block = UUID.randomUUID();
+        if (status.equals("BLOCKED")) {
+            assertEquals("CREATED", jdbc.queryForObject("SELECT block_account(?,?,'test','test')",
+                    String.class, id, block));
+        } else {
+            jdbc.update("UPDATE accounts SET status='DELETED' WHERE account_id=?", id);
+        }
+        installation("ALLOW", 1, status);
+        installation("REVOKE", 1, status);
+        Game game = new Game("LOCAL", 8, 4);
+        game.request(a, game.body(a)).andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value(status.equals("BLOCKED") ? "account-blocked" : "account-deleted"));
+        assertEquals(1, jdbc.queryForObject("""
+                SELECT count(*) FROM installation_events e JOIN installations i USING(account_id,installation_id)
+                JOIN accounts USING(account_id) WHERE account_id=? AND status=? AND revoked_at=e.occurred_at
+                """, Integer.class, id, status));
+        if (status.equals("BLOCKED")) {
+            assertEquals("UNBLOCKED", jdbc.queryForObject("SELECT unblock_account(?,?,'test','test')",
+                    String.class, id, block));
+            game.request(a, game.body(a)).andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.code").value("installation-revoked"));
+        }
+        counts(game, 0, 0);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void v7ReleasedGameUsesHistoricalAccountBlock(boolean blocked) throws Exception {
+        players(true);
+        installation("REVOKE", 0, "APPLIED");
+        Instant finish = jdbc.queryForObject("SELECT clock_timestamp()", java.sql.Timestamp.class).toInstant();
+        Game game = new Game("LOCAL", 8, 4);
+        var body = game.body(a).put("startedAt", finish.minusSeconds(130).toString())
+                .put("finishedAt", finish.toString());
+        error(game.request(a, body), 403);
+        if (blocked) {
+            jdbc.update("""
+                    INSERT INTO account_blocks(block_id,account_id,blocked_at,unblocked_at,reason,blocked_by,
+                                               unblocked_by,unblock_reason,origin)
+                    VALUES (gen_random_uuid(),?,?,clock_timestamp(),'test','test','test','test','ADMIN')
+                    """, account(a), java.sql.Timestamp.from(finish.minusSeconds(1)));
+        }
+        installation("ALLOW", 1, "APPLIED");
+        var ack = response(game.request(a, body), game, 201, !blocked, "ACCEPTED", "UNVERIFIED");
+        assertEquals(ack, response(game.request(a, body), game, 200, !blocked, "ACCEPTED", "UNVERIFIED"));
+        counts(game, blocked ? 0 : 1, blocked ? 1 : 0);
+        standings(blocked ? null : WIN, null);
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void revokedReplayPreservesReceiptAndOriginalInstallation(boolean unscored) throws Exception {
@@ -765,7 +826,7 @@ class CasualScoringIntegrationTest {
         Game game = new Game("LOCAL", 8, 4);
         var original = response(game.request(a, game.body(a)), game, 201, !unscored, "ACCEPTED", "UNVERIFIED");
         var before = allRows(game);
-        jdbc.update("UPDATE installations SET revoked_at=now() WHERE installation_id=?", a.installation);
+        installation("REVOKE", 0, "APPLIED");
         var changed = game.body(a);
         ((ObjectNode) changed.path("players").get(0)).put("displayNameSnapshot", "Changed");
         for (var body : List.of(game.body(a), changed)) {
@@ -788,7 +849,7 @@ class CasualScoringIntegrationTest {
         Game game = new Game("NETWORK", 8, 4);
         var pending = response(game.request(b, game.body(b)), game, 201, true, "PENDING_PEER", "UNVERIFIED");
         var before = allRows(game);
-        jdbc.update("UPDATE installations SET revoked_at=now() WHERE installation_id=?", a.installation);
+        installation("REVOKE", 0, "APPLIED");
         for (var body : List.of(game.body(a), new Game("NETWORK", 7, 5).body(a))) {
             var denied = game.request(a, body);
             error(denied, 403);

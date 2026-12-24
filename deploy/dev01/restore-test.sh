@@ -73,6 +73,7 @@ DECLARE
     v4 constant text[] := array_append(v3, '4:V4__create_account_blocks.sql:1251638628');
     v5 constant text[] := array_append(v4, '5:V5__account_block_transitions.sql:1430792551');
     v6 constant text[] := array_append(v5, '6:V6__create_unscored_game_submissions.sql:1064014483');
+    v7 constant text[] := array_append(v6, '7:V7__installation_events.sql:-171586797');
     test_game uuid := gen_random_uuid();
     test_player uuid;
     test_device uuid;
@@ -81,10 +82,15 @@ BEGIN
         version || ':' || script || ':' || checksum END ORDER BY installed_rank)
     INTO history FROM flyway_schema_history;
 
-    IF history IS NULL OR history NOT IN (v3,v4,v5,v6) THEN
+    IF history IS NULL OR history NOT IN (v3,v4,v5,v6,v7) THEN
         RAISE EXCEPTION 'Unexpected Flyway history';
     END IF;
-    IF history <> v6 AND to_regclass('public.unscored_game_submissions') IS NOT NULL THEN
+    IF history <> v7 AND (to_regclass('public.installation_events') IS NOT NULL
+       OR EXISTS (SELECT FROM pg_proc WHERE pronamespace='public'::regnamespace
+          AND proname IN ('installation_transition','installation_audit_text','protect_installation_events'))) THEN
+        RAISE EXCEPTION 'Unexpected V7 objects';
+    END IF;
+    IF history NOT IN (v6,v7) AND to_regclass('public.unscored_game_submissions') IS NOT NULL THEN
         RAISE EXCEPTION 'Unexpected V6 table';
     END IF;
     IF history IN (v3,v4) AND (to_regclass('public.account_blocks_due') IS NOT NULL
@@ -109,7 +115,7 @@ BEGIN
             RAISE EXCEPTION 'Unexpected V4 objects in V3';
         END IF;
         RAISE NOTICE 'Validated historical V3 without upgrade';
-    ELSIF history IN (v4,v5,v6) THEN
+    ELSIF history IN (v4,v5,v6,v7) THEN
         PERFORM block_id, account_id, blocked_at, scheduled_end_at, unblocked_at,
                 reason, blocked_by, unblocked_by, unblock_reason, origin, effective_period
         FROM account_blocks LIMIT 0;
@@ -242,7 +248,7 @@ BEGIN
             RAISE EXCEPTION 'V4 invalid manual period';
         END IF;
         RAISE NOTICE 'Validated V4 account block history';
-        IF history IN (v5,v6) THEN
+        IF history IN (v5,v6,v7) THEN
             FOREACH signature IN ARRAY ARRAY[
                 'public.account_block_transition(text,uuid,uuid,text,text,bigint)',
                 'public.block_account(uuid,uuid,text,text,bigint)',
@@ -323,7 +329,7 @@ BEGIN
             RAISE NOTICE 'Validated V5 transitions and privileges';
         END IF;
     END IF;
-    IF history = v6 THEN
+    IF history IN (v6,v7) THEN
         IF to_regclass('public.unscored_game_submissions') IS NULL THEN
             RAISE EXCEPTION 'Missing V6 table';
         END IF;
@@ -411,6 +417,108 @@ BEGIN
             RAISE EXCEPTION 'V6 receipt affected games or scores';
         END IF;
         RAISE NOTICE 'Validated V6 unscored submissions';
+    END IF;
+    IF history = v7 THEN
+        IF to_regclass('public.installation_events') IS NULL THEN
+            RAISE EXCEPTION 'Missing V7 table';
+        END IF;
+        FOR probe IN SELECT * FROM (VALUES
+            ('public.installation_transition(uuid,uuid,text,bigint,uuid,text,text)','record'),
+            ('public.installation_audit_text(text,integer)','boolean'),
+            ('public.protect_installation_events()','trigger')
+        ) AS signatures(name, result) LOOP
+            fn := to_regprocedure(probe.name);
+            IF fn IS NULL OR NOT EXISTS (
+                SELECT FROM pg_proc p WHERE p.oid=fn AND p.proowner='squares'::regrole AND NOT p.prosecdef
+                  AND p.prorettype=probe.result::regtype
+                  AND 'search_path=pg_catalog, pg_temp'=ANY(p.proconfig)
+                  AND has_function_privilege('squares',p.oid,'EXECUTE')
+                  AND NOT has_function_privilege('identity_app',p.oid,'EXECUTE')
+                  AND NOT EXISTS (SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+                                  WHERE a.grantee<>p.proowner)) THEN
+                RAISE EXCEPTION 'Invalid V7 function or permissions';
+            END IF;
+        END LOOP;
+        IF NOT EXISTS (SELECT FROM pg_class c WHERE c.oid='installation_events'::regclass
+                AND c.relowner='squares'::regrole AND c.relkind='r'
+                AND NOT EXISTS (SELECT FROM aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a
+                                WHERE a.grantee<>c.relowner))
+            OR (SELECT count(*) FROM pg_attribute WHERE attrelid='installation_events'::regclass
+                AND NOT attisdropped AND attnotnull AND attname IN
+                ('request_id','account_id','installation_id','revision','action','occurred_at','origin','db_role'))<>8
+            OR (SELECT count(*) FROM pg_constraint k LEFT JOIN pg_index i ON i.indexrelid=k.conindid
+                WHERE k.conrelid='installation_events'::regclass AND k.convalidated AND k.conenforced AND
+                ((k.contype IN ('p','u','f') AND i.indisvalid AND i.indisready AND pg_get_constraintdef(k.oid) IN
+                    ('PRIMARY KEY (request_id)','UNIQUE (account_id, installation_id, revision)',
+                     'FOREIGN KEY (account_id, installation_id) REFERENCES installations(account_id, installation_id)',
+                     'FOREIGN KEY (account_id, installation_id, previous_revision) REFERENCES installation_events(account_id, installation_id, revision)'))
+                 OR (k.contype='c' AND k.conname IN ('installation_events_order','installation_events_audit'))))<>6
+            OR NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='installation_events'::regclass
+                AND tgname='installation_events_immutable' AND tgenabled IN ('O','A') AND tgtype=58
+                AND tgfoid='protect_installation_events()'::regprocedure) THEN
+            RAISE EXCEPTION 'Incomplete V7 protections';
+        END IF;
+
+        IF EXISTS (SELECT FROM (
+                SELECT e.*, row_number() OVER (PARTITION BY account_id,installation_id ORDER BY revision) AS seq
+                FROM installation_events e
+            ) h LEFT JOIN installations i USING(account_id,installation_id)
+            WHERE i.account_id IS NULL OR revision<>seq
+               OR previous_revision IS DISTINCT FROM nullif(seq-1,0)
+               OR action<>CASE WHEN seq%2=1 THEN 'REVOKE' ELSE 'ALLOW' END
+               OR NOT ((origin='LEGACY' AND seq=1 AND actor IS NULL AND reason IS NULL)
+                   OR (origin='ADMIN' AND isfinite(occurred_at)
+                       AND installation_audit_text(actor,100) AND installation_audit_text(reason,500)))) THEN
+            RAISE EXCEPTION 'Invalid V7 event chain';
+        END IF;
+        IF EXISTS (SELECT FROM installations i LEFT JOIN LATERAL (
+                SELECT action,occurred_at FROM installation_events e
+                WHERE e.account_id=i.account_id AND e.installation_id=i.installation_id
+                ORDER BY revision DESC LIMIT 1
+            ) last_event ON true
+            WHERE i.revoked_at IS DISTINCT FROM CASE WHEN last_event.action='REVOKE'
+                THEN last_event.occurred_at END) THEN
+            RAISE EXCEPTION 'V7 state mismatch';
+        END IF;
+
+        -- The V6 probe created this active pair within the enclosing rollback.
+        FOR probe IN SELECT * FROM (VALUES ('order',2::bigint,'REVOKE','test'),('audit',1,'REVOKE',' '))
+                AS bad(kind,rev,op,who) LOOP
+            BEGIN
+                INSERT INTO installation_events VALUES (gen_random_uuid(),test_account,test_device,
+                    probe.rev,NULL,probe.op,now(),'ADMIN',probe.who,'test',current_user);
+                RAISE EXCEPTION 'V7 accepted invalid %', probe.kind;
+            EXCEPTION WHEN check_violation THEN
+                GET STACKED DIAGNOSTICS failed_constraint = CONSTRAINT_NAME;
+                IF failed_constraint IS DISTINCT FROM 'installation_events_' || probe.kind THEN RAISE; END IF;
+            END;
+        END LOOP;
+        IF (SELECT outcome FROM installation_transition(test_account,test_device,'REVOKE',0,
+            test_block,'test','test')) IS DISTINCT FROM 'APPLIED' THEN
+            RAISE EXCEPTION 'V7 transition failed';
+        END IF;
+        IF NOT EXISTS (
+            SELECT FROM installation_events e JOIN installations i USING(account_id,installation_id)
+            WHERE request_id=test_block AND revision=1 AND action='REVOKE' AND occurred_at=i.revoked_at
+              AND account_id=test_account AND installation_id=test_device AND db_role='squares') THEN
+            RAISE EXCEPTION 'V7 inconsistent revoke';
+        END IF;
+        IF (SELECT outcome FROM installation_transition(test_account,test_device,'ALLOW',1,
+            gen_random_uuid(),'test','test')) IS DISTINCT FROM 'APPLIED' THEN
+            RAISE EXCEPTION 'V7 transition failed';
+        END IF;
+        IF NOT EXISTS (
+            SELECT FROM installation_events e JOIN installations i USING(account_id,installation_id)
+            WHERE revision=2 AND previous_revision=1 AND action='ALLOW' AND i.revoked_at IS NULL
+              AND account_id=test_account AND installation_id=test_device) THEN
+            RAISE EXCEPTION 'V7 inconsistent allow';
+        END IF;
+        BEGIN
+            DELETE FROM installation_events WHERE request_id=test_block;
+            RAISE EXCEPTION 'V7 mutable history';
+        EXCEPTION WHEN SQLSTATE '55000' THEN NULL;
+        END;
+        RAISE NOTICE 'Validated V7 installation history';
     END IF;
 END
 $check$;

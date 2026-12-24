@@ -166,6 +166,48 @@ fault history "DELETE FROM flyway_schema_history WHERE version='6';" 'Unexpected
 fault gap "DELETE FROM flyway_schema_history WHERE version='4';" 'Unexpected Flyway history'
 fault failed "UPDATE flyway_schema_history SET success=false WHERE version='6';" 'Unexpected Flyway history'
 
+# Empty history and V6 with an existing revocation are separate upgrade paths.
+upgrade_v7() {
+    {
+        echo 'SET ROLE squares; BEGIN;'
+        cat "$identity/V7__installation_events.sql"
+        echo "INSERT INTO flyway_schema_history VALUES (7,'7','SQL','V7__installation_events.sql',-171586797,true); COMMIT;"
+    } | sql squares
+}
+reset_source() {
+    sql postgres <<< 'DROP DATABASE squares; CREATE DATABASE squares TEMPLATE pristine OWNER squares; REVOKE ALL ON DATABASE squares FROM PUBLIC;'
+}
+reset_source
+upgrade_v7
+check_archive V7empty file pass
+reset_source
+sql squares <<< "UPDATE installations SET revoked_at='2025-05-04 10:11:12.123456Z';"
+upgrade_v7
+sql squares <<'SQL'
+SET ROLE squares;
+SELECT 1 / (outcome='APPLIED')::int FROM installations i JOIN accounts a USING(account_id)
+CROSS JOIN LATERAL installation_transition(i.account_id,i.installation_id,'ALLOW',1,gen_random_uuid(),'test','test')
+WHERE a.status='ACTIVE';
+SQL
+check_archive V7legacy stdin pass
+sql postgres <<< 'DROP DATABASE pristine; CREATE DATABASE pristine TEMPLATE squares OWNER squares;'
+fault V7checksum "UPDATE flyway_schema_history SET checksum=0 WHERE version='7';" 'Unexpected Flyway history'
+fault V7onV6 "DELETE FROM flyway_schema_history WHERE version='7';" 'Unexpected V7 objects'
+fault V7missing 'DROP TABLE installation_events;' 'Missing V7 table'
+fault V7trigger 'DROP TRIGGER installation_events_immutable ON installation_events;' 'Incomplete V7 protections'
+fault V7constraint 'ALTER TABLE installation_events DROP CONSTRAINT installation_events_order,
+    ADD CONSTRAINT installation_events_order CHECK (true);' 'V7 accepted invalid order'
+fault V7unsafe 'ALTER FUNCTION protect_installation_events() SECURITY DEFINER;' 'Invalid V7 function or permissions'
+fault V7open 'UPDATE installations SET revoked_at=NULL;' 'V7 state mismatch'
+fault V7closed 'UPDATE installations SET revoked_at=now() WHERE revoked_at IS NULL;' 'V7 state mismatch'
+fault V7time "UPDATE installations SET revoked_at=revoked_at+interval '1 microsecond';" 'V7 state mismatch'
+fault V7oldGuard 'ALTER TABLE unscored_game_submissions DROP CONSTRAINT unscored_payload;' 'Incomplete V6 protections'
+# --no-acl discards source grants. Inject an unsafe grant only in a private copy after pg_restore.
+reset_source
+sed '/^BEGIN;$/i GRANT EXECUTE ON FUNCTION public.protect_installation_events() TO PUBLIC;' restore-test.sh > "$tmp/restore-test.sh"
+check_archive V7acl file 'Invalid V7 function or permissions'
+cp restore-test.sh "$tmp/restore-test.sh"
+
 # Optional archive exported by AccountBlocksMigrationTest with real Flyway metadata.
 if [[ -n ${1:-} ]]; then
     cp -- "$1" "$tmp/pair.tar"
