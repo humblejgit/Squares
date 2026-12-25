@@ -68,12 +68,17 @@ public class SyncRestrictionTest {
     };
     private final ObjectMapper mapper = new ObjectMapper();
     private final List<String> requests = new CopyOnWriteArrayList<>();
+    private final List<String> trace = new CopyOnWriteArrayList<>();
+    private final List<String> accepted = new CopyOnWriteArrayList<>();
     private final List<String> submissions = new CopyOnWriteArrayList<>();
     private final List<UUID> games = new ArrayList<>();
     private final UUID owner = UUID.randomUUID();
     private volatile UUID current = owner;
+    private UUID loginPlayer;
     private volatile String meBody;
     private final List<String> submittedIds = new CopyOnWriteArrayList<>();
+    private volatile boolean unauthorizedOnce;
+    private int refreshes;
     private volatile String deny;
     private volatile String problem;
     private volatile boolean peer;
@@ -133,6 +138,8 @@ public class SyncRestrictionTest {
             body = meBody;
         }
         requests.add(operation);
+        trace.add((current.equals(owner) ? "A " : "B ") + exchange.getRequestMethod() + " "
+                + ("put".equals(operation) || "status".equals(operation) ? "game-submissions" : operation));
         int status = "profile".equals(operation) ? 404 : 200;
         if (operation.equals(deny) && (!"put".equals(operation) || submissions.size() == 2)) {
             status = deniedStatus;
@@ -148,6 +155,14 @@ public class SyncRestrictionTest {
                     throw new IOException(e);
                 }
             }
+        }
+        if (unauthorizedOnce && "installations".equals(operation)) {
+            unauthorizedOnce = false;
+            status = 401;
+            body = "";
+        }
+        if (status == 200 && "put".equals(operation)) {
+            accepted.add(path.substring(path.lastIndexOf('/') + 1));
         }
         if (status == 0) {
             exchange.close();
@@ -169,6 +184,8 @@ public class SyncRestrictionTest {
         links.link(profile.id(), owner, installation.installationId());
         tokens = new Tokens();
         current = owner;
+        trace.clear();
+        accepted.clear();
         requests.clear();
         submissions.clear();
         submittedIds.clear();
@@ -251,6 +268,469 @@ public class SyncRestrictionTest {
         assertFalse(rows("last_error").toString().contains("PRIVATE_DETAIL"));
         assertEquals(games.size(), store.countGames());
         assertEquals(installation.installationId(), links.getOrCreateInstallationId());
+    }
+
+    private void restart(boolean replace) throws Exception {
+        executor.shutdownNow();
+        assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        // LocalDatabase opens per operation. Only the DB file and synthetic persisted credentials survive.
+        Tokens restored = new Tokens();
+        if (replace) {
+            current = other;
+        } else {
+            TokenSet saved = tokens.load();
+            restored.value = new TokenSet(saved.getAccessToken(), null, null, NOW.plusSeconds(900));
+        }
+        tokens = restored;
+        links = new SqlitePlayerIdentityStore(new LocalDatabase(db.path()));
+        installation = InstallationInfo.windows(links.getOrCreateInstallationId(), "4.7.1");
+        reopen();
+    }
+
+    private boolean revoked(UUID id) throws Exception {
+        return store.accessStore().revoked(id, installation.installationId());
+    }
+
+    private void sql(String command) throws Exception {
+        try (Connection c = db.open(); Statement s = c.createStatement()) {
+            s.execute(command);
+        }
+    }
+
+    @Test
+    public void unresolvedManualRetryRequiresFreshIdentityAndRegistration() throws Exception {
+        setupQueue();
+        deny("me", "installation-revoked");
+        rejected();
+        sync.synchronizeInBackground();
+        executor.submit(() -> {}).get(5, TimeUnit.SECONDS);
+        assertEquals(Arrays.asList("me"), requests);
+        assertFalse(revoked(null));
+        deny("installations", "installation-revoked");
+        rejected();
+        assertEquals(Arrays.asList("me", "me", "profile", "installations"), requests);
+        assertTrue(revoked(owner));
+        assertTrue(submissions.isEmpty());
+        deny = null;
+        meBody = statusBody("DELETED");
+        try {
+            account.getMe();
+            fail();
+        } catch (AuthenticationException expected) {
+            assertEquals(200, expected.httpStatus());
+            assertEquals(SyncRestriction.DELETED, account.restriction());
+        }
+        assertFalse(account.hasSession());
+        assertTrue(revoked(owner));
+        checkRows("PENDING0", "PENDING0", "PENDING0");
+    }
+
+    @Test
+    public void unresolvedReplacement() throws Exception { unresolved("replacement"); }
+    @Test
+    public void unresolvedSame() throws Exception { unresolved("same"); }
+    @Test
+    public void unresolvedLogin() throws Exception { unresolved("login"); }
+    @Test
+    public void unresolvedOffline() throws Exception { unresolved("offline"); }
+
+    private void unresolved(String mode) throws Exception {
+        setupQueue();
+        deny("me", "installation-revoked");
+        rejected();
+        assertFalse(revoked(null));
+        assertEquals(SyncRestriction.REVOKED, account.restriction());
+        checkRows("PENDING0", "PENDING0", "PENDING0");
+        deny = null;
+        if ("login".equals(mode)) {
+            account.login();
+        } else {
+            restart(!"same".equals(mode));
+            if ("offline".equals(mode)) {
+                deny("me", "");
+                deniedStatus = 503;
+                try {
+                    sync.synchronizeNow(true);
+                    fail();
+                } catch (AuthenticationException expected) {
+                    assertEquals(503, expected.httpStatus());
+                }
+                assertTrue(submissions.isEmpty());
+                deniedStatus = 403;
+                deny = null;
+                restart(false);
+            }
+        }
+        sync.synchronizeNow(true);
+        assertTrue(trace.contains("A GET me"));
+        assertTrue(trace.contains((current.equals(owner) ? "A" : "B") + " PUT installations"));
+        assertFalse(revoked(current));
+        assertFalse(revoked(null));
+        if (current.equals(owner)) {
+            checkRows("SENT1", "SENT1", "SENT1");
+        } else {
+            checkRows("PENDING0", "PENDING0", "PENDING0");
+        }
+    }
+
+    private void rejectWrites(boolean ignore) throws Exception {
+        sql("CREATE TRIGGER reject_sync BEFORE INSERT ON app_settings WHEN NEW.key LIKE 'sync.revoked.%' "
+                + "BEGIN SELECT RAISE(" + (ignore ? "IGNORE" : "ABORT,'PRIVATE_DETAIL'") + "); END");
+    }
+
+    @Test
+    public void storageRegistrationDeniedAgain() throws Exception { failedSave(false, false, false); }
+    @Test
+    public void storageRegistrationAllowedAgain() throws Exception { failedSave(false, false, true); }
+    @Test
+    public void storageSecondPut() throws Exception { failedSave(true, false, true); }
+    @Test
+    public void storageIgnoredInsert() throws Exception { failedSave(false, true, true); }
+    @Test
+    public void storageIgnoredDuringBatch() throws Exception { failedSave(true, true, false); }
+
+    private void failedSave(boolean batch, boolean ignore, boolean allowedAfterRestart) throws Exception {
+        setupQueue();
+        List<String> original = contents();
+        rejectWrites(ignore);
+        deny(batch ? "put" : "installations", "installation-revoked");
+        AuthenticationException failure = rejected();
+        assertEquals(SyncRestriction.REVOKED, account.restriction());
+        assertFalse(revoked(owner));
+        String visible = account.failureMessage(failure);
+        assertEquals(visible, failure.getMessage());
+        cz.humblej.squares.ui.MessagesTest.assertRevocationWarning(account, failure);
+        assertEquals(SyncRestriction.REVOKED.message() + " " + Messages.text("SYNC_REVOCATION_SAVE_FAILED"), visible);
+        assertEquals(visible, account.failureMessage(new AuthenticationException("generic")));
+        assertFalse(visible.contains(db.path().toString()));
+        assertFalse(visible.contains("PRIVATE_DETAIL"));
+        assertTrue(visible.contains(SyncRestriction.REVOKED.message()));
+        assertEquals(batch ? 2 : 0, submissions.size());
+        assertEquals(batch ? 1 : 0, accepted.size());
+        if (batch) {
+            checkRows("SENT1", "RETRY1", "PENDING0");
+        } else {
+            checkRows("PENDING0", "PENDING0", "PENDING0");
+        }
+        int count = requests.size();
+        rejected();
+        sync.synchronizeInBackground();
+        executor.submit(() -> {}).get(5, TimeUnit.SECONDS);
+        assertEquals(count, requests.size());
+        assertEquals(visible, account.restrictionMessage());
+        sql("DROP TRIGGER reject_sync");
+        restart(false);
+        if (allowedAfterRestart) {
+            deny = null;
+            sync.synchronizeNow(true);
+            checkRows("SENT1", batch ? "SENT2" : "SENT1", "SENT1");
+            assertEquals(3, accepted.size());
+            if (batch) {
+                assertEquals(submissions.get(1), submissions.get(2));
+            }
+        } else {
+            deny("installations", "installation-revoked");
+            rejected();
+            assertTrue(revoked(owner));
+            assertEquals(batch ? 1 : 0, accepted.size());
+        }
+        assertEquals(Arrays.asList("me", "profile", "installations"), requests.subList(count, count + 3));
+        assertEquals(original, contents());
+        assertEquals(allowedAfterRestart ? 3 : (batch ? 1 : 0), new java.util.HashSet<>(accepted).size());
+    }
+
+    private void setting(String player, String value) throws Exception {
+        sql("INSERT INTO app_settings(key,value) VALUES ('sync.revoked." + player + "."
+                + installation.installationId() + "','" + value + "')");
+    }
+
+    private void storageUnavailable(String message) throws Exception {
+        try {
+            sync.synchronizeNow(true);
+            fail();
+        } catch (AuthenticationException expected) {
+            assertEquals(message, expected.getMessage());
+        }
+        assertFalse(requests.contains("installations"));
+        assertTrue(submissions.isEmpty());
+        checkRows("PENDING0", "PENDING0", "PENDING0");
+    }
+
+    @Test
+    public void legacyMarkerCleanupCanBeInterruptedWithoutTransferringOwner() throws Exception {
+        setupQueue();
+        setting("current-session", "1");
+        store.accessStore().revoke(owner, installation.installationId());
+        sql("CREATE TRIGGER keep_marker BEFORE DELETE ON app_settings "
+                + "WHEN OLD.key LIKE 'sync.revoked.current-session.%' BEGIN SELECT RAISE(IGNORE); END");
+        restart(true);
+        storageUnavailable(Messages.SYNC_STATE_SAVE_FAILED);
+        assertTrue(revoked(null));
+        assertTrue(revoked(owner));
+        assertFalse(revoked(other));
+        sql("DROP TRIGGER keep_marker");
+        restart(false);
+        sync.synchronizeNow(true);
+        assertFalse(revoked(null));
+        assertTrue(revoked(owner));
+        assertFalse(revoked(other));
+        assertTrue(trace.contains("B PUT installations"));
+        assertTrue(submissions.isEmpty());
+    }
+
+    @Test
+    public void readErrorNeverMeansAllowedAndRecoveryRequiresFreshPreflight() throws Exception {
+        setupQueue();
+        account.getMe();
+        sql("ALTER TABLE app_settings RENAME TO inaccessible");
+        try {
+            sync.synchronizeNow(true);
+            fail();
+        } catch (AuthenticationException expected) {
+            assertEquals(Messages.SYNC_STATE_LOAD_FAILED, expected.getMessage());
+        } finally {
+            sql("ALTER TABLE inaccessible RENAME TO app_settings");
+        }
+        assertFalse(requests.contains("installations"));
+        checkRows("PENDING0", "PENDING0", "PENDING0");
+        requests.clear();
+        sync.synchronizeNow(true);
+        assertEquals(Arrays.asList("me", "profile", "installations", "put", "put", "put"), requests);
+        checkRows("SENT1", "SENT1", "SENT1");
+    }
+
+    @Test
+    public void invalidSettingIsNeitherPermissionNorOverwritten() throws Exception {
+        setupQueue();
+        setting(owner.toString(), "unexpected");
+        storageUnavailable(Messages.SYNC_STATE_LOAD_FAILED);
+        try {
+            store.accessStore().revoke(owner, installation.installationId());
+            fail();
+        } catch (cz.humblej.squares.persistence.StorageException expected) {
+            assertEquals(Messages.SYNC_STATE_SAVE_FAILED, expected.getMessage());
+        }
+        try (Connection c = db.open(); Statement s = c.createStatement();
+             ResultSet rs = s.executeQuery("SELECT value FROM app_settings WHERE key LIKE 'sync.revoked.%'")) {
+            assertTrue(rs.next());
+            assertEquals("unexpected", rs.getString(1));
+        }
+    }
+
+    @Test
+    public void silentPostInsertCorruptionRollsBackAndValidFlagIsIdempotent() throws Exception {
+        setupQueue();
+        sql("CREATE TRIGGER corrupt AFTER INSERT ON app_settings WHEN NEW.key LIKE 'sync.revoked.%' "
+                + "BEGIN UPDATE app_settings SET value='bad' WHERE key=NEW.key; END");
+        deny("installations", "installation-revoked");
+        rejected();
+        assertFalse(revoked(owner));
+        assertTrue(account.restrictionMessage().contains(Messages.text("SYNC_REVOCATION_SAVE_FAILED")));
+        sql("DROP TRIGGER corrupt");
+        rejected();
+        assertTrue(revoked(owner));
+        rejectWrites(false);
+        store.accessStore().revoke(owner, installation.installationId());
+        assertTrue(revoked(owner));
+        assertEquals(Arrays.asList("me", "profile", "installations"), requests);
+    }
+
+    private void loginRevokedOwner() throws Exception {
+        loginPlayer = owner;
+        try {
+            account.login();
+            fail();
+        } catch (AuthenticationException expected) {
+            assertEquals(SyncRestriction.REVOKED, SyncRestriction.from(expected));
+        }
+    }
+
+    @Test
+    public void unsavedRevocationSurvivesAccountSwitchAndRetryOnlyWritesSqlite() throws Exception {
+        setupQueue();
+        rejectWrites(true);
+        deny("installations", "installation-revoked");
+        rejected();
+        String warning = account.restrictionMessage();
+        deny = null;
+        account.logout();
+        sync.synchronizeVerified(account.login());
+        assertNull(account.restrictionMessage());
+        assertTrue(trace.contains("B PUT installations"));
+        assertTrue(submissions.isEmpty());
+        account.logout();
+        loginRevokedOwner();
+        assertEquals(warning, account.restrictionMessage());
+        assertFalse(revoked(owner));
+        int count = requests.size();
+        sql("DROP TRIGGER reject_sync");
+        rejected();
+        assertEquals(count, requests.size());
+        assertEquals(SyncRestriction.REVOKED.message(), account.restrictionMessage());
+        assertTrue(revoked(owner));
+        assertFalse(revoked(other));
+        links.unlink(profile.id());
+        links.link(profile.id(), owner, installation.installationId());
+        account.logout();
+        loginRevokedOwner();
+        restart(false);
+        rejected();
+        assertEquals(count + 2, requests.size());
+        checkRows("PENDING0", "PENDING0", "PENDING0");
+        save(profile, 5);
+        checkRows("PENDING0", "PENDING0", "PENDING0", "PENDING0");
+        UUID x = installation.installationId();
+        installation = InstallationInfo.windows(UUID.randomUUID(), "4.7.1");
+        reopen();
+        account.getMe();
+        account.registerInstallation(installation);
+        assertFalse(revoked(owner));
+        assertTrue(store.accessStore().revoked(owner, x));
+        assertEquals(3, java.util.Collections.frequency(requests, "installations"));
+    }
+
+    @Test
+    public void secondUnauthorizedStopsAfterOneRefreshWithoutCreatingRestriction() throws Exception {
+        setupQueue();
+        deny("installations", "installation-revoked");
+        deniedStatus = 401;
+        try {
+            sync.synchronizeNow(true);
+            fail();
+        } catch (AuthenticationException expected) {
+            assertEquals(401, expected.httpStatus());
+        }
+        assertEquals(1, refreshes);
+        assertEquals(Arrays.asList("me", "profile", "installations", "installations"), requests);
+        assertNull(account.restriction());
+        assertFalse(revoked(owner));
+        assertTrue(executor.getQueue().isEmpty());
+        checkRows("PENDING0", "PENDING0", "PENDING0");
+    }
+
+    @Test
+    public void refreshKeepsGenerationAndRevocationWhileBlockedTimerCannotClearIt() throws Exception {
+        setupQueue();
+        Object generation = sync.sessionIdentity();
+        unauthorizedOnce = true;
+        deny("installations", "installation-revoked");
+        rejected();
+        assertSame(generation, sync.sessionIdentity());
+        assertEquals(1, refreshes);
+        assertEquals(Arrays.asList("me", "profile", "installations", "installations"), requests);
+        assertTrue(revoked(owner));
+        deny("leaderboards", "account-blocked");
+        try {
+            account.getMyCasualLeaderboardEntry();
+            fail();
+        } catch (AuthenticationException expected) {
+            assertEquals(SyncRestriction.BLOCKED, SyncRestriction.from(expected));
+        }
+        assertEquals(300000L, scheduledMillis);
+        deny = null;
+        fireTimer();
+        assertTrue(revoked(owner));
+        assertEquals(SyncRestriction.REVOKED, account.restriction());
+        assertTrue(submissions.isEmpty());
+        assertEquals(2, java.util.Collections.frequency(requests, "installations"));
+        assertTrue(executor.getQueue().isEmpty());
+    }
+
+    @Test
+    public void queuedWorkAndVerifiedAccountCannotCrossABA() throws Exception {
+        setupQueue();
+        OnlineAccount old = account.getMe();
+        Object initial = sync.sessionIdentity();
+        CountDownLatch waiting = new CountDownLatch(1);
+        Future<?> barrier = executor.submit(() -> {
+            waiting.countDown();
+            assertTrue(release.await(10, TimeUnit.SECONDS));
+            return null;
+        });
+        try {
+            assertTrue(waiting.await(5, TimeUnit.SECONDS));
+            sync.synchronizeInBackground();
+            account.logout();
+            assertEquals(other, account.login().playerId());
+            account.logout();
+            loginPlayer = owner;
+            OnlineAccount fresh = account.login();
+            assertNotSame(initial, sync.sessionIdentity());
+            int count = requests.size();
+            release.countDown();
+            barrier.get(5, TimeUnit.SECONDS);
+            executor.submit(() -> {}).get(5, TimeUnit.SECONDS);
+            try {
+                sync.synchronizeNow(true, initial);
+                fail();
+            } catch (AuthenticationException stale) {
+                assertTrue(stale.sessionExpired());
+            }
+            try {
+                sync.synchronizeVerified(old);
+                fail();
+            } catch (AuthenticationException stale) {
+                assertTrue(stale.sessionExpired());
+            }
+            assertEquals(count, requests.size());
+            sync.synchronizeVerified(fresh);
+            checkRows("SENT1", "SENT1", "SENT1");
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    public void revocationCompletesBeforeNextLoginAndDoesNotPauseIt() throws Exception {
+        setupQueue();
+        deny("installations", "installation-revoked");
+        arrived = new CountDownLatch(1);
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        CountDownLatch waiting = new CountDownLatch(1);
+        try {
+            Future<AuthenticationException> old = workers.submit(this::rejected);
+            assertTrue(arrived.await(10, TimeUnit.SECONDS));
+            Future<OnlineAccount> login = workers.submit(() -> {
+                waiting.countDown();
+                return account.login();
+            });
+            assertTrue(waiting.await(5, TimeUnit.SECONDS));
+            assertFalse(login.isDone());
+            sync.synchronizeInBackground();
+            release.countDown();
+            assertEquals(SyncRestriction.REVOKED, SyncRestriction.from(old.get(10, TimeUnit.SECONDS)));
+            OnlineAccount next = login.get(10, TimeUnit.SECONDS);
+            executor.submit(() -> {}).get(5, TimeUnit.SECONDS);
+            assertEquals(Arrays.asList("A GET me", "A GET profile", "A PUT installations",
+                    "B GET me", "B GET profile"), trace);
+            assertTrue(revoked(owner));
+            assertFalse(revoked(other));
+            deny = null;
+            sync.synchronizeVerified(next);
+            assertNull(account.restrictionMessage());
+            checkRows("PENDING0", "PENDING0", "PENDING0");
+        } finally {
+            release.countDown();
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    public void revokedPeerCheckNeverRepeatsOrChangesReceipts() throws Exception {
+        setupQueue();
+        peer = true;
+        sync.synchronizeNow(false);
+        deny("status", "installation-revoked");
+        rejectWrites(false);
+        rejected();
+        int count = requests.size();
+        sync.synchronizeInBackground();
+        executor.submit(() -> {}).get(5, TimeUnit.SECONDS);
+        rejected();
+        assertEquals(count, requests.size());
+        assertEquals(1, java.util.Collections.frequency(requests, "status"));
+        assertEquals(3L, store.summary(owner, NOW).pendingPeer());
+        checkRows("SENT1", "SENT1", "SENT1");
     }
 
     @Test
@@ -881,10 +1361,14 @@ public class SyncRestrictionTest {
 
     private final class Login implements OidcTokenClient {
         @Override public TokenSet login() {
-            current = other;
+            current = loginPlayer == null ? other : loginPlayer;
             return new TokenSet(UUID.randomUUID().toString(), null, null, NOW.plusSeconds(900));
         }
-        @Override public TokenSet refresh(TokenSet current) { throw new AssertionError(); }
+        @Override public TokenSet refresh(TokenSet previous) {
+            assertFalse(unauthorizedOnce);
+            refreshes++;
+            return new TokenSet(UUID.randomUUID().toString(), null, null, NOW.plusSeconds(900));
+        }
         @Override public void revoke(TokenSet tokens) { }
     }
 

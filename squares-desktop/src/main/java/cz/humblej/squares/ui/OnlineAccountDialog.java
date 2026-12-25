@@ -311,11 +311,7 @@ public final class OnlineAccountDialog {
 
     private void showFailure(AuthenticationException exception) {
         Diagnostics.failure(Diagnostics.Event.ACCOUNT, exception);
-        String message = exception.httpStatus() == 403 && service.restrictionMessage() != null
-                ? service.restrictionMessage()
-                : exception.sessionExpired()
-                ? Messages.ONLINE_SESSION_EXPIRED
-                : exception.getMessage();
+        String message = service.failureMessage(exception);
         JOptionPane.showMessageDialog(dialog, message,
                 Messages.ONLINE_ACCOUNT_TITLE, JOptionPane.ERROR_MESSAGE);
         if (!dialog.isDisplayable() || displayedSession != syncService.sessionIdentity()) {

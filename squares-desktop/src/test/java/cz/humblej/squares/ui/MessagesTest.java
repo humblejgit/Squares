@@ -1,5 +1,7 @@
 package cz.humblej.squares.ui;
 
+import cz.humblej.identity.client.AuthenticationException;
+import cz.humblej.squares.auth.OnlineAccountService;
 import cz.humblej.squares.model.GameResult;
 import cz.humblej.squares.model.PlayerResult;
 import org.junit.After;
@@ -80,11 +82,26 @@ public class MessagesTest {
         }
     }
 
+    // Called with the actual failure produced by the SQLite trigger and HTTP test.
+    public static void assertRevocationWarning(OnlineAccountService service, AuthenticationException failure) {
+        Messages.Language previous = Messages.language();
+        try {
+            Messages.useLanguageForTests(Messages.Language.CZECH);
+            assertEquals(Messages.text("SYNC_REVOKED") + " Stav se nepodařilo uložit do místní databáze. "
+                    + "Po restartu bude nutné přístup znovu ověřit.", service.failureMessage(failure));
+            Messages.useLanguageForTests(Messages.Language.ENGLISH);
+            assertEquals(Messages.text("SYNC_REVOKED") + " The status could not be saved to the local database. "
+                    + "Access must be checked again after restarting.", service.failureMessage(failure));
+        } finally {
+            Messages.useLanguageForTests(previous);
+        }
+    }
+
     @Test
     public void syncRestrictionsHaveCzechAndEnglishMessages() {
         for (String key : new String[]{"SYNC_BLOCKED", "SYNC_DELETED", "SYNC_REVOKED",
                 "SYNC_UNREGISTERED", "SYNC_FORBIDDEN", "SYNC_CLEAR_FAILED",
-                "SYNC_REVIEW", "SYNC_INVALID_ACCOUNT"}) {
+                "SYNC_REVIEW", "SYNC_INVALID_ACCOUNT", "SYNC_REVOCATION_SAVE_FAILED"}) {
             Messages.useLanguageForTests(Messages.Language.CZECH);
             String czech = Messages.text(key);
             Messages.useLanguageForTests(Messages.Language.ENGLISH);

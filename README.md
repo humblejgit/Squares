@@ -53,11 +53,31 @@ zůstává dostupný i při odmítnutí osobního umístění.
 - Po oznámení odstranění účtu se klient odhlásí. Pokud vymazání uloženého
   přihlášení selže, klient zobrazí varování a při příštím použití se pokusí
   relaci odstranit před prvním osobním požadavkem.
-- Odvolání zastaví registraci a podání pro daného hráče a instalaci i po
-  restartu. Klient nemění společné ID instalace. Neznámá instalace a jiné
-  odpovědi 403 čekají na další výslovnou kontrolu nebo nový start klienta.
+- Uložené odvolání zastaví registraci, podání i kontroly soupeře pro dvojici
+  hráče a instalace. Platí i po odhlášení, změně propojení profilu a restartu.
+  Samotné povolení správcem tento zákaz v klientovi neruší. Klient nemění
+  ID instalace. Jiný účet na téže instalaci ani jiná instalace stejného hráče
+  zákaz nepřebírají. Neznámá instalace a jiné odpovědi 403 čekají na další
+  výslovnou kontrolu nebo nový start klienta.
 - Při změně přihlášení se výsledky nepřevádějí na jiného hráče. Nové hry
   bez propojeného hráče zůstávají místní i po pozdějším propojení profilu.
+
+Při odmítnutí před zjištěním ID hráče se zastaví daný pokus. Při dalším
+ručním pokusu nebo po restartu klient znovu ověří účet přes `/me`, profil
+a registraci, než začne přenášet výsledky. Starší příznak
+`sync.revoked.current-session.X` s hodnotou `1` neurčuje původní relaci.
+Po ověření aktivního hráče bez konkrétního zákazu jej klient odstraní
+bez převodu na hráče. Při přerušení úklidu zkusí totéž při další kontrole.
+Konkrétní klíče `sync.revoked.P.X` zůstanou zachované. Neznámé hodnoty
+klient nepřepisuje a při chybě čtení synchronizaci nespustí.
+
+Když místní databáze odvolání neuloží, dialog účtu zobrazí odvolání
+i chybu zápisu. Dokud klient běží, pamatuje si dvojici i přes změnu
+přihlášení. Po opravě úložiště lze zopakovat kontrolu v dialogu.
+Opakování zápisu samo neodesílá hry ani neuvolní frontu. Uložení přihlášení
+a zápis do SQLite jsou oddělené operace. Po ukončení klienta bez uloženého
+zákazu rozhoduje nové ověření účtu a registrace. Pokud server mezitím
+instalaci povolil, může se přenos obnovit bez dalšího potvrzení uživatele.
 
 Starší server může při kontrole účtu vrátit HTTP 200 a stav BLOCKED nebo
 DELETED. Klient v tom případě postupuje stejně jako při odpovídajícím

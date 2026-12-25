@@ -86,7 +86,7 @@ public final class GameResultSyncService {
                                  InstallationInfo installation, Clock clock, ScheduledExecutorService executor) {
         this(new OnlineAccountGateway(accountService), store, installation, clock, executor);
         accountService.configureSync(store.accessStore(), installation.installationId(),
-                () -> pause(accountService.restriction()), this::sessionChanged);
+                () -> pause(accountService.restriction()), this::sessionChanged, this::sessionIdentity);
     }
 
     GameResultSyncService(AccountGateway accountService,
@@ -187,8 +187,11 @@ public final class GameResultSyncService {
             UUID playerId;
             synchronized (accountService.sessionLock()) {
                 requireSession(initial);
-                if (paused == SyncRestriction.REVOKED && accountService.revoked()) {
-                    throw SyncRestriction.REVOKED.failure();
+                if (verified != null && !verified.belongsTo(initial)) {
+                    throw new AuthenticationException(Messages.ONLINE_SESSION_EXPIRED, null, true);
+                }
+                if (paused == SyncRestriction.REVOKED) {
+                    accountService.checkRevocation();
                 }
                 playerId = verified == null ? accountService.getPlayerId() : verified.playerId();
                 accountService.registerFor(playerId, installation);
@@ -437,7 +440,9 @@ public final class GameResultSyncService {
 
         default Object sessionLock() { return this; }
 
-        default boolean revoked() { return true; }
+        default void checkRevocation() throws AuthenticationException {
+            throw SyncRestriction.REVOKED.failure();
+        }
 
         default void requireOwner(UUID playerId) throws AuthenticationException { }
 
@@ -465,8 +470,8 @@ public final class GameResultSyncService {
         }
 
         @Override
-        public boolean revoked() {
-            return service.restriction() == SyncRestriction.REVOKED;
+        public void checkRevocation() throws AuthenticationException {
+            service.checkRevocation();
         }
 
         @Override

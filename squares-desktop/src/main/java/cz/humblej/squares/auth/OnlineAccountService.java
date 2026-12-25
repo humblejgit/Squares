@@ -29,8 +29,11 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 /** Squares-specific mapping built on the reusable authenticated identity session. */
 public final class OnlineAccountService {
@@ -43,12 +46,17 @@ public final class OnlineAccountService {
     private boolean verified;
     private volatile SyncRestriction restriction;
     private volatile boolean clearFailed;
+    // Keep unsaved decisions across login/logout, independently of the current UI state.
+    private final Set<String> pendingRevocations = new HashSet<>();
+    private volatile boolean saveFailed;
+    private Supplier<Object> sessionIdentity = () -> null;
     private Runnable onRestriction = () -> { };
 
     private Runnable onSessionChange = () -> { };
 
     public void configureSync(SyncAccessStore access, UUID installationId, Runnable onRestriction,
-                              Runnable onSessionChange) {
+                              Runnable onSessionChange, Supplier<Object> sessionIdentity) {
+        this.sessionIdentity = sessionIdentity;
         this.onSessionChange = onSessionChange;
         this.access = access;
         this.installationId = installationId;
@@ -64,7 +72,23 @@ public final class OnlineAccountService {
         if (current == null) {
             return null;
         }
-        return current.message() + (clearFailed ? " " + Messages.text("SYNC_CLEAR_FAILED") : "");
+        String message = current.message();
+        if (saveFailed) {
+            if (current != SyncRestriction.REVOKED) {
+                message += " " + SyncRestriction.REVOKED.message();
+            }
+            message += " " + Messages.text("SYNC_REVOCATION_SAVE_FAILED");
+        }
+        return message + (clearFailed ? " " + Messages.text("SYNC_CLEAR_FAILED") : "");
+    }
+
+    /** Text for both the error popup and the account panel shown after it. */
+    public String failureMessage(AuthenticationException failure) {
+        String current = restrictionMessage();
+        if (current != null && (saveFailed || failure.httpStatus() == 403)) {
+            return current;
+        }
+        return failure.sessionExpired() ? Messages.ONLINE_SESSION_EXPIRED : failure.getMessage();
     }
 
     private interface Request {
@@ -94,17 +118,37 @@ public final class OnlineAccountService {
             restriction = reason;
             if (reason == SyncRestriction.DELETED) {
                 forgetDeletedAccount();
-            } else if (reason == SyncRestriction.REVOKED && access != null) {
-                try {
-                    access.revoke(playerId, installationId);
-                } catch (StorageException e) {
-                    onRestriction.run();
-                    throw new AuthenticationException(Messages.SYNC_STATE_SAVE_FAILED, e, false,
-                            403, failure.problemCode());
-                }
+            } else if (reason == SyncRestriction.REVOKED && access != null && playerId != null) {
+                pendingRevocations.add(pair());
+                persistRevocation();
             }
             onRestriction.run();
             throw new AuthenticationException(restrictionMessage(), null, false, 403, failure.problemCode());
+        }
+    }
+
+    private String pair() {
+        return playerId + "." + installationId;
+    }
+
+    private void persistRevocation() {
+        try {
+            access.revoke(playerId, installationId);
+            pendingRevocations.remove(pair());
+            saveFailed = false;
+        } catch (StorageException failure) {
+            saveFailed = true;
+        }
+    }
+
+    // Only retry SQLite. A successful save still leaves the pair revoked.
+    public synchronized void checkRevocation() throws AuthenticationException {
+        if (playerId != null && pendingRevocations.contains(pair())) {
+            persistRevocation();
+            throw accountDenied(SyncRestriction.REVOKED, 403);
+        }
+        if (playerId != null && restriction == SyncRestriction.REVOKED) {
+            throw SyncRestriction.REVOKED.failure();
         }
     }
 
@@ -114,7 +158,8 @@ public final class OnlineAccountService {
             forgetDeletedAccount();
         }
         onRestriction.run();
-        return new AuthenticationException(restrictionMessage(), null, false, httpStatus, null);
+        return new AuthenticationException(restrictionMessage(), null, false, httpStatus,
+                reason == SyncRestriction.REVOKED ? "installation-revoked" : null);
     }
 
     private void forgetDeletedAccount() {
@@ -195,11 +240,11 @@ public final class OnlineAccountService {
         playerId = null;
         restriction = null;
         clearFailed = false;
+        saveFailed = false;
         checkedSession = true;
         if (access != null) {
             try {
                 access.setDiscardSession(false);
-                access.clearUnresolvedRevocation(installationId);
             } catch (StorageException e) {
                 session.discard();
                 throw new AuthenticationException(Messages.SYNC_STATE_SAVE_FAILED, e);
@@ -210,6 +255,9 @@ public final class OnlineAccountService {
 
     public synchronized OnlineAccount getMe() throws AuthenticationException {
         verified = false;
+        if (saveFailed && playerId != null && restriction == SyncRestriction.REVOKED) {
+            checkRevocation();
+        }
         HttpTransport.Response response = personal(() -> session.get("/me"));
         String status;
         UUID returned;
@@ -238,7 +286,12 @@ public final class OnlineAccountService {
         if (!"ACTIVE".equals(status) && !"BLOCKED".equals(status) && !"DELETED".equals(status)) {
             throw accountDenied(SyncRestriction.INVALID_ACCOUNT, response.status());
         }
+        // A pre-identity refusal belongs only to that attempt. Never promote it to a pair.
+        if (playerId == null && restriction == SyncRestriction.REVOKED) {
+            restriction = null;
+        }
         playerId = returned;
+        saveFailed = pendingRevocations.contains(pair());
         if (!"ACTIVE".equals(status)) {
             SyncRestriction reason = "BLOCKED".equals(status) ? SyncRestriction.BLOCKED
                     : SyncRestriction.DELETED;
@@ -246,17 +299,16 @@ public final class OnlineAccountService {
         }
         if (access != null) {
             try {
+                checkRevocation();
+                if (access.revoked(playerId, installationId)) {
+                    throw accountDenied(SyncRestriction.REVOKED, 403);
+                }
+                // Independent housekeeping after a valid ACTIVE response. No player can own this marker.
                 if (access.revoked(null, installationId)) {
-                    access.revoke(playerId, installationId);
                     access.clearUnresolvedRevocation(installationId);
                 }
-                if (access.revoked(playerId, installationId)) {
-                    restriction = SyncRestriction.REVOKED;
-                    onRestriction.run();
-                    throw restriction.failure();
-                }
             } catch (StorageException e) {
-                throw new AuthenticationException(Messages.SYNC_STATE_LOAD_FAILED, e);
+                throw new AuthenticationException(e.getMessage(), e);
             }
         }
         HttpTransport.Response profileResponse = personal(() -> session.get("/me/profile", true));
@@ -266,7 +318,7 @@ public final class OnlineAccountService {
             throw new AuthenticationException(Messages.ONLINE_SESSION_EXPIRED, null, true);
         }
         verified = true;
-        return new OnlineAccount(status, playerId, player == null, player);
+        return new OnlineAccount(status, playerId, player == null, player, sessionIdentity.get());
     }
 
     public synchronized OnlinePlayer putProfile(String handle, String displayName)
@@ -295,6 +347,12 @@ public final class OnlineAccountService {
         return parsePlayer(personal(() -> session.putJson("/me/profile", body)).body());
     }
 
+    private void requireInstallation(UUID requested) throws AuthenticationException {
+        if (!installationId.equals(requested)) {
+            throw new AuthenticationException(Messages.ONLINE_SESSION_EXPIRED, null, true);
+        }
+    }
+
     public synchronized void registerInstallation(InstallationInfo installation)
             throws AuthenticationException {
         String body;
@@ -311,6 +369,7 @@ public final class OnlineAccountService {
         }
 
         if (access != null) {
+            requireInstallation(installation.installationId());
             checkPlayer(playerId);
         }
         HttpTransport.Response response = personal(() -> session.putJson(
@@ -359,6 +418,7 @@ public final class OnlineAccountService {
         addPlayer(players, game.bluePlayer(), submittedBySeat, playerId);
 
         if (access != null) {
+            requireInstallation(installationId);
             requireOwner(playerId);
         }
         HttpTransport.Response response = personal(() -> session.putJson(
@@ -370,6 +430,9 @@ public final class OnlineAccountService {
 
     public synchronized GameSubmissionStatus getGameSubmission(UUID gameId)
             throws AuthenticationException {
+        if (access != null) {
+            requireOwner(playerId);
+        }
         return parseSubmissionStatus(
                 personal(() -> session.get("/me/game-submissions/" + gameId)), gameId, false);
     }
@@ -399,6 +462,7 @@ public final class OnlineAccountService {
         verified = false;
         playerId = null;
         restriction = null;
+        saveFailed = false;
     }
 
     private OnlinePlayer parsePlayer(byte[] body) throws AuthenticationException {

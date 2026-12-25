@@ -16,7 +16,7 @@ public final class SyncAccessStore {
         this.database = database;
     }
 
-    // A denial from /me may precede the first known player ID of this session.
+    // A null player identifies the legacy marker for inspection and cleanup only.
     private String revocationKey(UUID player, UUID installation) {
         return "revoked." + (player == null ? "current-session" : player) + "." + installation;
     }
@@ -26,6 +26,9 @@ public final class SyncAccessStore {
     }
 
     public void revoke(UUID player, UUID installation) throws StorageException {
+        if (player == null || installation == null) {
+            throw new IllegalArgumentException("Revocation requires a player and installation");
+        }
         set(revocationKey(player, installation), true);
     }
 
@@ -42,25 +45,48 @@ public final class SyncAccessStore {
     }
 
     private boolean contains(String key) throws StorageException {
-        try (Connection connection = database.open();
-             PreparedStatement statement = connection.prepareStatement(
-                     "SELECT 1 FROM app_settings WHERE key=?")) {
-            statement.setString(1, "sync." + key);
-            try (ResultSet rs = statement.executeQuery()) {
-                return rs.next();
-            }
+        try (Connection connection = database.open()) {
+            return contains(connection, key);
         } catch (SQLException e) {
             throw new StorageException(Messages.SYNC_STATE_LOAD_FAILED, e);
         }
     }
 
-    private void set(String key, boolean value) throws StorageException {
-        try (Connection connection = database.open();
-             PreparedStatement statement = connection.prepareStatement(value
-                     ? "INSERT OR IGNORE INTO app_settings(key,value) VALUES (?, '1')"
-                     : "DELETE FROM app_settings WHERE key=?")) {
+    private boolean contains(Connection connection, String key) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT value FROM app_settings WHERE key=?")) {
             statement.setString(1, "sync." + key);
-            statement.executeUpdate();
+            try (ResultSet rs = statement.executeQuery()) {
+                if (!rs.next()) {
+                    return false;
+                }
+                if (!"1".equals(rs.getString(1))) {
+                    throw new SQLException("Unexpected synchronization setting");
+                }
+                return true;
+            }
+        }
+    }
+
+    private void set(String key, boolean value) throws StorageException {
+        try (Connection connection = database.open()) {
+            connection.setAutoCommit(false);
+            try {
+                if (contains(connection, key) != value) {
+                    try (PreparedStatement statement = connection.prepareStatement(value
+                            ? "INSERT INTO app_settings(key,value) VALUES (?, '1')"
+                            : "DELETE FROM app_settings WHERE key=? AND value='1'")) {
+                        statement.setString(1, "sync." + key);
+                        if (statement.executeUpdate() != 1 || contains(connection, key) != value) {
+                            throw new SQLException("Synchronization setting was not saved");
+                        }
+                    }
+                }
+                connection.commit();
+            } catch (SQLException failure) {
+                connection.rollback();
+                throw failure;
+            }
         } catch (SQLException e) {
             throw new StorageException(Messages.SYNC_STATE_SAVE_FAILED, e);
         }
