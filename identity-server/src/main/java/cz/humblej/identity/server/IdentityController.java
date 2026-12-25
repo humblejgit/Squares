@@ -19,14 +19,23 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/api/v1/me")
 public class IdentityController {
     private final IdentityService service;
+    private final InstallationLookup installations;
 
-    IdentityController(IdentityService service) {
+    IdentityController(IdentityService service, InstallationLookup installations) {
+        this.installations = installations;
         this.service = service;
     }
 
     @GetMapping
     public MeResponse getMe(@AuthenticationPrincipal Jwt jwt) {
         return service.getMe(jwt);
+    }
+
+    @GetMapping("/installations/{installationId}")
+    public InstallationVerification getInstallation(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable("installationId") String installationId) {
+        return installations.verify(jwt, installationId);
     }
 
     @PutMapping("/installations/{installationId}")

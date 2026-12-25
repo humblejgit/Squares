@@ -22,12 +22,26 @@ class IdentityValidationExceptionHandler {
 
     @ExceptionHandler(AccountAccessException.class)
     ResponseEntity<ProblemDetail> accountDenied(AccountAccessException exception, Locale locale) {
-        String key = "identity.api." + exception.code();
-        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.FORBIDDEN,
+        return problem(HttpStatus.FORBIDDEN, exception.code(), exception.code(), locale);
+    }
+
+    @ExceptionHandler(InstallationLookup.InvalidId.class)
+    ResponseEntity<ProblemDetail> invalidInstallationId(Locale locale) {
+        return problem(HttpStatus.BAD_REQUEST, "validation-failed", "invalid-request", locale);
+    }
+
+    @ExceptionHandler(InstallationLookup.NotRegistered.class)
+    ResponseEntity<ProblemDetail> installationNotRegistered(Locale locale) {
+        return problem(HttpStatus.NOT_FOUND, "installation-not-registered", "installation-not-registered", locale);
+    }
+
+    private ResponseEntity<ProblemDetail> problem(HttpStatus status, String code, String message, Locale locale) {
+        String key = "identity.api." + message;
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(status,
                 messages.getMessage(key + ".detail", null, locale));
         problem.setTitle(messages.getMessage(key + ".title", null, locale));
-        problem.setProperty("code", exception.code());
-        return ResponseEntity.status(HttpStatus.FORBIDDEN).body(problem);
+        problem.setProperty("code", code);
+        return ResponseEntity.status(status).body(problem);
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)

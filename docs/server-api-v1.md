@@ -110,7 +110,7 @@ zaregistruje pomoci `PUT /me/installations/{installationId}`. Posila pouze:
 - verzi `squares-core`,
 - locale a cas posledniho kontaktu.
 
-ID instalace lze zkopírovat. Samo o sobě neprokazuje totožnost. Server ověřuje
+Kopírování ID instalace z dialogu je plánované. Samo o sobě neprokazuje totožnost. Server ověřuje
 access token a aktuální stav účtu. Odvolání se vztahuje jen na dvojici účtu
 a instalace. Neodhlašuje uživatele a nemění ostatní instalace ani účty.
 
@@ -142,6 +142,7 @@ odvolání ani povolení instalace.
 - `GET /me` - stav uctu a centralni Player Identity bez herne specifickych dat.
 - `GET /me/profile` - vlastni Squares profil, nebo `404`, pokud jeste neexistuje.
 - `PUT /me/profile` - idempotentni vytvoreni nebo uplna aktualizace profilu.
+- `GET /me/installations/{installationId}` - pouze ověření vlastní registrace.
 - `PUT /me/installations/{installationId}` - registrace nebo aktualizace aktivní instalace.
 - `PUT /me/game-submissions/{gameId}` - idempotentni odeslani vysledku.
 - `GET /me/game-submissions/{gameId}` - stav synchronizace vysledku.
@@ -165,6 +166,45 @@ neplatný bearer 401 s výzvou Bearer a prázdným tělem. Při platném JWT
 může MVC odmítnout vadné UUID, chybějící hlavičku, nečitelný JSON nebo
 neplatná pole ještě před kontrolou účtu. Kontrola účtu předchází hledání
 osobního zdroje, kontrole instalace, kolizím profilu a porovnání podání.
+
+#### Ověření vlastní instalace (GET a odpovídající HEAD)
+
+`GET /api/v1/me/installations/{installationId}` vyžaduje bearer JWT a úplné
+hexadecimální UUID X ve tvaru 8-4-4-4-12 (i velká písmena). Po autentizaci
+vrací chybný formát 400 `validation-failed`. Účet A určí výhradně přesné
+`iss` a `sub`. Jeden SELECT v transakci pouze pro čtení ověří v tomto pořadí:
+
+1. Bez místního účtu vrátí 404 `installation-not-registered`. BLOCKED a DELETED
+   mají přednost před stavem instalace i její absencí. U ACTIVE znamená
+   otevřená blokace nebo skutečné odblokování v budoucnosti 403 `forbidden`.
+2. Chybějící A/X i samotná existence cizí B/X vrátí stejnou 404 jako chybějící účet.
+   Nenulové `revoked_at` vlastní dvojice vrátí 403 `installation-revoked`.
+3. Povolená A/X bez jednoznačné vazby v `player_identities` vrátí 403 `forbidden`.
+   Veřejný profil není nutný. Úspěch je 200 `application/json` přesně se třemi poli.
+
+```json
+{"playerId":"11111111-1111-4111-8111-111111111111","installationId":"22222222-2222-4222-8222-222222222222","status":"ALLOWED"}
+```
+
+Úspěch i chyby používají `Cache-Control: no-store`. Staré 200 se neobnovuje přes 304.
+Chyba DB je chyba serveru. GET nezakládá účet, hráče ani registraci, neaktualizuje
+poslední kontakt ani audit a neukončuje blokaci. I po plánovaném konci vrací
+BLOCKED 403 `account-blocked`, dokud jiná operace nebo plánovač nepotvrdí ACTIVE.
+Během změny může čtení vidět předchozí potvrzený stav. Nový dotaz po COMMIT
+vidí změnu. Výsledek nezaručuje přijetí hry. Oba PUT vše znovu ověří pod zámky.
+
+**Plánovaný desktop.** Teprve výslovná volba „Ověřit a pokračovat“ po povolení
+správcem umožní ověření. Obnovení synchronizace vyžaduje ve stejné ověřené relaci
+200, přesný tvar odpovědi, ALLOWED, shodu obou ID s místním hráčem a instalací
+a úspěšné místní uložení. Při nesouladu, 401/403/404, jiné odpovědi, výpadku
+či chybě uložení zůstane synchronizace zastavená. Rozhoduje HTTP stav spolu
+s kódem. Obecná 404 od proxy ani odmítnutí metody starším serverem neprokazují
+chybějící registraci. Bez automatického PUT, přenosu výsledků či změny ID.
+SESSION-01, STORE-01, obnova fronty, obě tlačítka včetně „Kopírovat ID instalace“,
+lokalizace dialogu i vizuální testy jsou plánované. Ztrátu novějšího odvolání
+obnovou starého snímku řeší samostatně RESTORE-01.
+
+#### Ostatní osobní operace
 
 První transakce zajišťuje existenci účtu a vazby OIDC. Až po jejím ukončení
 začne transakce osobní operace. Obě mohou postupně použít stejné připojení.

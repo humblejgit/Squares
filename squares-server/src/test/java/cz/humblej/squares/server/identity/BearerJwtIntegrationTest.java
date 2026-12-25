@@ -3,6 +3,8 @@ package cz.humblej.squares.server.identity;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -23,6 +25,7 @@ import com.nimbusds.jose.jwk.gen.RSAKeyGenerator;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -181,15 +184,18 @@ class BearerJwtIntegrationTest {
 
     private List<String> snapshot() {
         return jdbc.queryForList("""
-                SELECT row_to_json(a)::text FROM accounts a
-                UNION ALL SELECT row_to_json(b)::text FROM account_blocks b
-                UNION ALL SELECT row_to_json(i)::text FROM account_identities i
-                UNION ALL SELECT row_to_json(p)::text FROM player_identities p
-                UNION ALL SELECT row_to_json(s)::text FROM players s
-                UNION ALL SELECT row_to_json(i)::text FROM installations i
-                UNION ALL SELECT row_to_json(g)::text FROM games g
-                UNION ALL SELECT row_to_json(p)::text FROM game_players p
-                UNION ALL SELECT row_to_json(s)::text FROM game_submissions s
+                SELECT 'accounts:' || a.xmin::text || ':' || row_to_json(a)::text FROM accounts a
+                UNION ALL SELECT 'account_blocks:' || b.xmin::text || ':' || row_to_json(b)::text FROM account_blocks b
+                UNION ALL SELECT 'account_identities:' || i.xmin::text || ':' || row_to_json(i)::text FROM account_identities i
+                UNION ALL SELECT 'player_identities:' || p.xmin::text || ':' || row_to_json(p)::text FROM player_identities p
+                UNION ALL SELECT 'players:' || s.xmin::text || ':' || row_to_json(s)::text FROM players s
+                UNION ALL SELECT 'installations:' || i.xmin::text || ':' || row_to_json(i)::text FROM installations i
+                UNION ALL SELECT 'games:' || g.xmin::text || ':' || row_to_json(g)::text FROM games g
+                UNION ALL SELECT 'game_players:' || p.xmin::text || ':' || row_to_json(p)::text FROM game_players p
+                UNION ALL SELECT 'game_submissions:' || s.xmin::text || ':' || row_to_json(s)::text FROM game_submissions s
+                UNION ALL SELECT 'installation_events:' || e.xmin::text || ':' || row_to_json(e)::text FROM installation_events e
+                UNION ALL SELECT 'unscored_game_submissions:' || u.xmin::text || ':' || row_to_json(u)::text FROM unscored_game_submissions u
+                UNION ALL SELECT 'account_block_history_start:' || h.xmin::text || ':' || row_to_json(h)::text FROM account_block_history_start h
                 UNION ALL SELECT row_to_json(l)::text FROM casual_leaderboard l
                 ORDER BY 1
                 """, String.class);
@@ -226,6 +232,251 @@ class BearerJwtIntegrationTest {
     private static final String DEVICE = """
             {"platform":"ANDROID","appVersion":"1.0.0","coreVersion":"4.7.1","locale":"en"}
             """;
+
+    private record Registration(String token, UUID account, UUID player, UUID device) {}
+
+    private Registration register(UUID device) throws Exception {
+        var claims = claims();
+        var token = sign(claims, SIGNER);
+        authenticated(put(INSTALL + device).contentType(MediaType.APPLICATION_JSON).content(DEVICE), token)
+                .andExpect(status().isCreated());
+        return jdbc.queryForObject("""
+                SELECT account_id, player_id FROM account_identities JOIN player_identities USING (account_id)
+                WHERE issuer=? AND subject=?
+                """, (rs, row) -> new Registration(token, rs.getObject(1, UUID.class),
+                rs.getObject(2, UUID.class), device), ISSUER, claims.get("sub"));
+    }
+
+    private ResultActions verifyDevice(String token, String device, String language) throws Exception {
+        var before = snapshot();
+        var response = authenticated(get(INSTALL + device).header("Accept-Language", language)
+                .header("If-None-Match", "\"old\"").header("If-Modified-Since", "Wed, 21 Oct 2037 07:28:00 GMT"), token);
+        assertEquals(before, snapshot());
+        return response.andExpect(header().string("Cache-Control", org.hamcrest.Matchers.containsString("no-store")));
+    }
+
+    private void allowed(Registration r) throws Exception {
+        verifyDevice(r.token(), r.device().toString(), "en").andExpect(status().isOk())
+                .andExpect(content().contentType(MediaType.APPLICATION_JSON))
+                .andExpect(content().json("""
+                        {"playerId":"%s","installationId":"%s","status":"ALLOWED"}
+                        """.formatted(r.player(), r.device()), org.springframework.test.json.JsonCompareMode.STRICT));
+    }
+
+    @Test
+    void verifiesExistingInstallationWithoutProfile() throws Exception {
+        var r = register(UUID.randomUUID());
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM players WHERE player_id=?", Integer.class, r.player()));
+        allowed(r);
+        allowed(r);
+        var before = snapshot();
+        authenticated(get(INSTALL + r.device()).header("If-None-Match", "*"), r.token())
+                .andExpect(status().isOk()).andExpect(header().doesNotExist("ETag"))
+                .andExpect(header().doesNotExist("Last-Modified"));
+        assertEquals(before, snapshot());
+    }
+
+    private ResultActions problem(String token, String device, int http, String code, String language) throws Exception {
+        var response = verifyDevice(token, device, language).andExpect(status().is(http))
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.status").value(http))
+                .andExpect(jsonPath("$.code").value(code));
+        var body = mapper.readTree(response.andReturn().getResponse().getContentAsByteArray());
+        assertEquals(java.util.Set.of("title", "detail", "instance", "status", "code"), body.propertyNames());
+        assertEquals(INSTALL + device, body.get("instance").asString());
+        return response;
+    }
+
+    private void revoked(Registration r) throws Exception {
+        problem(r.token(), r.device().toString(), 403, "installation-revoked", "en")
+                .andExpect(jsonPath("$.title").value("Installation revoked"));
+    }
+
+    @Test
+    void isolatesRegistrationsAndNeverProvisions() throws Exception {
+        UUID x = UUID.randomUUID();
+        var other = register(x);
+        var a = register(UUID.randomUUID());
+        String unknown = sign(claims(), SIGNER);
+        String missing = "installation-not-registered";
+        for (String token : List.of(a.token(), unknown)) {
+            for (UUID id : List.of(x, UUID.randomUUID())) {
+                problem(token, id.toString(), 404, missing, "en")
+                        .andExpect(jsonPath("$.title").value("Installation is not registered"))
+                        .andExpect(jsonPath("$.detail").value("The installation is not registered for the authenticated account."));
+                problem(token, id.toString(), 404, missing, "cs")
+                        .andExpect(jsonPath("$.title").value("Instalace není zaregistrována"))
+                        .andExpect(jsonPath("$.detail").value("Instalace není zaregistrována k přihlášenému účtu."));
+            }
+        }
+        authenticated(submit(UUID.randomUUID(), x, a.player()), a.token())
+                .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value(missing));
+        var ax = new Registration(a.token(), a.account(), a.player(), x);
+        authenticated(put(INSTALL + x).contentType(MediaType.APPLICATION_JSON).content(DEVICE), a.token())
+                .andExpect(status().isCreated());
+        authenticated(put(INSTALL + x).contentType(MediaType.APPLICATION_JSON).content(DEVICE), a.token())
+                .andExpect(status().isOk());
+        revoke(ax);
+        revoked(ax);
+        allowed(other);
+        allowed(a);
+    }
+
+    @Test
+    void requiresFullUuidOnlyForLookup() throws Exception {
+        var r = register(UUID.fromString("abcdef01-abcd-4abc-8abc-abcdefabcdef"));
+        verifyDevice(r.token(), r.device().toString().toUpperCase(java.util.Locale.ROOT), "cs")
+                .andExpect(status().isOk()).andExpect(jsonPath("$.installationId").value(r.device().toString()));
+        for (String id : List.of("1-2-3-4-5", "bad", "g" + r.device().toString().substring(1))) {
+            problem(r.token(), id, 400, "validation-failed", "cs")
+                    .andExpect(jsonPath("$.title").value("Neplatný požadavek"));
+            problem(r.token(), id, 400, "validation-failed", "en")
+                    .andExpect(jsonPath("$.title").value("Invalid request"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"BLOCKED", "DELETED"})
+    void accountDenialPrecedesInstallationLookup(String state) throws Exception {
+        var r = register(UUID.randomUUID());
+        UUID y = UUID.randomUUID();
+        authenticated(put(INSTALL + y).contentType(MediaType.APPLICATION_JSON).content(DEVICE), r.token())
+                .andExpect(status().isCreated());
+        revoke(r);
+        if (state.equals("BLOCKED")) {
+            block(r);
+        } else {
+            jdbc.update("UPDATE accounts SET status='DELETED' WHERE account_id=?", r.account());
+        }
+        for (UUID device : List.of(r.device(), y, UUID.randomUUID())) {
+            problem(r.token(), device.toString(), 403,
+                    state.equals("BLOCKED") ? "account-blocked" : "account-deleted", "cs");
+        }
+    }
+
+    private void block(Registration r) {
+        assertEquals("CREATED", jdbc.queryForObject("SELECT block_account(?,?,'test','test')",
+                String.class, r.account(), UUID.randomUUID()));
+    }
+
+    @Test
+    void deniesInconsistentActiveAndMissingPlayerWithoutRepair() throws Exception {
+        var r = register(UUID.randomUUID());
+        block(r);
+        jdbc.update("UPDATE accounts SET status='ACTIVE' WHERE account_id=?", r.account());
+        problem(r.token(), r.device().toString(), 403, "forbidden", "en");
+        problem(r.token(), UUID.randomUUID().toString(), 403, "forbidden", "en");
+        jdbc.update("""
+                UPDATE account_blocks SET blocked_at=now()-interval '2 hours', scheduled_end_at=now()-interval '1 hour',
+                    unblocked_at=now()+interval '1 day', unblocked_by='test', unblock_reason='test' WHERE account_id=?
+                """, r.account());
+        problem(r.token(), r.device().toString(), 403, "forbidden", "en");
+        var missing = register(UUID.randomUUID());
+        jdbc.update("DELETE FROM player_identities WHERE account_id=?", missing.account());
+        problem(missing.token(), missing.device().toString(), 403, "forbidden", "en");
+    }
+
+    @Autowired private javax.sql.DataSource dataSource;
+
+    @Test
+    void dueBlockWaitsForCommittedExpiryAndKeepsRevocation() throws Exception {
+        var r = register(UUID.randomUUID());
+        UUID y = UUID.randomUUID();
+        authenticated(put(INSTALL + y).contentType(MediaType.APPLICATION_JSON).content(DEVICE), r.token())
+                .andExpect(status().isCreated());
+        revoke(r);
+        block(r);
+        try (Connection writer = dataSource.getConnection()) {
+            writer.setAutoCommit(false);
+            // The scheduler uses SKIP LOCKED. Hold the account before making its block due.
+            try (var lock = writer.prepareStatement("SELECT FROM accounts WHERE account_id=? FOR UPDATE")) {
+                lock.setObject(1, r.account());
+                try (var row = lock.executeQuery()) {
+                    assertTrue(row.next());
+                }
+            }
+            jdbc.update("""
+                    UPDATE account_blocks SET blocked_at=now()-interval '2 hours', scheduled_end_at=now()-interval '1 hour'
+                    WHERE account_id=?
+                    """, r.account());
+            assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+                problem(r.token(), r.device().toString(), 403, "account-blocked", "en");
+                problem(r.token(), y.toString(), 403, "account-blocked", "en");
+            });
+            try (var expire = writer.prepareStatement("SELECT expire_account(?)")) {
+                expire.setObject(1, r.account());
+                try (var row = expire.executeQuery()) {
+                    assertTrue(row.next());
+                    assertEquals("EXPIRED", row.getString(1));
+                }
+            }
+            writer.commit();
+        }
+        revoked(r);
+        allowed(new Registration(r.token(), r.account(), r.player(), y));
+    }
+
+    private void transition(Connection writer, Registration r, String action, long revision) throws Exception {
+        try (var sql = writer.prepareStatement("""
+                SELECT outcome FROM installation_transition(?,?,?,?,?,'tester','test')
+                """)) {
+            sql.setQueryTimeout(5);
+            sql.setObject(1, r.account());
+            sql.setObject(2, r.device());
+            sql.setString(3, action);
+            sql.setLong(4, revision);
+            sql.setObject(5, UUID.randomUUID());
+            try (var result = sql.executeQuery()) {
+                assertTrue(result.next());
+                assertEquals("APPLIED", result.getString(1));
+            }
+        }
+    }
+
+    private void revoke(Registration r) throws Exception {
+        try (Connection writer = dataSource.getConnection()) {
+            transition(writer, r, "REVOKE", 0);
+        }
+    }
+
+    @RepeatedTest(2)
+    void observesOnlyCommittedTransitionsAndPutRechecksAccess() throws Exception {
+        var r = register(UUID.randomUUID());
+        UUID game = UUID.randomUUID();
+        authenticated(profile(handle()), r.token()).andExpect(status().isCreated());
+        authenticated(submit(game, r.device(), r.player()), r.token()).andExpect(status().isCreated());
+        try (Connection writer = dataSource.getConnection()) {
+            writer.setAutoCommit(false);
+            for (boolean commit : List.of(false, true)) {
+                transition(writer, r, "REVOKE", 0);
+                assertTimeoutPreemptively(Duration.ofSeconds(5), () -> allowed(r));
+                if (commit) {
+                    writer.commit();
+                    revoked(r);
+                } else {
+                    writer.rollback();
+                    allowed(r);
+                }
+            }
+            var before = snapshot();
+            authenticated(put(INSTALL + r.device()).contentType(MediaType.APPLICATION_JSON).content(DEVICE), r.token())
+                    .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("installation-revoked"));
+            authenticated(submit(game, r.device(), r.player()), r.token())
+                    .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("installation-revoked"));
+            assertEquals(before, snapshot());
+            for (boolean commit : List.of(false, true)) {
+                transition(writer, r, "ALLOW", 1);
+                assertTimeoutPreemptively(Duration.ofSeconds(5), () -> revoked(r));
+                if (commit) {
+                    writer.commit();
+                    allowed(r);
+                } else {
+                    writer.rollback();
+                    revoked(r);
+                }
+            }
+        }
+    }
 
     @Test
     void freshBearerForSameAccountCannotRestoreRevokedRegistration() throws Exception {
@@ -498,7 +749,15 @@ class BearerJwtIntegrationTest {
             case OBJECT_EXPIRY -> claims.put("exp", Map.of("invalid", true));
         }
         var before = snapshot();
-        request(sign(claims, invalid == Invalid.SIGNATURE ? OTHER : SIGNER), null, output)
+        String invalidToken = sign(claims, invalid == Invalid.SIGNATURE ? OTHER : SIGNER);
+        verifyDevice(invalidToken, UUID.randomUUID().toString(), "en")
+                .andExpect(status().isUnauthorized())
+                .andExpect(header().string("WWW-Authenticate",
+                        org.hamcrest.Matchers.startsWith("Bearer error=\"invalid_token\"")))
+                .andExpect(header().doesNotExist("Content-Type"))
+                .andExpect(content().string(""))
+                .andExpect(result -> assertNull(result.getHandler()));
+        request(invalidToken, null, output)
                 .andExpect(status().isUnauthorized())
                 .andExpect(header().string("WWW-Authenticate",
                         org.hamcrest.Matchers.startsWith("Bearer error=\"invalid_token\"")))
@@ -511,6 +770,14 @@ class BearerJwtIntegrationTest {
     void missingBearerUsesLocalizedProblem(CapturedOutput output) throws Exception {
         var before = snapshot();
         for (boolean english : List.of(false, true)) {
+            mvc.perform(get(INSTALL + UUID.randomUUID()).header("Accept-Language", english ? "en" : "cs"))
+                    .andExpect(status().isUnauthorized())
+                    .andExpect(header().doesNotExist("WWW-Authenticate"))
+                    .andExpect(header().string("Cache-Control", org.hamcrest.Matchers.containsString("no-store")))
+                    .andExpect(content().contentType("application/problem+json"))
+                    .andExpect(jsonPath("$.code").value("unauthorized"))
+                    .andExpect(jsonPath("$.title").value(english
+                            ? "Authentication required" : "Vyžadováno přihlášení"));
             request(null, english ? "en" : null, output)
                     .andExpect(status().isUnauthorized())
                     .andExpect(header().doesNotExist("WWW-Authenticate"))
