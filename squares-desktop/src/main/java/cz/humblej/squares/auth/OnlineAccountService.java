@@ -73,6 +73,10 @@ public final class OnlineAccountService {
         return restriction;
     }
 
+    public String revocationWarning() {
+        return saveFailed ? Messages.text("SYNC_REVOCATION_SAVE_FAILED") : null;
+    }
+
     public String restrictionMessage() {
         SyncRestriction current = restriction;
         if (current == null) {

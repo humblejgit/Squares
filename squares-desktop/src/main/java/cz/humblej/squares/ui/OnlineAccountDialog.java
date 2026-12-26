@@ -7,6 +7,8 @@ import cz.humblej.squares.auth.OnlineAccount;
 import cz.humblej.squares.auth.OnlineAccountService;
 import cz.humblej.squares.auth.OnlinePlayer;
 import cz.humblej.squares.auth.SyncRestriction;
+import cz.humblej.squares.auth.RecoveryContext;
+import cz.humblej.squares.auth.RecoveryResult;
 import cz.humblej.squares.model.PlayerProfile;
 import cz.humblej.squares.persistence.PlayerIdentityStore;
 import cz.humblej.squares.persistence.ProfileServerLink;
@@ -68,20 +70,78 @@ public final class OnlineAccountDialog {
                             GameResultSyncService syncService) {
         OnlineAccountDialog accountDialog = new OnlineAccountDialog(
                 parent, service, localProfile, identityStore, installation, syncService);
-        String warning = service.consumeRestorationWarning();
-        if (warning != null) {
-            JOptionPane.showMessageDialog(parent,
-                    Messages.ONLINE_SESSION_RESTORE_FAILED,
-                    Messages.ONLINE_ACCOUNT_TITLE,
-                    JOptionPane.WARNING_MESSAGE);
-        }
-
-        if (service.hasSession()) {
-            accountDialog.loadAccount();
-        } else {
-            accountDialog.showSignedOut(service.restrictionMessage());
-        }
+        accountDialog.open();
         accountDialog.dialog.setVisible(true);
+    }
+
+    private boolean observeRecovery() {
+        Runnable completed = observeRecovery(syncService, dialog::dispose, panel -> {
+            // The first synchronous BUSY render precedes pack(). Never repack a closed window.
+            if (root.getComponentCount() == 0 || dialog.isDisplayable()) {
+                display(panel);
+            }
+        });
+        if (completed == null) {
+            return false;
+        }
+        dialog.addWindowListener(new java.awt.event.WindowAdapter() {
+            @Override public void windowClosed(java.awt.event.WindowEvent event) {
+                RecoveryFlow.detach(syncService, completed);
+            }
+        });
+        return true;
+    }
+
+    static Runnable observeRecovery(GameResultSyncService sync, Runnable close,
+                                    java.util.function.Consumer<JPanel> display) {
+        Runnable completed = () -> display.accept(recoveryNotice("FINISHED", null, null, null, close));
+        if (!RecoveryFlow.observe(sync, completed)) {
+            return null;
+        }
+        display.accept(recoveryNotice("BUSY", null, null, null, close));
+        return completed;
+    }
+
+    private void open() {
+        if (observeRecovery()) {
+            return;
+        }
+        showBusy(Messages.ONLINE_LOADING);
+        Object initial = syncService.sessionIdentity();
+        new SwingWorker<String, Void>() {
+            @Override protected String doInBackground() {
+                return service.consumeRestorationWarning();
+            }
+
+            @Override protected void done() {
+                if (!dialog.isDisplayable() || initial != syncService.sessionIdentity()) {
+                    dialog.dispose();
+                    return;
+                }
+                try {
+                    if (get() != null) {
+                        JOptionPane.showMessageDialog(dialog, Messages.ONLINE_SESSION_RESTORE_FAILED,
+                                Messages.ONLINE_ACCOUNT_TITLE, JOptionPane.WARNING_MESSAGE);
+                    }
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    dialog.dispose();
+                    return;
+                } catch (ExecutionException failed) {
+                    showNotice(Messages.ONLINE_SESSION_RESTORE_FAILED);
+                    return;
+                }
+                if (!dialog.isDisplayable() || initial != syncService.sessionIdentity()) {
+                    dialog.dispose();
+                } else if (observeRecovery()) {
+                    return;
+                } else if (service.hasSession()) {
+                    loadAccount();
+                } else {
+                    showSignedOut(service.restrictionMessage());
+                }
+            }
+        }.execute();
     }
 
     private void loadAccount() {
@@ -142,22 +202,25 @@ public final class OnlineAccountDialog {
     }
 
     private void showSignedOut(String information) {
-        root.removeAll();
+        display(signedOut(information, localProfile, installation, this::login, dialog::dispose));
+    }
+
+    private static JPanel signedOut(String information, PlayerProfile profile, InstallationInfo installation,
+                                    Runnable login, Runnable close) {
         String message = information == null
                 ? Messages.ONLINE_SIGNED_OUT
                 : information + "\n\n" + Messages.ONLINE_SIGNED_OUT;
-        message += "\n\n" + Messages.ONLINE_LOCAL_PROFILE + " " + localProfile.displayName()
+        message += "\n\n" + Messages.ONLINE_LOCAL_PROFILE + " " + profile.displayName()
                 + "\n" + Messages.ONLINE_INSTALLATION_ID + " " + installation.installationId();
-        root.add(new JLabel(toHtml(message), SwingConstants.CENTER), BorderLayout.CENTER);
+        JPanel panel = new JPanel(new BorderLayout(10, 10));
+        panel.add(new JLabel(toHtml(message), SwingConstants.CENTER), BorderLayout.CENTER);
+        panel.add(actions(login, null, close), BorderLayout.SOUTH);
+        return panel;
+    }
 
-        JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT));
-        JButton login = new JButton(Messages.ONLINE_LOGIN);
-        JButton close = new JButton(Messages.ONLINE_CLOSE);
-        login.addActionListener(event -> login());
-        close.addActionListener(event -> dialog.dispose());
-        buttons.add(login);
-        buttons.add(close);
-        root.add(buttons, BorderLayout.SOUTH);
+    private void display(JPanel panel) {
+        root.removeAll();
+        root.add(panel);
         refreshDialog();
     }
 
@@ -284,7 +347,7 @@ public final class OnlineAccountDialog {
                         return;
                     }
                     if (value != null && service.restriction() != null) {
-                        showUnavailable(service.restrictionMessage());
+                        showRestriction(null);
                         return;
                     }
                     link = loadedLink;
@@ -311,6 +374,10 @@ public final class OnlineAccountDialog {
 
     private void showFailure(AuthenticationException exception) {
         Diagnostics.failure(Diagnostics.Event.ACCOUNT, exception);
+        if (service.restriction() == SyncRestriction.REVOKED && service.hasSession()) {
+            showRestriction(null);
+            return;
+        }
         String message = service.failureMessage(exception);
         JOptionPane.showMessageDialog(dialog, message,
                 Messages.ONLINE_ACCOUNT_TITLE, JOptionPane.ERROR_MESSAGE);
@@ -321,6 +388,154 @@ public final class OnlineAccountDialog {
         } else {
             showSignedOut(message);
         }
+    }
+
+    private void showNotice(String message) {
+        root.removeAll();
+        root.add(new JLabel(toHtml(message), SwingConstants.CENTER), BorderLayout.CENTER);
+        JButton close = new JButton(Messages.ONLINE_CLOSE);
+        close.addActionListener(event -> dialog.dispose());
+        root.add(close, BorderLayout.SOUTH);
+        refreshDialog();
+    }
+
+    private void showRestriction(String notice) {
+        Object initial = displayedSession;
+        showBusy(Messages.ONLINE_LOADING);
+        new SwingWorker<RecoveryContext, Void>() {
+            @Override protected RecoveryContext doInBackground() {
+                return service.recoveryContext();
+            }
+
+            @Override protected void done() {
+                if (!dialog.isDisplayable() || initial != syncService.sessionIdentity()) {
+                    dialog.dispose();
+                    return;
+                }
+                try {
+                    RecoveryContext context = get();
+                    if (context == null || service.restriction() != SyncRestriction.REVOKED) {
+                        String reason = service.restrictionMessage();
+                        showUnavailable((notice == null ? "" : notice + "\n")
+                                + (reason == null ? RecoveryPanel.text("STALE") : reason));
+                        return;
+                    }
+                    String warning = service.revocationWarning();
+                    showRecovery(context, warning == null ? notice : notice == null ? warning : notice + "\n" + warning);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    dialog.dispose();
+                } catch (ExecutionException failure) {
+                    showUnavailable(RecoveryPanel.text("UNVERIFIED"));
+                }
+            }
+        }.execute();
+    }
+
+    private void showRecovery(RecoveryContext context, String notice) {
+        RecoveryPanel panel = new RecoveryPanel(context.playerId(), context.installationId(),
+                false, notice, RecoveryPanel::clipboard);
+        panel.logout.addActionListener(event -> logout());
+        panel.close.addActionListener(event -> dialog.dispose());
+        RecoveryFlow.bind(panel, context, service, syncService, () -> confirm(context),
+                () -> showNotice(RecoveryPanel.text("BUSY")), syncService::continueRecovery, dialog::isDisplayable, this::finished);
+        root.removeAll();
+        root.add(panel, BorderLayout.CENTER);
+        refreshDialog();
+    }
+
+    private boolean confirm(RecoveryContext context) {
+        if (displayedSession != syncService.sessionIdentity() || !dialog.isDisplayable()) {
+            dialog.dispose();
+            return false;
+        }
+        JDialog question = new JDialog(dialog, RecoveryPanel.text("CHECK"), true);
+        question.setDefaultCloseOperation(JDialog.DO_NOTHING_ON_CLOSE);
+        RecoveryPanel panel = new RecoveryPanel(context.playerId(), context.installationId(), true, null, null);
+        panel.setBorder(BorderFactory.createEmptyBorder(14, 14, 14, 14));
+        question.setContentPane(panel);
+        boolean[] accepted = {false};
+        panel.bindConfirmation(question.getRootPane(), () -> {
+            accepted[0] = true;
+            question.dispose();
+        }, question::dispose);
+        fit(question, java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds());
+        question.setLocationRelativeTo(dialog);
+        question.addWindowListener(panel.confirmationWindow());
+        question.setVisible(true);
+        if (!dialog.isDisplayable() || displayedSession != syncService.sessionIdentity()) {
+            dialog.dispose();
+            return false;
+        }
+        return accepted[0];
+    }
+
+    private void finished(RecoveryFlow.Outcome outcome) {
+        if (!dialog.isDisplayable()) {
+            return;
+        }
+        if (displayedSession != syncService.sessionIdentity()) {
+            if (!service.hasSession() && service.restriction() == SyncRestriction.DELETED) {
+                displayedSession = syncService.sessionIdentity();
+                showSignedOut(RecoveryPanel.text("DELETED") + "\n" + service.restrictionMessage());
+            } else {
+                dialog.dispose();
+            }
+            return;
+        }
+        if (outcome.result == RecoveryResult.LOGIN_REQUIRED) {
+            display(loginRequired(service, localProfile, installation, this::login, this::logout, dialog::dispose));
+        } else if (service.restriction() != null) {
+            showRestriction(outcome.message());
+        } else {
+            showNotice(outcome.message());
+        }
+    }
+
+    static JPanel loginRequired(OnlineAccountService service, PlayerProfile profile, InstallationInfo installation,
+                                Runnable login, Runnable logout, Runnable close) {
+        String warning = service.revocationWarning();
+        if (service.hasSession()) {
+            return recoveryNotice("LOGIN_REQUIRED", warning, login, logout, close);
+        }
+        String message = RecoveryPanel.text("LOGIN_REQUIRED") + (warning == null ? "" : "\n" + warning);
+        return signedOut(message, profile, installation, login, close);
+    }
+
+    static JPanel recoveryNotice(String key, String warning, Runnable login, Runnable logout, Runnable close) {
+        JPanel panel = new JPanel(new BorderLayout(10, 10));
+        String message = RecoveryPanel.text(key);
+        if (warning != null) {
+            message += "\n" + warning;
+        }
+        javax.swing.JTextArea description = new javax.swing.JTextArea(message, 0, 34);
+        description.setFont(new JLabel().getFont());
+        description.setLineWrap(true);
+        description.setWrapStyleWord(true);
+        description.setEditable(false);
+        description.setOpaque(false);
+        description.setSize(description.getPreferredSize().width, Short.MAX_VALUE);
+        panel.add(description, BorderLayout.CENTER);
+        panel.add(actions(login, logout, close), BorderLayout.SOUTH);
+        return panel;
+    }
+
+    private static JPanel actions(Runnable login, Runnable logout, Runnable close) {
+        JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT));
+        if (login != null) {
+            JButton signIn = new JButton(Messages.ONLINE_LOGIN);
+            signIn.addActionListener(event -> login.run());
+            buttons.add(signIn);
+        }
+        if (logout != null) {
+            JButton signOut = new JButton(Messages.ONLINE_LOGOUT);
+            signOut.addActionListener(event -> logout.run());
+            buttons.add(signOut);
+        }
+        JButton dismiss = new JButton(Messages.ONLINE_CLOSE);
+        dismiss.addActionListener(event -> close.run());
+        buttons.add(dismiss);
+        return buttons;
     }
 
     private void showUnavailable(String message) {

@@ -25,6 +25,7 @@ import cz.humblej.squares.codec.GameResultCodec;
 import cz.humblej.squares.persistence.GameStore;
 import cz.humblej.squares.persistence.GameResultRecorder;
 import cz.humblej.squares.ui.Messages;
+import cz.humblej.squares.ui.RecoveryHarness;
 import javax.swing.SwingUtilities;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.After;
@@ -78,6 +79,7 @@ public class SyncRestrictionTest {
     private volatile String meBody;
     private final List<String> submittedIds = new CopyOnWriteArrayList<>();
     private volatile boolean unauthorizedOnce;
+    private boolean cancelLogin;
     private volatile boolean failRefresh;
     private volatile String verificationBody;
     private volatile String verificationType = "application/json; charset=UTF-8";
@@ -174,6 +176,17 @@ public class SyncRestrictionTest {
             unauthorizedOnce = false;
             status = 401;
             body = "";
+        }
+        if ("put".equals(operation) && "hold-game".equals(deny)) {
+            arrived.countDown();
+            try {
+                if (!release.await(15, TimeUnit.SECONDS)) {
+                    throw new IOException("Game barrier timed out");
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException(interrupted);
+            }
         }
         if (status == 200 && "put".equals(operation)) {
             accepted.add(path.substring(path.lastIndexOf('/') + 1));
@@ -1203,6 +1216,239 @@ public class SyncRestrictionTest {
     }
 
     @Test
+    public void dialogCancelThenConfirmAfterRestart() throws Exception {
+        stopped();
+        restart(false);
+        rejected();
+        RecoveryHarness cancel = new RecoveryHarness();
+        cancel.click(account, sync, false);
+        assertEquals(0, cancel.starts.get());
+        assertEquals(Arrays.asList("me"), requests);
+        assertTrue(revoked(owner));
+        RecoveryHarness action = new RecoveryHarness();
+        action.release.countDown();
+        action.click(account, sync, true);
+        action.await("RESTORED/DONE");
+        assertEquals(Arrays.asList("me", "verify", "me", "profile", "installations", "put", "put", "put"), requests);
+        assertEquals(3, accepted.size());
+    }
+
+    @Test
+    public void dialogCloseDuringVerification() throws Exception {
+        holdVerification();
+        RecoveryHarness action = new RecoveryHarness();
+        action.release.countDown();
+        action.click(account, sync, true);
+        assertTrue(arrived.await(10, TimeUnit.SECONDS));
+        action.closeDuringWork(sync);
+        release.countDown();
+        action.await("RESTORED/DONE");
+        checkAfterClose();
+    }
+
+    private void checkAfterClose() throws Exception {
+        assertEquals(Arrays.asList("verify", "me", "profile", "installations", "put", "put", "put"), requests);
+        sync.synchronizeNow(false);
+        assertEquals(3, submissions.size());
+        assertEquals(3, accepted.size());
+        assertEquals(2, java.util.Collections.frequency(requests, "installations"));
+    }
+
+    @Test
+    public void dialogCloseBetweenSteps() throws Exception {
+        stopped();
+        RecoveryHarness action = new RecoveryHarness();
+        action.click(account, sync, true);
+        assertTrue(action.beforeContinue.await(10, TimeUnit.SECONDS));
+        action.closeDuringWork(sync);
+        action.release.countDown();
+        action.await("RESTORED/DONE");
+        checkAfterClose();
+    }
+
+    @Test
+    public void dialogCloseDuringBatch() throws Exception {
+        stopped();
+        deny = "hold-game";
+        arrived = new CountDownLatch(1);
+        RecoveryHarness action = new RecoveryHarness();
+        action.release.countDown();
+        action.click(account, sync, true);
+        assertTrue(arrived.await(10, TimeUnit.SECONDS));
+        action.closeDuringWork(sync);
+        release.countDown();
+        deny = null;
+        action.await("RESTORED/DONE");
+        checkAfterClose();
+    }
+
+    @Test
+    public void dialogChangedLoginDoesNotContinue() throws Exception {
+        stopped();
+        RecoveryHarness action = new RecoveryHarness();
+        action.click(account, sync, true);
+        assertTrue(action.beforeContinue.await(10, TimeUnit.SECONDS));
+        account.logout();
+        account.login();
+        account.logout();
+        loginPlayer = owner;
+        account.login();
+        action.release.countDown();
+        action.await("RESTORED/SKIPPED");
+        assertFalse(requests.contains("installations"));
+        assertTrue(submissions.isEmpty());
+    }
+
+    @Test
+    public void dialogTransferFailureAndNewRevocation() throws Exception {
+        for (int status : new int[]{403, 503}) {
+            deniedStatus = 403;
+            stopped();
+            deny("installations", "installation-revoked");
+            deniedStatus = status;
+            RecoveryHarness action = new RecoveryHarness();
+            action.release.countDown();
+            action.click(account, sync, true);
+            action.await("RESTORED/FAILED");
+            assertEquals(status == 403, revoked(owner));
+            assertEquals(Arrays.asList("verify", "me", "profile", "installations"), requests);
+            if (status == 503) {
+                assertEquals(60000L, scheduledMillis);
+            }
+        }
+    }
+
+    @Test
+    public void dialogFailedCheckNeverRegisters() throws Exception {
+        stopped();
+        deny("verify", "installation-not-registered");
+        deniedStatus = 404;
+        RecoveryHarness action = new RecoveryHarness();
+        action.click(account, sync, true);
+        action.await("NOT_REGISTERED/null");
+        assertEquals(Arrays.asList("verify"), requests);
+        assertTrue(revoked(owner));
+    }
+
+    @Test
+    public void dialogStorageWarningSurvivesFailedCheck() throws Exception {
+        setupQueue();
+        rejectWrites(true);
+        deny("installations", "installation-revoked");
+        rejected();
+        RecoveryHarness action = new RecoveryHarness();
+        action.click(account, sync, true);
+        action.await("STORAGE_ERROR/null");
+        assertNotNull(account.revocationWarning());
+        assertEquals(Arrays.asList("me", "profile", "installations"), requests);
+        assertTrue(submissions.isEmpty());
+    }
+
+    @Test
+    public void dialogRetained() throws Exception {
+        loginRequired(false);
+    }
+
+    @Test
+    public void dialogLost() throws Exception {
+        loginRequired(true);
+    }
+
+    private void loginRequired(boolean lost) throws Exception {
+        stopped();
+        Object initial = sync.sessionIdentity();
+        deny("verify", "installation-revoked");
+        deniedStatus = 401;
+        failRefresh = lost;
+        RecoveryHarness action = new RecoveryHarness();
+        action.click(account, sync, true);
+        action.await("LOGIN_REQUIRED/null");
+        assertEquals(!lost, account.hasSession());
+        if (!lost) assertSame(initial, sync.sessionIdentity());
+        assertEquals(1, refreshes);
+        assertEquals(lost ? Arrays.asList("verify") : Arrays.asList("verify", "verify"), requests);
+        action.inspectLogin(account, profile, installation, !lost);
+        if (!lost) {
+            cancelLogin = true;
+            try {
+                account.login();
+                fail("Expected cancellation");
+            } catch (AuthenticationException cancelled) {
+                assertSame(initial, sync.sessionIdentity());
+                assertTrue(account.hasSession());
+                assertEquals(SyncRestriction.REVOKED, account.restriction());
+            }
+            account.logout();
+            assertFalse(account.hasSession());
+        }
+        assertTrue(revoked(owner));
+        checkRows("PENDING0", "PENDING0", "PENDING0");
+        assertEquals(lost ? 1 : 2, requests.size());
+    }
+
+    @Test public void dialogReopened() throws Exception { reopened("get"); }
+    @Test public void dialogReopenedFailure() throws Exception { reopened("error"); }
+    @Test public void dialogReopenedDuringPut() throws Exception { reopened("put"); }
+    @Test public void dialogReopenedBetweenSteps() throws Exception { reopened("between"); }
+    @Test public void dialogReopenedChangedAccount() throws Exception { reopened("switch"); }
+
+    private void reopened(String phase) throws Exception {
+        boolean between = phase.equals("between") || phase.equals("switch");
+        if (between || phase.equals("put")) {
+            stopped();
+            if (!between) {
+                deny = "hold-game";
+                arrived = new CountDownLatch(1);
+            }
+        } else {
+            holdVerification();
+            if (phase.equals("error")) {
+                deniedStatus = 503;
+                OutboxEvent event = store.claimNext(owner, NOW, true);
+                store.markRetry(owner, event.eventId(), "temporary", NOW.plusSeconds(60), null);
+            }
+        }
+        RecoveryHarness action = new RecoveryHarness();
+        List<String> original = contents();
+        if (!between) action.release.countDown();
+        action.click(account, sync, true);
+        try {
+            assertTrue((between ? action.beforeContinue : arrived).await(10, TimeUnit.SECONDS));
+            action.closeDuringWork(sync);
+            RecoveryHarness early = new RecoveryHarness();
+            early.reopen(sync, true);
+            action.reopen(sync, false);
+            if (phase.equals("switch")) {
+                account.logout();
+                account.login();
+                assertFalse(revoked(other));
+            }
+            deny = null;
+            release.countDown();
+            action.release.countDown();
+            action.await(null);
+            early.checkFinished(true);
+            action.checkFinished(false);
+            if (phase.equals("error")) {
+                assertEquals(Arrays.asList("verify"), requests);
+                assertTrue(revoked(owner));
+                assertEquals(original, contents());
+                assertEquals(NOW.plusSeconds(60), store.summary(owner).nextRetry());
+                checkRows("RETRY1", "PENDING0", "PENDING0");
+            } else if (phase.equals("switch")) {
+                assertEquals(Arrays.asList("verify", "me", "profile"), requests);
+                assertTrue(submissions.isEmpty());
+                checkRows("PENDING0", "PENDING0", "PENDING0");
+            } else {
+                checkAfterClose();
+            }
+        } finally {
+            release.countDown();
+            action.release.countDown();
+        }
+    }
+
+    @Test
     public void everyForbiddenPreflightLeavesAllRowsUntouched() throws Exception {
         List<String> sequence = Arrays.asList("me", "profile", "installations");
         for (String code : PROBLEMS) {
@@ -1829,7 +2075,8 @@ public class SyncRestrictionTest {
     }
 
     private final class Login implements OidcTokenClient {
-        @Override public TokenSet login() {
+        @Override public TokenSet login() throws AuthenticationException {
+            if (cancelLogin) throw new AuthenticationException("Cancelled");
             current = loginPlayer == null ? other : loginPlayer;
             return new TokenSet(UUID.randomUUID().toString(), null, null, NOW.plusSeconds(900));
         }

@@ -81,8 +81,16 @@ instalaci povolil, může se přenos obnovit bez dalšího potvrzení uživatele
 
 ### Výslovné ověření po povolení instalace správcem
 
-Desktopová služba podporuje výslovné ověření. Ovládání v dialogu zatím
-není zapojené. Přihlášení, časovač ani běžný pokus o synchronizaci
+Při odvolání otevři dialog online účtu. Tlačítkem „Kopírovat ID instalace“
+zkopíruješ pouze ID instalace. Pokud schránka není dostupná, označ a zkopíruj
+ID ručně. Předej ho správci a požádej o povolení přístupu. Potom zvol
+„Ověřit a pokračovat“, zkontroluj obě ID a potvrď. Výchozí volba „Zrušit“
+nic neodesílá. Po potvrzení můžeš okno zavřít. Kontrola a případný přenos
+čekajících výsledků doběhnou na pozadí. Okno otevřené během této práce
+oznámí pouze její konec. Aktuální stav zjistíš dalším otevřením účtu.
+Pokud server i po obnově přihlášení vrátí 401 a místní relace trvá,
+můžeš se znovu přihlásit nebo se odhlásit. Tím se přístup neobnoví. Při neúspěšném ověření je potřeba
+nové potvrzení. Přihlášení, časovač ani běžný pokus o synchronizaci
 ověřovací GET nevolají. Ověření nemění oprávnění na serveru.
 
 1. `OnlineAccountService.recoveryContext()` vrátí pro známé odvolání hráče
