@@ -20,6 +20,7 @@ import cz.humblej.identity.model.InstallationInfo;
 import cz.humblej.squares.auth.GameSubmissionStatus;
 import cz.humblej.squares.auth.OnlineAccount;
 import cz.humblej.squares.auth.OnlineAccountService;
+import cz.humblej.squares.auth.RecoveryContext;
 import cz.humblej.squares.auth.SyncRestriction;
 import cz.humblej.squares.codec.GameResultCodec;
 import cz.humblej.squares.model.GameResult;
@@ -46,6 +47,8 @@ public final class GameResultSyncService {
     private int transientFailures;
     private volatile SyncRestriction paused;
     private volatile long pauseVersion;
+    private volatile RecoveryContext continuation;
+    private volatile long recoveryVersion;
     private long timerGeneration;
     private final Object timerLock = new Object();
     private final AtomicBoolean backgroundRunning = new AtomicBoolean();
@@ -57,6 +60,7 @@ public final class GameResultSyncService {
     private void sessionChanged() {
         synchronized (timerLock) {
             session = new Object();
+            continuation = null;
             paused = null;
             transientFailures = 0;
             backgroundRequested.set(null);
@@ -68,6 +72,7 @@ public final class GameResultSyncService {
     // an active batch may already be waiting for the account service.
     private void pause(SyncRestriction reason) {
         synchronized (timerLock) {
+            continuation = null;
             paused = reason;
             pauseVersion++;
             backgroundRequested.set(null);
@@ -86,7 +91,7 @@ public final class GameResultSyncService {
                                  InstallationInfo installation, Clock clock, ScheduledExecutorService executor) {
         this(new OnlineAccountGateway(accountService), store, installation, clock, executor);
         accountService.configureSync(store.accessStore(), installation.installationId(),
-                () -> pause(accountService.restriction()), this::sessionChanged, this::sessionIdentity);
+                () -> pause(accountService.restriction()), this::sessionChanged, this::sessionIdentity, this::recovered);
     }
 
     GameResultSyncService(AccountGateway accountService,
@@ -114,9 +119,37 @@ public final class GameResultSyncService {
         this.executor = executor;
     }
 
+    // Called with the account monitor held. Never take the batch monitor from this callback.
+    private void recovered(RecoveryContext context) {
+        synchronized (timerLock) {
+            continuation = context;
+            recoveryVersion++;
+            pauseVersion++;
+            paused = null;
+            transientFailures = 0;
+            backgroundRequested.set(null);
+            scheduleWakeup(null);
+        }
+    }
+
+    /** Consume the release once, then run ordinary preflight without forcing deferred submissions. */
+    public synchronized boolean continueRecovery(RecoveryContext context)
+            throws AuthenticationException, StorageException {
+        Object initial;
+        synchronized (timerLock) {
+            if (context == null || context != continuation) {
+                return false;
+            }
+            initial = session;
+            continuation = null;
+        }
+        synchronize(null, false, initial);
+        return true;
+    }
+
     public void synchronizeInBackground() {
         synchronized (timerLock) {
-            if (paused != null || !accountService.hasSession()) {
+            if (paused != null || continuation != null || !accountService.hasSession()) {
                 return;
             }
             backgroundRequested.set(session);
@@ -161,8 +194,12 @@ public final class GameResultSyncService {
 
     public SyncSummary synchronizeNow(boolean includeDeferred, Object initial)
             throws AuthenticationException, StorageException {
+        long recovery = recoveryVersion;
         long requested = pauseVersion;
         synchronized (this) {
+            if (recovery != recoveryVersion) {
+                throw SyncRestriction.REVOKED.failure();
+            }
             SyncRestriction stopped = paused;
             if (stopped != null && requested != pauseVersion) {
                 throw stopped.failure();
@@ -177,7 +214,13 @@ public final class GameResultSyncService {
 
     public void synchronizeVerified(OnlineAccount account, Object initial)
             throws AuthenticationException, StorageException {
-        synchronize(account, false, initial);
+        long recovery = recoveryVersion;
+        synchronized (this) {
+            if (recovery != recoveryVersion) {
+                throw SyncRestriction.REVOKED.failure();
+            }
+            synchronize(account, false, initial);
+        }
     }
 
     private synchronized SyncSummary synchronize(OnlineAccount verified, boolean includeDeferred, Object initial)
@@ -187,6 +230,9 @@ public final class GameResultSyncService {
             UUID playerId;
             synchronized (accountService.sessionLock()) {
                 requireSession(initial);
+                if (continuation != null) {
+                    throw SyncRestriction.REVOKED.failure();
+                }
                 if (verified != null && !verified.belongsTo(initial)) {
                     throw new AuthenticationException(Messages.ONLINE_SESSION_EXPIRED, null, true);
                 }
@@ -216,7 +262,7 @@ public final class GameResultSyncService {
             synchronized (timerLock) {
                 // A personal request can already have installed its own restriction
                 // (including a legacy HTTP 200). Never overwrite that decision.
-                if (initial == session && before == pauseVersion) {
+                if (initial == session && before == pauseVersion && continuation == null) {
                     if (failure.httpStatus() == 403) {
                         pause(SyncRestriction.from(failure));
                     } else if (!failure.sessionExpired() && !isPermanent(failure)

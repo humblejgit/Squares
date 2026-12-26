@@ -33,7 +33,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 /** Squares-specific mapping built on the reusable authenticated identity session. */
 public final class OnlineAccountService {
@@ -50,12 +52,16 @@ public final class OnlineAccountService {
     private final Set<String> pendingRevocations = new HashSet<>();
     private volatile boolean saveFailed;
     private Supplier<Object> sessionIdentity = () -> null;
+    private RecoveryContext confirmation;
+    private Consumer<RecoveryContext> onRecovered;
     private Runnable onRestriction = () -> { };
 
     private Runnable onSessionChange = () -> { };
 
     public void configureSync(SyncAccessStore access, UUID installationId, Runnable onRestriction,
-                              Runnable onSessionChange, Supplier<Object> sessionIdentity) {
+                              Runnable onSessionChange, Supplier<Object> sessionIdentity,
+                              Consumer<RecoveryContext> onRecovered) {
+        this.onRecovered = onRecovered;
         this.sessionIdentity = sessionIdentity;
         this.onSessionChange = onSessionChange;
         this.access = access;
@@ -115,6 +121,7 @@ public final class OnlineAccountService {
                 throw failure;
             }
             verified = false;
+            confirmation = null;
             restriction = reason;
             if (reason == SyncRestriction.DELETED) {
                 forgetDeletedAccount();
@@ -124,6 +131,115 @@ public final class OnlineAccountService {
             }
             onRestriction.run();
             throw new AuthenticationException(restrictionMessage(), null, false, 403, failure.problemCode());
+        }
+    }
+
+    /** No network or storage access. A missing player cannot support confirmation. */
+    public synchronized RecoveryContext recoveryContext() {
+        if (restriction != SyncRestriction.REVOKED || playerId == null || access == null || !hasSession()) {
+            return null;
+        }
+        if (confirmation == null) {
+            confirmation = new RecoveryContext(playerId, installationId, sessionIdentity.get());
+        }
+        return confirmation;
+    }
+
+    private boolean current(RecoveryContext context) {
+        return context != null && context == confirmation && restriction == SyncRestriction.REVOKED
+                && hasSession() && context.matches(playerId, installationId, sessionIdentity.get());
+    }
+
+    /** Explicit user action only. Serialize with login/logout, never hold SQLite across HTTP. */
+    public synchronized RecoveryResult verifyRecovery(RecoveryContext context) {
+        if (!current(context)) {
+            return RecoveryResult.STALE;
+        }
+        try {
+            if (pendingRevocations.contains(pair())) {
+                persistRevocation();
+                if (saveFailed) {
+                    return RecoveryResult.STORAGE_ERROR;
+                }
+            }
+            if (!access.revoked(playerId, installationId)) {
+                return retainRevocation();
+            }
+            HttpTransport.Response response;
+            try {
+                response = session.get("/me/installations/" + installationId);
+            } catch (AuthenticationException failure) {
+                if (failure.sessionExpired() || !hasSession() || failure.httpStatus() == 401) {
+                    return RecoveryResult.LOGIN_REQUIRED;
+                }
+                if (!current(context)) {
+                    return RecoveryResult.STALE;
+                }
+                return recoveryFailure(failure);
+            }
+            if (!current(context)) {
+                return RecoveryResult.STALE;
+            }
+            if (!allowed(response, context)) {
+                return RecoveryResult.UNVERIFIED;
+            }
+            // The account monitor protects the checked generation through commit and publication.
+            access.removeRevocation(playerId, installationId);
+            restriction = null;
+            verified = false;
+            onRecovered.accept(context);
+            return RecoveryResult.RESTORED;
+        } catch (StorageException failure) {
+            return retainRevocation();
+        } finally {
+            confirmation = null;
+        }
+    }
+
+    private RecoveryResult retainRevocation() {
+        // Even a failed commit may have taken effect. Re-establish the guard before another check.
+        pendingRevocations.add(pair());
+        saveFailed = true;
+        return RecoveryResult.STORAGE_ERROR;
+    }
+
+    private RecoveryResult recoveryFailure(AuthenticationException failure) {
+        SyncRestriction reason = SyncRestriction.from(failure);
+        if (reason == SyncRestriction.BLOCKED || reason == SyncRestriction.DELETED) {
+            accountDenied(reason, 403);
+            return reason == SyncRestriction.BLOCKED ? RecoveryResult.BLOCKED : RecoveryResult.DELETED;
+        }
+        if (reason == SyncRestriction.REVOKED) {
+            return RecoveryResult.REVOKED;
+        }
+        if (failure.httpStatus() == 404 && "installation-not-registered".equals(failure.problemCode())) {
+            return RecoveryResult.NOT_REGISTERED;
+        }
+        return RecoveryResult.UNVERIFIED;
+    }
+
+    private static final String MEDIA_TOKEN = "[!#$%&'*+.^_\u0060|~0-9a-z-]+";
+    private static final Pattern JSON_MEDIA = Pattern.compile(
+            "application/json(?:[ \\t]*;[ \\t]*" + MEDIA_TOKEN + "=(?:" + MEDIA_TOKEN + "|\"[^\"\\r\\n]*\"))*",
+            Pattern.CASE_INSENSITIVE);
+
+    private boolean allowed(HttpTransport.Response response, RecoveryContext context) {
+        String media = response.singleHeader("Content-Type");
+        if (response.status() != 200 || media == null || !JSON_MEDIA.matcher(media).matches()) {
+            return false;
+        }
+        try {
+            JsonNode json = mapper.reader()
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+                    .readTree(response.body());
+            // Comparing canonical strings also rejects shortened UUIDs accepted by UUID.fromString.
+            return json != null && json.isObject() && json.size() == 3
+                    && "ALLOWED".equals(json.path("status").textValue())
+                    && context.playerId().toString().equalsIgnoreCase(json.path("playerId").textValue())
+                    && context.installationId().toString().equalsIgnoreCase(json.path("installationId").textValue());
+        } catch (IOException invalid) {
+            return false;
         }
     }
 
@@ -153,6 +269,7 @@ public final class OnlineAccountService {
     }
 
     private AuthenticationException accountDenied(SyncRestriction reason, int httpStatus) {
+        confirmation = null;
         restriction = reason;
         if (reason == SyncRestriction.DELETED) {
             forgetDeletedAccount();
@@ -235,6 +352,7 @@ public final class OnlineAccountService {
 
     public synchronized OnlineAccount login() throws AuthenticationException {
         session.login();
+        confirmation = null;
         onSessionChange.run();
         verified = false;
         playerId = null;
@@ -458,6 +576,7 @@ public final class OnlineAccountService {
 
     public synchronized void logout() {
         session.logout();
+        confirmation = null;
         onSessionChange.run();
         verified = false;
         playerId = null;

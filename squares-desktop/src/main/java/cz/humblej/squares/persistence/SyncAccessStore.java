@@ -32,6 +32,14 @@ public final class SyncAccessStore {
         set(revocationKey(player, installation), true);
     }
 
+    /** Unlike legacy cleanup, this requires a present, valid marker in the deleting transaction. */
+    public void removeRevocation(UUID player, UUID installation) throws StorageException {
+        if (player == null || installation == null) {
+            throw new IllegalArgumentException("Revocation requires a player and installation");
+        }
+        set(revocationKey(player, installation), false, true);
+    }
+
     public void clearUnresolvedRevocation(UUID installation) throws StorageException {
         set(revocationKey(null, installation), false);
     }
@@ -69,10 +77,18 @@ public final class SyncAccessStore {
     }
 
     private void set(String key, boolean value) throws StorageException {
+        set(key, value, false);
+    }
+
+    private void set(String key, boolean value, boolean requirePresent) throws StorageException {
         try (Connection connection = database.open()) {
             connection.setAutoCommit(false);
             try {
-                if (contains(connection, key) != value) {
+                boolean present = contains(connection, key);
+                if (requirePresent && !present) {
+                    throw new SQLException("Missing revocation");
+                }
+                if (present != value) {
                     try (PreparedStatement statement = connection.prepareStatement(value
                             ? "INSERT INTO app_settings(key,value) VALUES (?, '1')"
                             : "DELETE FROM app_settings WHERE key=? AND value='1'")) {

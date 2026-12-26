@@ -79,6 +79,34 @@ a zápis do SQLite jsou oddělené operace. Po ukončení klienta bez uloženéh
 zákazu rozhoduje nové ověření účtu a registrace. Pokud server mezitím
 instalaci povolil, může se přenos obnovit bez dalšího potvrzení uživatele.
 
+### Výslovné ověření po povolení instalace správcem
+
+Desktopová služba podporuje výslovné ověření. Ovládání v dialogu zatím
+není zapojené. Přihlášení, časovač ani běžný pokus o synchronizaci
+ověřovací GET nevolají. Ověření nemění oprávnění na serveru.
+
+1. `OnlineAccountService.recoveryContext()` vrátí pro známé odvolání hráče
+   a instalace neměnný kontext i bez veřejného profilu, jinak `null`.
+   Samotné získání kontextu nic neodesílá. Při zrušení jej stačí zahodit.
+2. Teprve po potvrzení uživatelem zavolá klient mimo vlákno UI
+   `verifyRecovery(context)`. Neuložený zákaz se musí nejprve uložit.
+   Jen čerstvá odpověď 200 JSON s přesně odpovídajícími ID a stavem
+   ALLOWED ve stejné relaci dovolí odstranit konkrétní příznak v SQLite.
+   Chyba včetně obecné 404 nebo odmítnutí metody starším serverem
+   nepovolí přenos. Při dalším pokusu je nutné nové potvrzení.
+3. Pouze při `RecoveryResult.RESTORED` zavolá klient jednou
+   `GameResultSyncService.continueRecovery(context)` se stejným objektem.
+   Do té doby nelze tento krok nahradit obecným opakováním. Změna relace
+   nebo nové omezení pokračování zneplatní. Běžný tok znovu zkontroluje
+   účet, profil a registraci. Ověření samo neodesílá hry ani nezaručuje
+   jejich přijetí. Dočasné chyby přenosu se řídí pravidly běžné fronty.
+
+Při chybě odstranění příznaku drží klient zákaz i v paměti. Při nejasném
+výsledku COMMIT může být po ukončení procesu na disku už jen nový stav.
+Bez dochovaného příznaku platí výše uvedená hranice obnovy po restartu.
+
+### Další pravidla synchronizace
+
 Starší server může při kontrole účtu vrátit HTTP 200 a stav BLOCKED nebo
 DELETED. Klient v tom případě postupuje stejně jako při odpovídajícím
 odmítnutí přístupu. Jen platná odpověď se stavem ACTIVE umožní pokračovat

@@ -78,6 +78,10 @@ public class SyncRestrictionTest {
     private volatile String meBody;
     private final List<String> submittedIds = new CopyOnWriteArrayList<>();
     private volatile boolean unauthorizedOnce;
+    private volatile boolean failRefresh;
+    private volatile String verificationBody;
+    private volatile String verificationType = "application/json; charset=UTF-8";
+    private volatile String verificationPath;
     private int refreshes;
     private volatile String deny;
     private volatile String problem;
@@ -129,6 +133,16 @@ public class SyncRestrictionTest {
             body = "{\"gameId\":\"" + id + "\",\"submissionStatus\":\""
                     + (peer ? "PENDING_PEER" : "ACCEPTED") + "\",\"verificationStatus\":\"UNVERIFIED\","
                     + "\"ranked\":false,\"receivedAt\":\"" + NOW + "\",\"updatedAt\":\"" + NOW + "\"}";
+        } else if ("installations".equals(operation) && "GET".equals(exchange.getRequestMethod())) {
+            operation = "verify";
+            verificationPath = exchange.getRequestURI().toString();
+            body = verificationBody == null ? allowedJson() : verificationBody;
+            if (verificationType != null) {
+                exchange.getResponseHeaders().add("Content-Type", verificationType);
+            }
+            if (deniedStatus == 302) {
+                exchange.getResponseHeaders().add("Location", "/api/v1/me");
+            }
         } else if ("installations".equals(operation)) {
             body = "{\"installationId\":\"" + installation.installationId() + "\"}";
         } else {
@@ -147,7 +161,7 @@ public class SyncRestrictionTest {
             if (arrived != null) {
                 arrived.countDown();
                 try {
-                    if (!release.await(10, TimeUnit.SECONDS)) {
+                    if (!release.await("verify".equals(operation) ? 35 : 10, TimeUnit.SECONDS)) {
                         throw new IOException("Timed out waiting for concurrent request");
                     }
                 } catch (InterruptedException e) {
@@ -156,7 +170,7 @@ public class SyncRestrictionTest {
                 }
             }
         }
-        if (unauthorizedOnce && "installations".equals(operation)) {
+        if (unauthorizedOnce && ("installations".equals(operation) || "verify".equals(operation))) {
             unauthorizedOnce = false;
             status = 401;
             body = "";
@@ -731,6 +745,461 @@ public class SyncRestrictionTest {
         assertEquals(1, java.util.Collections.frequency(requests, "status"));
         assertEquals(3L, store.summary(owner, NOW).pendingPeer());
         checkRows("SENT1", "SENT1", "SENT1");
+    }
+
+    private String allowedJson() {
+        return "{\"playerId\":\"" + current + "\",\"installationId\":\""
+                + installation.installationId() + "\",\"status\":\"ALLOWED\"}";
+    }
+
+    private RecoveryContext stopped() throws Exception {
+        setupQueue();
+        deny("installations", "installation-revoked");
+        rejected();
+        deny = null;
+        requests.clear();
+        trace.clear();
+        return account.recoveryContext();
+    }
+
+    @Test
+    public void recoveryContextAfterRestartNeedsNeitherProfileNorRegistration() throws Exception {
+        stopped();
+        restart(false);
+        assertNull(account.recoveryContext());
+        rejected();
+        RecoveryContext context = account.recoveryContext();
+        assertEquals(owner, context.playerId());
+        assertEquals(installation.installationId(), context.installationId());
+        // Cancel by discarding the context. Ordinary operations must never perform verification.
+        sync.synchronizeInBackground();
+        executor.submit(() -> {}).get(5, TimeUnit.SECONDS);
+        rejected();
+        assertEquals(Arrays.asList("me"), requests);
+        assertTrue(revoked(owner));
+        checkRows("PENDING0", "PENDING0", "PENDING0");
+        assertEquals(RecoveryResult.RESTORED, account.verifyRecovery(account.recoveryContext()));
+        assertEquals(Arrays.asList("me", "verify"), requests);
+    }
+
+    @Test
+    public void recoveryChangesOnlyOneFlagAndContinuesOnce() throws Exception {
+        RecoveryContext context = stopped();
+        UUID x = installation.installationId();
+        UUID y = UUID.randomUUID();
+        store.accessStore().revoke(other, x);
+        store.accessStore().revoke(owner, y);
+        List<String> original = contents();
+        assertEquals(RecoveryResult.RESTORED, account.verifyRecovery(context));
+        assertEquals("/api/v1/me/installations/" + x, verificationPath);
+        assertEquals(Arrays.asList("A GET verify"), trace);
+        assertNull(account.restriction());
+        assertNull(account.recoveryContext());
+        assertEquals(original, contents());
+        checkRows("PENDING0", "PENDING0", "PENDING0");
+        SqliteGameStore reopened = new SqliteGameStore(new LocalDatabase(db.path()));
+        assertFalse(reopened.accessStore().revoked(owner, x));
+        assertTrue(reopened.accessStore().revoked(other, x));
+        assertTrue(reopened.accessStore().revoked(owner, y));
+        assertEquals(RecoveryResult.STALE, account.verifyRecovery(context));
+        assertTrue(sync.continueRecovery(context));
+        assertFalse(sync.continueRecovery(context));
+        assertEquals(Arrays.asList("verify", "me", "profile", "installations", "put", "put", "put"), requests);
+        assertEquals(3, submissions.size());
+        assertEquals(3, new java.util.HashSet<>(accepted).size());
+        checkRows("SENT1", "SENT1", "SENT1");
+    }
+
+    private void verifyDenied(RecoveryResult expected) throws Exception {
+        RecoveryContext context = account.recoveryContext();
+        assertNotNull(context);
+        assertEquals(expected, account.verifyRecovery(context));
+        assertEquals(RecoveryResult.STALE, account.verifyRecovery(context));
+        assertFalse(sync.continueRecovery(context));
+        assertTrue(revoked(owner));
+        assertTrue(submissions.isEmpty());
+        assertFalse(requests.contains("installations"));
+    }
+
+    @Test
+    public void recoveryStrictJsonAndMedia() throws Exception {
+        stopped();
+        String ok = allowedJson();
+        String p = owner.toString();
+        String x = installation.installationId().toString();
+        for (String invalid : Arrays.asList("", "null", "[]", "{}", "true", "{", ok + " {}",
+                ok.replace("{", "{\"extra\":1,"), ok.replace("{", "{\"status\":\"ALLOWED\","),
+                ok.replace("\"status\":\"ALLOWED\"", "\"other\":\"ALLOWED\""),
+                ok.replace("\"ALLOWED\"", "null"), ok.replace("\"ALLOWED\"", "true"),
+                ok.replace("ALLOWED", "allowed"), ok.replace("ALLOWED", "ALLOWED "),
+                ok.replace(p, other.toString()), ok.replace(x, other.toString()),
+                ok.replace(p, "1-1-1-1-1"), ok.replace(x, "1-1-1-1-1"),
+                ok.replace("\"" + p + "\"", "123"), ok.replace("\"" + x + "\"", "[]"))) {
+            verificationBody = invalid;
+            verifyDenied(RecoveryResult.UNVERIFIED);
+        }
+        verificationBody = ok;
+        for (String media : Arrays.asList(null, "text/json", "text/html", "application/problem+json",
+                "application/jsonp", "application/json, text/plain", "application/json; charset=utf-8, text/plain",
+                "application/json; invalid")) {
+            verificationType = media;
+            verifyDenied(RecoveryResult.UNVERIFIED);
+        }
+        verificationType = "Application/JSON; charset=\"utf-8\"";
+        verificationBody = ok.replace(p, p.toUpperCase(java.util.Locale.ROOT))
+                .replace(x, x.toUpperCase(java.util.Locale.ROOT));
+        assertEquals(RecoveryResult.RESTORED, account.verifyRecovery(account.recoveryContext()));
+        assertEquals(29, requests.size());
+        assertEquals(java.util.Collections.singleton("verify"), new java.util.HashSet<>(requests));
+    }
+
+    @Test
+    public void recoveryStatusAndStableCodeMustAgree() throws Exception {
+        stopped();
+        for (int status : new int[]{201, 202, 204, 301, 302, 304, 400, 403, 404, 405, 429, 500, 503}) {
+            deny("verify", "unknown");
+            deniedStatus = status;
+            if (status < 300) {
+                problem = allowedJson();
+            }
+            int count = requests.size();
+            verifyDenied(RecoveryResult.UNVERIFIED);
+            assertEquals(count + 1, requests.size());
+        }
+        deny("verify", "installation-not-registered");
+        deniedStatus = 403;
+        verifyDenied(RecoveryResult.UNVERIFIED);
+        deniedStatus = 404;
+        verifyDenied(RecoveryResult.NOT_REGISTERED);
+        deny("verify", "installation-revoked");
+        deniedStatus = 403;
+        verifyDenied(RecoveryResult.REVOKED);
+        assertEquals(SyncRestriction.REVOKED, account.restriction());
+        assertTrue(executor.getQueue().isEmpty());
+        server.stop(0);
+        verifyDenied(RecoveryResult.UNVERIFIED);
+    }
+
+    @Test
+    public void recoveryRefreshAndFinalUnauthorized() throws Exception {
+        stopped();
+        Object initial = sync.sessionIdentity();
+        deny("verify", "installation-revoked");
+        deniedStatus = 401;
+        verifyDenied(RecoveryResult.LOGIN_REQUIRED);
+        assertEquals(Arrays.asList("verify", "verify"), requests);
+        assertEquals(1, refreshes);
+        deny = null;
+        unauthorizedOnce = true;
+        assertEquals(RecoveryResult.RESTORED, account.verifyRecovery(account.recoveryContext()));
+        assertSame(initial, sync.sessionIdentity());
+        assertEquals(2, refreshes);
+        assertEquals(4, requests.size());
+    }
+
+    @Test
+    public void recoveryFailedRefreshKeepsBan() throws Exception {
+        stopped();
+        unauthorizedOnce = true;
+        failRefresh = true;
+        verifyDenied(RecoveryResult.LOGIN_REQUIRED);
+        assertFalse(account.hasSession());
+        assertEquals(Arrays.asList("verify"), requests);
+        assertNull(account.recoveryContext());
+    }
+
+    @Test
+    public void recoveryBlockedTimerCannotLiftBanAndDeletionDiscardsSession() throws Exception {
+        stopped();
+        deny("verify", "account-blocked");
+        verifyDenied(RecoveryResult.BLOCKED);
+        assertNull(account.recoveryContext());
+        assertEquals(300000L, scheduledMillis);
+        deny = null;
+        fireTimer();
+        assertEquals(Arrays.asList("verify", "me"), requests);
+        assertEquals(SyncRestriction.REVOKED, account.restriction());
+        tokens.fail = true;
+        deny("verify", "account-deleted");
+        verifyDenied(RecoveryResult.DELETED);
+        assertTrue(store.accessStore().discardSession());
+        assertFalse(account.hasSession());
+        assertEquals(SyncRestriction.DELETED, account.restriction());
+        checkRows("PENDING0", "PENDING0", "PENDING0");
+    }
+
+    @Test
+    public void recoveryMustPersistPendingDecisionBeforeGet() throws Exception {
+        setupQueue();
+        rejectWrites(true);
+        deny("installations", "installation-revoked");
+        rejected();
+        deny = null;
+        RecoveryContext first = account.recoveryContext();
+        assertEquals(RecoveryResult.STORAGE_ERROR, account.verifyRecovery(first));
+        assertEquals(RecoveryResult.STALE, account.verifyRecovery(first));
+        assertEquals(Arrays.asList("me", "profile", "installations"), requests);
+        requests.clear();
+        assertTrue(account.restrictionMessage().contains(Messages.text("SYNC_REVOCATION_SAVE_FAILED")));
+        sql("DROP TRIGGER reject_sync");
+        deny("verify", "unknown");
+        verifyDenied(RecoveryResult.UNVERIFIED);
+        assertTrue(revoked(owner));
+        deny = null;
+        assertEquals(RecoveryResult.RESTORED, account.verifyRecovery(account.recoveryContext()));
+        assertFalse(revoked(owner));
+        assertTrue(submissions.isEmpty());
+    }
+
+    @Test
+    public void recoveryRejectsFailedDeleteAndReinsert() throws Exception {
+        stopped();
+        for (String action : Arrays.asList("BEFORE DELETE ON app_settings BEGIN SELECT RAISE(ABORT,'PRIVATE_DETAIL');",
+                "BEFORE DELETE ON app_settings BEGIN SELECT RAISE(IGNORE);",
+                "AFTER DELETE ON app_settings BEGIN INSERT INTO app_settings VALUES (OLD.key,OLD.value);")) {
+            sql("CREATE TRIGGER reject_removal " + action + " END");
+            verifyDenied(RecoveryResult.STORAGE_ERROR);
+            assertFalse(account.restrictionMessage().contains("PRIVATE_DETAIL"));
+            sql("DROP TRIGGER reject_removal");
+        }
+        assertEquals(3, requests.size());
+        assertEquals(RecoveryResult.RESTORED, account.verifyRecovery(account.recoveryContext()));
+        assertFalse(revoked(owner));
+    }
+
+    @Test
+    public void recoveryRejectsUnreadableInvalidOrMissingFlag() throws Exception {
+        RecoveryContext first = stopped();
+        sql("ALTER TABLE app_settings RENAME TO inaccessible");
+        try {
+            assertEquals(RecoveryResult.STORAGE_ERROR, account.verifyRecovery(first));
+        } finally {
+            sql("ALTER TABLE inaccessible RENAME TO app_settings");
+        }
+        assertTrue(requests.isEmpty());
+        sql("UPDATE app_settings SET value='invalid' WHERE key LIKE 'sync.revoked.%'");
+        assertEquals(RecoveryResult.STORAGE_ERROR, account.verifyRecovery(account.recoveryContext()));
+        assertTrue(requests.isEmpty());
+        sql("UPDATE app_settings SET value='1' WHERE key LIKE 'sync.revoked.%'");
+        deny("verify", "");
+        deniedStatus = 200;
+        problem = allowedJson();
+        arrived = new CountDownLatch(1);
+        Future<RecoveryResult> result = executor.submit(() -> account.verifyRecovery(account.recoveryContext()));
+        try {
+            assertTrue(arrived.await(10, TimeUnit.SECONDS));
+            // An independent writer must be able to commit during HTTP.
+            sql("DELETE FROM app_settings WHERE key LIKE 'sync.revoked.%'");
+        } finally {
+            release.countDown();
+        }
+        assertEquals(RecoveryResult.STORAGE_ERROR, result.get(10, TimeUnit.SECONDS));
+        deny = null;
+        account.logout();
+        loginRevokedOwner();
+        assertTrue(revoked(owner));
+        assertTrue(submissions.isEmpty());
+        assertEquals(RecoveryResult.RESTORED, account.verifyRecovery(account.recoveryContext()));
+    }
+
+    @Test
+    public void recoveryOldContextCannotCrossABAOrNewRevocation() throws Exception {
+        RecoveryContext old = stopped();
+        account.logout();
+        account.login();
+        account.logout();
+        loginRevokedOwner();
+        assertEquals(RecoveryResult.STALE, account.verifyRecovery(old));
+        assertFalse(requests.contains("verify"));
+        RecoveryContext beforeNewDenial = account.recoveryContext();
+        deny("leaderboards", "installation-revoked");
+        try {
+            account.getMyCasualLeaderboardEntry();
+            fail();
+        } catch (AuthenticationException expected) {
+            assertEquals(SyncRestriction.REVOKED, SyncRestriction.from(expected));
+        }
+        assertEquals(RecoveryResult.STALE, account.verifyRecovery(beforeNewDenial));
+        assertFalse(requests.contains("verify"));
+        assertTrue(revoked(owner));
+    }
+
+    private RecoveryContext holdVerification() throws Exception {
+        RecoveryContext context = stopped();
+        deny("verify", "");
+        deniedStatus = 200;
+        problem = allowedJson();
+        arrived = new CountDownLatch(1);
+        return context;
+    }
+
+    @Test
+    public void recoveryLoginWaitsAndInvalidatesContinuation() throws Exception {
+        RecoveryContext context = holdVerification();
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        CountDownLatch started = new CountDownLatch(1);
+        try {
+            Future<RecoveryResult> first = workers.submit(() -> account.verifyRecovery(context));
+            assertTrue(arrived.await(10, TimeUnit.SECONDS));
+            Future<OnlineAccount> login = workers.submit(() -> {
+                started.countDown();
+                return account.login();
+            });
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            assertFalse(login.isDone());
+            release.countDown();
+            assertEquals(RecoveryResult.RESTORED, first.get(10, TimeUnit.SECONDS));
+            assertEquals(other, login.get(10, TimeUnit.SECONDS).playerId());
+            assertFalse(sync.continueRecovery(context));
+            assertEquals(Arrays.asList("A GET verify", "B GET me", "B GET profile"), trace);
+        } finally {
+            release.countDown();
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    public void recoveryDoubleConfirmationAndRacingManualCannotStartBatch() throws Exception {
+        RecoveryContext context = holdVerification();
+        ExecutorService workers = Executors.newFixedThreadPool(3);
+        CountDownLatch started = new CountDownLatch(2);
+        try {
+            Future<RecoveryResult> first = workers.submit(() -> account.verifyRecovery(context));
+            assertTrue(arrived.await(10, TimeUnit.SECONDS));
+            Future<RecoveryResult> second = workers.submit(() -> {
+                started.countDown();
+                return account.verifyRecovery(context);
+            });
+            Future<?> manual = workers.submit(() -> {
+                started.countDown();
+                try {
+                    sync.synchronizeNow(true);
+                    fail();
+                } catch (AuthenticationException expected) {
+                    assertTrue(expected.sessionExpired() || expected.httpStatus() == 403);
+                }
+                return null;
+            });
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            sync.synchronizeInBackground();
+            release.countDown();
+            assertEquals(RecoveryResult.RESTORED, first.get(10, TimeUnit.SECONDS));
+            assertEquals(RecoveryResult.STALE, second.get(10, TimeUnit.SECONDS));
+            manual.get(10, TimeUnit.SECONDS);
+            assertEquals(Arrays.asList("verify"), requests);
+            // A manual request that arrives just after commit must not consume or cancel continuation.
+            rejected();
+            sync.synchronizeInBackground();
+            assertEquals(Arrays.asList("verify"), requests);
+            assertTrue(sync.continueRecovery(context));
+            assertFalse(sync.continueRecovery(context));
+            assertEquals(3, accepted.size());
+        } finally {
+            release.countDown();
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    public void recoveryNewRevokeBeforeRegistrationOrDuringBatch() throws Exception {
+        for (String operation : Arrays.asList("installations", "put")) {
+            RecoveryContext context = stopped();
+            List<String> original = contents();
+            assertEquals(RecoveryResult.RESTORED, account.verifyRecovery(context));
+            deny(operation, "installation-revoked");
+            try {
+                sync.continueRecovery(context);
+                fail();
+            } catch (AuthenticationException expected) {
+                assertEquals(SyncRestriction.REVOKED, SyncRestriction.from(expected));
+            }
+            assertTrue(revoked(owner));
+            assertFalse(sync.continueRecovery(context));
+            assertEquals(RecoveryResult.STALE, account.verifyRecovery(context));
+            assertEquals(original, contents());
+            if ("put".equals(operation)) {
+                assertEquals(2, submissions.size());
+                assertEquals(1, accepted.size());
+                checkRows("SENT1", "RETRY1", "PENDING0");
+            } else {
+                assertTrue(submissions.isEmpty());
+                checkRows("PENDING0", "PENDING0", "PENDING0");
+            }
+        }
+    }
+
+    @Test
+    public void recoveryTransientRegistrationFailureKeepsNormalRetry() throws Exception {
+        RecoveryContext context = stopped();
+        assertEquals(RecoveryResult.RESTORED, account.verifyRecovery(context));
+        deny("installations", "temporary");
+        deniedStatus = 503;
+        try {
+            sync.continueRecovery(context);
+            fail();
+        } catch (AuthenticationException expected) {
+            assertEquals(503, expected.httpStatus());
+        }
+        assertFalse(sync.continueRecovery(context));
+        assertEquals(60000L, scheduledMillis);
+        deny = null;
+        fireTimer();
+        assertEquals(1, java.util.Collections.frequency(requests, "verify"));
+        assertEquals(3, accepted.size());
+    }
+
+    @Test
+    public void recoveryReadTimeoutDoesNotRetryOrRelease() throws Exception {
+        RecoveryContext context = holdVerification();
+        Future<RecoveryResult> check = executor.submit(() -> account.verifyRecovery(context));
+        try {
+            assertTrue(arrived.await(10, TimeUnit.SECONDS));
+            assertEquals(RecoveryResult.UNVERIFIED, check.get(30, TimeUnit.SECONDS));
+            assertFalse(sync.continueRecovery(context));
+            assertTrue(revoked(owner));
+            assertEquals(Arrays.asList("verify"), requests);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    public void recoveryMissingFlagBeforeGetFailsClosedAcrossLogin() throws Exception {
+        RecoveryContext context = stopped();
+        sql("DELETE FROM app_settings WHERE key LIKE 'sync.revoked.%'");
+        assertEquals(RecoveryResult.STORAGE_ERROR, account.verifyRecovery(context));
+        assertTrue(requests.isEmpty());
+        account.logout();
+        loginRevokedOwner();
+        assertTrue(revoked(owner));
+        assertEquals(Arrays.asList("me"), requests);
+    }
+
+    @Test
+    public void recoveryWithoutPlayerOrAfterAnotherDenialCannotStartWork() throws Exception {
+        setupQueue();
+        deny("me", "installation-revoked");
+        rejected();
+        assertNull(account.recoveryContext());
+        assertEquals(RecoveryResult.STALE, account.verifyRecovery(null));
+        assertEquals(Arrays.asList("me"), requests);
+        deny("installations", "installation-revoked");
+        rejected();
+        deny = null;
+        RecoveryContext context = account.recoveryContext();
+        assertEquals(RecoveryResult.RESTORED, account.verifyRecovery(context));
+        deny("leaderboards", "installation-revoked");
+        try {
+            account.getMyCasualLeaderboardEntry();
+            fail();
+        } catch (AuthenticationException expected) {
+            assertEquals(SyncRestriction.REVOKED, SyncRestriction.from(expected));
+        }
+        assertFalse(sync.continueRecovery(context));
+        assertEquals(RecoveryResult.STALE, account.verifyRecovery(context));
+        assertTrue(revoked(owner));
+        assertEquals(1, java.util.Collections.frequency(requests, "verify"));
+        assertTrue(submissions.isEmpty());
     }
 
     @Test
@@ -1364,9 +1833,12 @@ public class SyncRestrictionTest {
             current = loginPlayer == null ? other : loginPlayer;
             return new TokenSet(UUID.randomUUID().toString(), null, null, NOW.plusSeconds(900));
         }
-        @Override public TokenSet refresh(TokenSet previous) {
+        @Override public TokenSet refresh(TokenSet previous) throws AuthenticationException {
             assertFalse(unauthorizedOnce);
             refreshes++;
+            if (failRefresh) {
+                throw new AuthenticationException("PRIVATE_DETAIL", null, true);
+            }
             return new TokenSet(UUID.randomUUID().toString(), null, null, NOW.plusSeconds(900));
         }
         @Override public void revoke(TokenSet tokens) { }
