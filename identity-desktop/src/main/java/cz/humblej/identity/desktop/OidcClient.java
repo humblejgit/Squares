@@ -1,6 +1,7 @@
 package cz.humblej.identity.desktop;
 
 import cz.humblej.identity.client.AuthenticationException;
+import cz.humblej.identity.client.LoginAttempt;
 import cz.humblej.identity.client.HttpTransport;
 import cz.humblej.identity.client.OidcConfiguration;
 import cz.humblej.identity.client.OidcTokenClient;
@@ -29,6 +30,8 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
+import java.util.function.Consumer;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -41,6 +44,14 @@ public final class OidcClient implements OidcTokenClient {
     private final Clock clock;
     private final SecureRandom random;
     private volatile ProviderMetadata metadata;
+    private final Browser browser;
+    private final long timeoutMillis;
+    private final Runnable beforeDecision;
+    private final Consumer<ExecutorService> created;
+
+    interface Browser {
+        void open(URI uri) throws AuthenticationException;
+    }
 
     public OidcClient(OidcConfiguration configuration, Clock clock) {
         this(configuration, new HttpTransport(), new ObjectMapper(), clock, new SecureRandom());
@@ -48,6 +59,23 @@ public final class OidcClient implements OidcTokenClient {
 
     OidcClient(OidcConfiguration configuration, HttpTransport transport, ObjectMapper mapper,
                Clock clock, SecureRandom random) {
+        this(configuration, transport, mapper, clock, random, OidcClient::openSystemBrowser,
+                TimeUnit.SECONDS.toMillis(LOGIN_TIMEOUT_SECONDS), () -> {}, executor -> {});
+    }
+
+    OidcClient(OidcConfiguration configuration, Clock clock, Browser browser, long timeoutMillis,
+               Runnable beforeDecision, Consumer<ExecutorService> created) {
+        this(configuration, new HttpTransport(), new ObjectMapper(), clock, new SecureRandom(),
+                browser, timeoutMillis, beforeDecision, created);
+    }
+
+    private OidcClient(OidcConfiguration configuration, HttpTransport transport, ObjectMapper mapper,
+                       Clock clock, SecureRandom random, Browser browser, long timeoutMillis,
+                       Runnable beforeDecision, Consumer<ExecutorService> created) {
+        this.browser = browser;
+        this.timeoutMillis = timeoutMillis;
+        this.beforeDecision = beforeDecision;
+        this.created = created;
         this.configuration = configuration;
         this.transport = transport;
         this.mapper = mapper;
@@ -57,38 +85,62 @@ public final class OidcClient implements OidcTokenClient {
 
     @Override
     public TokenSet login() throws AuthenticationException {
+        return login(new LoginAttempt());
+    }
+
+    @Override
+    public TokenSet login(LoginAttempt attempt) throws AuthenticationException {
+        try {
+            attempt.checkCancelled();
+            return authorize(attempt);
+        } catch (AuthenticationException failure) {
+            attempt.finish();
+            attempt.checkCancelled();
+            throw failure;
+        } finally {
+            attempt.finish();
+        }
+    }
+
+    private TokenSet authorize(LoginAttempt attempt) throws AuthenticationException {
         ProviderMetadata provider = metadata();
+        attempt.checkCancelled();
         String verifier = randomBase64Url(64);
         String state = randomBase64Url(32);
         String nonce = randomBase64Url(32);
         String challenge = sha256Base64Url(verifier);
 
         HttpServer callbackServer = null;
+        ExecutorService executor = null;
         try {
             callbackServer = HttpServer.create(
                     new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0);
-            callbackServer.setExecutor(Executors.newSingleThreadExecutor(runnable -> {
+            executor = Executors.newSingleThreadExecutor(runnable -> {
                 Thread thread = new Thread(runnable, "humblej-identity-oidc-callback");
                 thread.setDaemon(true);
                 return thread;
-            }));
+            });
+            created.accept(executor);
+            callbackServer.setExecutor(executor);
 
             int port = callbackServer.getAddress().getPort();
             URI redirectUri = URI.create("http://127.0.0.1:" + port + "/oauth/callback");
-            CountDownLatch callbackReceived = new CountDownLatch(1);
+            CountDownLatch responded = new CountDownLatch(1);
             AtomicReference<Callback> callback = new AtomicReference<>();
             callbackServer.createContext("/oauth/callback", exchange -> {
                 Callback result = Callback.from(exchange.getRequestURI().getRawQuery());
-                boolean validState = secureEquals(state, result.state);
-                boolean complete = validState && (result.error != null || !isBlank(result.code));
+                boolean complete = secureEquals(state, result.state)
+                        && (result.error != null || !isBlank(result.code));
+                if (complete) {
+                    beforeDecision.run();
+                }
+                // Only the first validated response can compete with cancel and timeout.
+                boolean accepted = complete && callback.compareAndSet(null, result) && attempt.finish();
                 try {
-                    sendBrowserResponse(exchange, validState && result.error == null && !isBlank(result.code));
-                    if (complete) {
-                        callback.compareAndSet(null, result);
-                    }
+                    sendBrowserResponse(exchange, accepted && result.error == null);
                 } finally {
-                    if (complete) {
-                        callbackReceived.countDown();
+                    if (accepted) {
+                        responded.countDown();
                     }
                 }
             });
@@ -96,11 +148,14 @@ public final class OidcClient implements OidcTokenClient {
 
             URI authorizationUri = authorizationUri(provider.authorizationEndpoint, redirectUri,
                     challenge, state, nonce);
-            openSystemBrowser(authorizationUri);
-
-            if (!callbackReceived.await(LOGIN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+            attempt.checkCancelled();
+            browser.open(authorizationUri);
+            attempt.browserOpened();
+            if (attempt.timedOut(timeoutMillis)) {
                 throw new AuthenticationException(message(IdentityDesktopMessages.LOGIN_TIMEOUT));
             }
+            // Give the browser a bounded opportunity to receive its acknowledgement.
+            responded.await(2, TimeUnit.SECONDS);
             Callback result = callback.get();
             if (result == null) {
                 throw new AuthenticationException(message(IdentityDesktopMessages.CALLBACK_EMPTY));
@@ -136,8 +191,19 @@ public final class OidcClient implements OidcTokenClient {
             throw new AuthenticationException(
                     message(IdentityDesktopMessages.LOGIN_FAILED), exception);
         } finally {
-            if (callbackServer != null) {
-                callbackServer.stop(0);
+            // HttpServer.stop joins its dispatcher. Restore the caller's interrupt after cleanup.
+            boolean interrupted = Thread.interrupted();
+            try {
+                if (callbackServer != null) {
+                    callbackServer.stop(0);
+                }
+            } finally {
+                if (executor != null) {
+                    executor.shutdownNow();
+                }
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
             }
         }
     }

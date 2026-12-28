@@ -57,7 +57,13 @@ public final class AuthenticatedSession {
     }
 
     public void login() throws AuthenticationException {
-        TokenSet newTokens = tokenClient.login();
+        login(new LoginAttempt());
+    }
+
+    public void login(LoginAttempt attempt) throws AuthenticationException {
+        TokenSet newTokens = tokenClient.login(attempt);
+        attempt.finish();
+        attempt.checkCancelled();
         synchronized (this) {
             saveTokens(newTokens);
         }

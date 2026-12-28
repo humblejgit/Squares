@@ -9,6 +9,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import cz.humblej.identity.client.AuthenticatedSession;
 import cz.humblej.identity.client.AuthenticationException;
 import cz.humblej.identity.client.HttpTransport;
+import cz.humblej.identity.client.LoginAttempt;
 import cz.humblej.identity.client.OidcConfiguration;
 import cz.humblej.identity.client.OidcTokenClient;
 import cz.humblej.identity.client.TokenStore;
@@ -355,7 +356,12 @@ public final class OnlineAccountService {
     }
 
     public synchronized OnlineAccount login() throws AuthenticationException {
-        session.login();
+        return login(new LoginAttempt());
+    }
+
+    public synchronized OnlineAccount login(LoginAttempt attempt) throws AuthenticationException {
+        attempt.checkCancelled();
+        session.login(attempt);
         confirmation = null;
         onSessionChange.run();
         verified = false;

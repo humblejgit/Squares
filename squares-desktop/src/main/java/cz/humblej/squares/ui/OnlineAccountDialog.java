@@ -2,6 +2,7 @@ package cz.humblej.squares.ui;
 
 import cz.humblej.squares.app.Diagnostics;
 import cz.humblej.identity.client.AuthenticationException;
+import cz.humblej.identity.client.LoginAttempt;
 import cz.humblej.identity.model.InstallationInfo;
 import cz.humblej.squares.auth.OnlineAccount;
 import cz.humblej.squares.auth.OnlineAccountService;
@@ -149,7 +150,12 @@ public final class OnlineAccountDialog {
     }
 
     private void login() {
-        runTask(Operation.LOGIN, Messages.ONLINE_BROWSER_WAIT, service::login, this::showAccount);
+        if (root.getComponentCount() == 1 && root.getComponent(0) instanceof LoginPanel) {
+            return;
+        }
+        LoginPanel panel = new LoginPanel(view -> dialog.isDisplayable() && view.getParent() == root,
+                this::refreshDialog);
+        runTask(Operation.LOGIN, null, () -> service.login(panel.attempt), this::showAccount, panel);
     }
 
     private void saveProfile(JTextField handleField, JTextField displayNameField) {
@@ -266,12 +272,22 @@ public final class OnlineAccountDialog {
     }
 
     private void runTask(Operation operation, String busyMessage, AccountTask task, AccountResult result) {
+        runTask(operation, busyMessage, task, result, null);
+    }
+
+    private void runTask(Operation operation, String busyMessage, AccountTask task, AccountResult result,
+                         LoginPanel login) {
         Object initial = syncService.sessionIdentity();
         if (displayedSession != null && displayedSession != initial) {
             dialog.dispose();
             return;
         }
-        showBusy(busyMessage);
+        if (login == null) {
+            showBusy(busyMessage);
+        } else {
+            dialog.addWindowListener(login.closing);
+            display(login);
+        }
         new SwingWorker<OnlineAccount, Void>() {
             private Object completed = initial;
             private ProfileServerLink loadedLink;
@@ -335,6 +351,12 @@ public final class OnlineAccountDialog {
 
             @Override
             protected void done() {
+                if (login != null) {
+                    dialog.removeWindowListener(login.closing);
+                    if (login.getParent() != root) {
+                        return;
+                    }
+                }
                 if (!dialog.isDisplayable() || completed != syncService.sessionIdentity()) {
                     dialog.dispose();
                     return;
@@ -359,6 +381,12 @@ public final class OnlineAccountDialog {
                     showFailure(new AuthenticationException("Operace byla přerušena.", exception));
                 } catch (ExecutionException exception) {
                     Throwable cause = exception.getCause();
+                    if (login != null && cause instanceof LoginAttempt.Cancelled) {
+                        LoginPanel.returnAfterCancel(initial, syncService.sessionIdentity(), dialog::dispose,
+                                () -> display(cancelled(service.hasSession(), service.restrictionMessage(),
+                                        OnlineAccountDialog.this::login, OnlineAccountDialog.this::logout, dialog::dispose)));
+                        return;
+                    }
                     showFailure(cause instanceof AuthenticationException
                             ? (AuthenticationException) cause
                             : new AuthenticationException("Operace se nezdařila.", cause));
@@ -503,8 +531,19 @@ public final class OnlineAccountDialog {
     }
 
     static JPanel recoveryNotice(String key, String warning, Runnable login, Runnable logout, Runnable close) {
+        return notice(RecoveryPanel.text(key), warning, login, logout, close);
+    }
+
+    static JPanel cancelled(boolean retained, String warning, Runnable login, Runnable logout, Runnable close) {
+        String message = Messages.text("ONLINE_LOGIN_CANCELLED");
+        if (!retained) {
+            message += "\n" + Messages.ONLINE_SIGNED_OUT;
+        }
+        return notice(message, warning, login, retained ? logout : null, close);
+    }
+
+    private static JPanel notice(String message, String warning, Runnable login, Runnable logout, Runnable close) {
         JPanel panel = new JPanel(new BorderLayout(10, 10));
-        String message = RecoveryPanel.text(key);
         if (warning != null) {
             message += "\n" + warning;
         }

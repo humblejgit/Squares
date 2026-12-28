@@ -4,6 +4,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import cz.humblej.identity.client.AuthenticationException;
+import cz.humblej.identity.client.LoginAttempt;
+import cz.humblej.identity.desktop.DelayedBrowser;
+import cz.humblej.squares.ui.ClosingLogin;
 import cz.humblej.identity.client.HttpTransport;
 import cz.humblej.identity.client.OidcConfiguration;
 import cz.humblej.identity.client.TokenSet;
@@ -2074,7 +2077,253 @@ public class SyncRestrictionTest {
         }
     }
 
+    @Test public void cancelLoginAfterSecondUnauthorized() throws Exception {
+        cancelUnauthorized(false);
+    }
+
+    @Test public void cancelLoginAfterLostSession() throws Exception {
+        cancelUnauthorized(true);
+    }
+
+    private void cancelUnauthorized(boolean lost) throws Exception {
+        RecoveryContext context = stopped();
+        deny("verify", "installation-revoked");
+        deniedStatus = 401;
+        failRefresh = lost;
+        assertEquals(RecoveryResult.LOGIN_REQUIRED, account.verifyRecovery(context));
+        assertEquals(!lost, account.hasSession());
+        cancelAndCompare();
+        assertEquals(lost ? 1 : 2, requests.size());
+        assertTrue(revoked(owner));
+    }
+
+    @Test public void cancelDoesNotNotifySessionChange() throws Exception {
+        setupQueue();
+        java.util.concurrent.atomic.AtomicInteger events = new java.util.concurrent.atomic.AtomicInteger();
+        account.configureSync(store.accessStore(), installation.installationId(), () -> {},
+                events::incrementAndGet, sync::sessionIdentity, ignored -> {});
+        cancelAndCompare();
+        assertEquals(0, events.get());
+        account.logout();
+        assertEquals(1, events.get());
+        cancelAndCompare();
+        assertEquals(1, events.get());
+    }
+
+    @Test public void cancelSignedOutThenLoginAgain() throws Exception {
+        setupQueue();
+        account.logout();
+        cancelAndCompare();
+        assertFalse(account.hasSession());
+        loginPlayer = owner;
+        account.login();
+        Object first = sync.sessionIdentity();
+        cancelAndCompare();
+        account.login();
+        assertNotSame(first, sync.sessionIdentity());
+    }
+
+    @Test public void cancelPreservesRetrySentAndConfirmation() throws Exception {
+        setupQueue();
+        deny("put", "installation-revoked");
+        rejected();
+        deny = null;
+        RecoveryContext context = account.recoveryContext();
+        checkRows("SENT1", "RETRY1", "PENDING0");
+        assertNotNull(rows("next_attempt_at").get(1));
+        assertSame(context, account.recoveryContext());
+        cancelAndCompare();
+        assertSame(context, account.recoveryContext());
+        assertTrue(revoked(owner));
+        assertEquals(RecoveryResult.RESTORED, account.verifyRecovery(context));
+    }
+
+    @Test public void cancelPreservesMemoryOnlyBanAcrossAccounts() throws Exception {
+        setupQueue();
+        rejectWrites(true);
+        deny("installations", "installation-revoked");
+        rejected();
+        deny = null;
+        String warning = account.restrictionMessage();
+        assertNotNull(account.revocationWarning());
+        cancelAndCompare();
+        assertFalse(revoked(owner));
+        account.logout();
+        account.login();
+        assertNull(account.restriction());
+        assertFalse(revoked(other));
+        cancelAndCompare();
+        account.logout();
+        loginRevokedOwner();
+        assertEquals(warning, account.restrictionMessage());
+        assertFalse(revoked(owner));
+    }
+
+    private void cancelAndCompare() throws Exception {
+        Object generation = sync.sessionIdentity();
+        TokenSet saved = tokens.value;
+        int writes = tokens.writes;
+        String restriction = account.restrictionMessage();
+        boolean session = account.hasSession();
+        List<String> before = contents();
+        List<String> state = rows("state || attempts || coalesce(next_attempt_at, -1)");
+        List<String> traffic = new ArrayList<>(requests);
+        java.time.Instant linked = links.findLink(profile.id()).linkedAt();
+        CountDownLatch waiting = new CountDownLatch(1);
+        LoginAttempt attempt = new LoginAttempt(waiting::countDown, () -> {});
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        waitForCancel = true;
+        try {
+            Future<?> result = worker.submit(() -> {
+                try {
+                    account.login(attempt);
+                    fail();
+                } catch (AuthenticationException e) {
+                    assertTrue(e instanceof LoginAttempt.Cancelled);
+                }
+            });
+            assertTrue(waiting.await(5, TimeUnit.SECONDS));
+            java.util.concurrent.FutureTask<Boolean> click = new java.util.concurrent.FutureTask<>(attempt::cancel);
+            javax.swing.SwingUtilities.invokeLater(click);
+            assertTrue(click.get(3, TimeUnit.SECONDS));
+            result.get(5, TimeUnit.SECONDS);
+        } finally {
+            waitForCancel = false;
+            worker.shutdownNow();
+        }
+        assertSame(generation, sync.sessionIdentity());
+        assertSame(saved, tokens.value);
+        assertEquals(writes, tokens.writes);
+        assertEquals(session, account.hasSession());
+        assertEquals(restriction, account.restrictionMessage());
+        assertEquals(traffic, requests);
+        assertEquals(before, contents());
+        assertEquals(state, rows("state || attempts || coalesce(next_attempt_at, -1)"));
+        assertEquals(linked, links.findLink(profile.id()).linkedAt());
+        assertEquals(owner, links.findLink(profile.id()).playerId());
+        assertEquals(installation.installationId(), links.findLink(profile.id()).installationId());
+    }
+
+    @Test public void earlyCloseDuringLauncher() throws Exception {
+        browserRace("close");
+    }
+
+    @Test public void earlyResponseBeforeClose() throws Exception {
+        browserRace("accept");
+    }
+
+    @Test public void earlyCloseDuringDiscovery() throws Exception {
+        browserRace("discovery");
+    }
+
+    @Test public void earlyCloseBeforeServiceMonitor() throws Exception {
+        browserRace("monitor");
+    }
+
+    private void browserRace(String phase) throws Exception {
+        setupQueue();
+        URI base = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+        OidcConfiguration config = new OidcConfiguration(base.resolve("/issuer"), base.resolve("/api/v1"), "synthetic");
+        DelayedBrowser browser = new DelayedBrowser(server, config, CLOCK);
+        account = new OnlineAccountService(config, browser.client, tokens, new HttpTransport(), mapper, CLOCK);
+        sync = new GameResultSyncService(account, store, installation, CLOCK, executor);
+        deny("put", "installation-revoked");
+        rejected();
+        deny = null;
+        RecoveryContext consent = account.recoveryContext();
+        Object generation = sync.sessionIdentity();
+        List<String> before = contents();
+        List<String> deadlines = rows("next_attempt_at");
+        TokenSet saved = tokens.value;
+        int writes = tokens.writes;
+        requests.clear();
+        current = other;
+        ClosingLogin login = new ClosingLogin();
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            CountDownLatch entering = new CountDownLatch(1);
+            Future<Boolean> result;
+            synchronized (account) {
+                result = worker.submit(() -> {
+                    entering.countDown();
+                    try {
+                        OnlineAccount value = account.login(login.attempt());
+                        sync.synchronizeVerified(value);
+                        return true;
+                    } catch (LoginAttempt.Cancelled expected) {
+                        return false;
+                    }
+                });
+                assertTrue(entering.await(5, TimeUnit.SECONDS));
+                if (phase.equals("monitor")) login.close();
+            }
+            if (!phase.equals("monitor")) {
+                assertTrue(browser.discovery.await(5, TimeUnit.SECONDS));
+                if (phase.equals("discovery")) login.close();
+            }
+            browser.allowDiscovery.countDown();
+            boolean accepted = phase.equals("accept");
+            if (accepted || phase.equals("close")) {
+                assertTrue(browser.launch.tryAcquire(5, TimeUnit.SECONDS));
+                if (!accepted) login.close();
+                browser.respond();
+                if (accepted) login.close();
+                assertEquals(0, browser.exchanges.get());
+            }
+            browser.returnFromLaunch.countDown();
+            boolean completed = result.get(10, TimeUnit.SECONDS);
+            if (!accepted) {
+                assertEquals(0, browser.exchanges.get());
+                assertFalse(completed);
+                assertEquals(phase.equals("close") ? 1 : 0, browser.launches.get());
+                if (phase.equals("monitor")) assertEquals(1, browser.discovery.getCount());
+                assertSame(saved, tokens.value);
+                assertEquals(writes, tokens.writes);
+                assertSame(generation, sync.sessionIdentity());
+                assertSame(consent, account.recoveryContext());
+                assertTrue(revoked(owner));
+                assertTrue(requests.isEmpty());
+                assertEquals(before, contents());
+                assertEquals(deadlines, rows("next_attempt_at"));
+                checkRows("SENT1", "RETRY1", "PENDING0");
+                ClosingLogin next = new ClosingLogin();
+                Future<OnlineAccount> retry = worker.submit(() -> account.login(next.attempt()));
+                assertTrue(browser.launch.tryAcquire(5, TimeUnit.SECONDS));
+                login.close();
+                browser.respond();
+                sync.synchronizeVerified(retry.get(10, TimeUnit.SECONDS));
+            } else {
+                assertTrue(completed);
+            }
+            assertEquals(1, browser.exchanges.get());
+            assertEquals(writes + 1, tokens.writes);
+            assertNotSame(generation, sync.sessionIdentity());
+            assertEquals(Arrays.asList("me", "profile", "installations"), requests);
+            assertTrue(revoked(owner));
+            assertFalse(revoked(other));
+            checkRows("SENT1", "RETRY1", "PENDING0");
+        } finally {
+            browser.allowDiscovery.countDown();
+            browser.returnFromLaunch.countDown();
+            worker.shutdownNow();
+        }
+    }
+
+    private volatile boolean waitForCancel;
+
     private final class Login implements OidcTokenClient {
+        @Override public TokenSet login(LoginAttempt attempt) throws AuthenticationException {
+            if (!waitForCancel) return OidcTokenClient.super.login(attempt);
+            attempt.browserOpened();
+            try {
+                attempt.timedOut(10000);
+                throw new AssertionError("Expected local cancellation");
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(interrupted);
+            }
+        }
+
         @Override public TokenSet login() throws AuthenticationException {
             if (cancelLogin) throw new AuthenticationException("Cancelled");
             current = loginPlayer == null ? other : loginPlayer;
@@ -2094,10 +2343,12 @@ public class SyncRestrictionTest {
     private static final class Tokens implements TokenStore {
         private TokenSet value = new TokenSet(UUID.randomUUID().toString(), null, null, NOW.plusSeconds(900));
         private boolean fail;
+        private int writes;
 
         @Override public TokenSet load() { return value; }
-        @Override public void save(TokenSet tokens) { value = tokens; }
+        @Override public void save(TokenSet tokens) { writes++; value = tokens; }
         @Override public void clear() throws IOException {
+            writes++;
             if (fail) {
                 throw new IOException("PRIVATE_DETAIL");
             }

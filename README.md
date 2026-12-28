@@ -364,6 +364,16 @@ systemovymi vlastnostmi `squares.oidc.issuer`, `squares.api.base-uri` a
 `SQUARES_DESKTOP_OIDC_CLIENT_ID`. Produkcni OIDC a API adresy musi pouzivat
 HTTPS; HTTP je povoleno pouze pro `localhost` a `127.0.0.1`.
 
+### Zrušení čekání na přihlášení
+
+Po otevření prohlížeče můžete čekání ve hře ukončit tlačítkem Zrušit,
+klávesou Esc nebo zavřením dialogu (také Alt+F4). Kartu pak zavřete ručně.
+Zavření samotné karty hra nerozpozná a bez odpovědi čeká až tři minuty.
+Zrušení místního čekání neodhlásí účet v prohlížeči ani neukončí SSO.
+Stará karta může později ohlásit chybu spojení. Po přijetí platné odpovědi
+již přihlášení nelze zrušit. Zavření okna při potvrzené obnově synchronizace
+nadále ponechá přenos běžet.
+
 ### Rucni overeni online uctu ve hre
 
 1. Spustit lokalni infrastrukturu a overit jeji stav:
