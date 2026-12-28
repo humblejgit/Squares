@@ -487,8 +487,7 @@ public final class OnlineAccountDialog {
             accepted[0] = true;
             question.dispose();
         }, question::dispose);
-        fit(question, java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds());
-        question.setLocationRelativeTo(dialog);
+        fitToOwner(question);
         question.addWindowListener(panel.confirmationWindow());
         question.setVisible(true);
         if (!dialog.isDisplayable() || displayedSession != syncService.sessionIdentity()) {
@@ -597,15 +596,36 @@ public final class OnlineAccountDialog {
     private void refreshDialog() {
         root.revalidate();
         root.repaint();
-        fit(dialog, java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds());
-        dialog.setLocationRelativeTo(dialog.getParent());
+        fitToOwner(dialog);
+    }
+
+    private static void fitToOwner(JDialog dialog) {
+        java.awt.Window owner = dialog.getOwner();
+        java.awt.GraphicsConfiguration screen = owner.getGraphicsConfiguration();
+        java.awt.Rectangle available = screen.getBounds();
+        java.awt.Insets bars = owner.getToolkit().getScreenInsets(screen);
+        available.x += bars.left;
+        available.y += bars.top;
+        available.width -= bars.left + bars.right;
+        available.height -= bars.top + bars.bottom;
+        fit(dialog, available);
+        dialog.setLocationRelativeTo(owner);
+        dialog.setLocation(
+                Math.max(available.x, Math.min(dialog.getX(), available.x + available.width - dialog.getWidth())),
+                Math.max(available.y, Math.min(dialog.getY(), available.y + available.height - dialog.getHeight())));
     }
 
     static void fit(JDialog dialog, java.awt.Rectangle available) {
         dialog.setMinimumSize(null);
         dialog.pack();
         int width = Math.min(dialog.getWidth(), available.width);
-        int height = Math.min(dialog.getHeight(), available.height);
+        int height = dialog.getHeight();
+        if (dialog.getContentPane() instanceof RecoveryPanel) {
+            // Account for any client height lost to native decoration after pack, before showing.
+            RecoveryPanel panel = (RecoveryPanel) dialog.getContentPane();
+            height += panel.verticalOverflow();
+        }
+        height = Math.min(height, available.height);
         dialog.setMinimumSize(new java.awt.Dimension(Math.min(width, 535), Math.min(height, 260)));
         dialog.setSize(width, height);
     }

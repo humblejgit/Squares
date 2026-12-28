@@ -68,26 +68,54 @@ public class RecoveryPanelTest {
                             JPanel notice = OnlineAccountDialog.recoveryNotice(action == null ? "FINISHED" : "LOGIN_REQUIRED",
                                     null, action, action, () -> {});
                             notice.setBorder(BorderFactory.createEmptyBorder(14, 14, 14, 14));
+                            scaleFonts(notice, scale);
                             notice.setSize(notice.getPreferredSize());
                             layout(notice);
                             check(notice);
-                            render(notice, scale, lang + "-" + scale + "-" + state);
+                            render(notice, lang + "-" + scale + "-" + state);
                         }
-                        for (String state : new String[]{"revoked", "confirm", "storage"}) {
+                        for (String state : new String[]{"revoked", "confirm", "storage", "denied", "short", "reopened"}) {
                             String warning = state.equals("storage") ? RecoveryPanel.text("STORAGE_ERROR")
                                     + "\n" + Messages.text("SYNC_REVOCATION_SAVE_FAILED") : null;
-                            RecoveryPanel panel = new RecoveryPanel(PLAYER, DEVICE, state.equals("confirm"), warning, id -> {});
+                            if (state.equals("denied")) {
+                                warning = RecoveryPanel.text("REVOKED") + "\n" + Messages.text("SYNC_REVOCATION_SAVE_FAILED");
+                            }
+                            boolean limited = state.equals("short");
+                            boolean confirm = limited || state.equals("confirm") || state.equals("reopened");
+                            RecoveryPanel panel = new RecoveryPanel(PLAYER, DEVICE, confirm, warning, id -> {});
+                            scaleFonts(panel, scale);
                             panel.setBorder(BorderFactory.createEmptyBorder(14, 14, 14, 14));
                             Dimension size = panel.getPreferredSize();
-                            panel.setSize(Math.min(80000 / scale, size.width), Math.min(54000 / scale, size.height));
+                            panel.setSize(size.width, Math.min(limited ? 210 : 1040, size.height));
                             layout(panel);
                             check(panel);
                             String name = lang + "-" + scale + "-" + state;
-                            render(panel, scale, name);
+                            render(panel, name);
                             JScrollBar bar = panel.scroll.getVerticalScrollBar();
-                            if (bar.isVisible()) {
+                            JViewport view = panel.scroll.getViewport();
+                            assertFalse(panel.scroll.getHorizontalScrollBar().isVisible());
+                            assertEquals(view.getExtentSize().width, view.getViewSize().width);
+                            assertEquals(limited, bar.isVisible());
+                            int range = Math.max(0, bar.getMaximum() - bar.getVisibleAmount() - bar.getMinimum());
+                            assertEquals(limited, range > 0);
+                            assertEquals(range, panel.verticalOverflow());
+                            assertEquals(range, view.getViewSize().height - view.getExtentSize().height);
+                            assertTrue(panel.getVisibleRect().contains(SwingUtilities.convertRectangle(
+                                    panel.proceed.getParent(), panel.proceed.getBounds(), panel)));
+                            if (confirm) {
+                                assertTrue(panel.getVisibleRect().contains(SwingUtilities.convertRectangle(
+                                        panel.cancel.getParent(), panel.cancel.getBounds(), panel)));
+                                Container body = (Container) view.getView();
+                                assertEquals(PLAYER.toString(), ((JTextField) body.getComponent(3)).getText());
+                                assertEquals(DEVICE.toString(), panel.installation.getText());
+                            }
+                            if (limited) {
                                 bar.setValue(bar.getMaximum());
-                                render(panel, scale, name + "-bottom");
+                                assertEquals(range, view.getViewPosition().y);
+                                assertTrue(view.getViewRect().contains(panel.installation.getBounds()));
+                                render(panel, name + "-bottom");
+                                bar.setValue(0);
+                                assertEquals(0, view.getViewPosition().y);
                             }
                         }
                     }
@@ -96,6 +124,41 @@ public class RecoveryPanelTest {
                 Messages.useLanguageForTests(original);
             }
         });
+    }
+
+    @Test
+    public void recoversOnlyMissingViewportHeight() throws Exception {
+        SwingUtilities.invokeAndWait(() -> {
+            RecoveryPanel panel = new RecoveryPanel(PLAYER, DEVICE, true, null, null);
+            Dimension size = panel.getPreferredSize();
+            panel.setSize(size.width, size.height - 7);
+            layout(panel);
+            assertEquals(7, panel.verticalOverflow());
+            panel.setSize(size.width, panel.getHeight() + panel.verticalOverflow());
+            layout(panel);
+            assertEquals(0, panel.verticalOverflow());
+            assertFalse(panel.scroll.getVerticalScrollBar().isVisible());
+        });
+    }
+
+    @Test
+    public void explicitConfirmationRunsOnce() throws Exception {
+        SwingUtilities.invokeAndWait(() -> {
+            RecoveryPanel panel = new RecoveryPanel(PLAYER, DEVICE, true, null, null);
+            int[] accepted = {0};
+            panel.bindConfirmation(new JRootPane(), () -> accepted[0]++, () -> fail("Unexpected dismissal"));
+            panel.proceed.doClick(0);
+            assertEquals(1, accepted[0]);
+        });
+    }
+
+    private static void scaleFonts(Component component, int percent) {
+        if (percent == 100) return;
+        Font font = component.getFont();
+        component.setFont(font.deriveFont(font.getSize2D() * percent / 100f));
+        if (component instanceof Container) {
+            for (Component child : ((Container) component).getComponents()) scaleFonts(child, percent);
+        }
     }
 
     private static void layout(Container c) {
@@ -124,13 +187,10 @@ public class RecoveryPanelTest {
         }
     }
 
-    private static void render(JPanel panel, int percent, String name) {
-        double scale = percent / 100.0;
-        BufferedImage image = new BufferedImage((int) Math.ceil(panel.getWidth() * scale),
-                (int) Math.ceil(panel.getHeight() * scale), BufferedImage.TYPE_INT_RGB);
+    private static void render(JPanel panel, String name) {
+        BufferedImage image = new BufferedImage(panel.getWidth(), panel.getHeight(), BufferedImage.TYPE_INT_RGB);
         Graphics2D g = image.createGraphics();
         try {
-            g.scale(scale, scale);
             g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
             panel.printAll(g);
             File dir = new File("target/recovery-previews");

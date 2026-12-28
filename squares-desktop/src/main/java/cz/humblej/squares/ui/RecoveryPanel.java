@@ -44,7 +44,14 @@ final class RecoveryPanel extends JPanel {
         }
         id(body, c, text("PLAYER"), player);
         installation = id(body, c, text("DEVICE"), device);
-        scroll = new JScrollPane(body);
+        scroll = new JScrollPane(body) {
+            @Override public Dimension getPreferredSize() {
+                Dimension size = super.getPreferredSize();
+                // Leave room for the bar even when height is capped after pack().
+                size.width = Math.max(486, size.width + getVerticalScrollBar().getPreferredSize().width);
+                return size;
+            }
+        };
         JPanel actions = new JPanel(new GridLayout(0, 2, 8, 6));
         if (confirm) {
             actions.add(cancel);
@@ -68,14 +75,23 @@ final class RecoveryPanel extends JPanel {
             });
         }
         scroll.setBorder(null);
-        scroll.setPreferredSize(new Dimension(486, body.getPreferredSize().height + 4));
         scroll.getVerticalScrollBar().setUnitIncrement(18);
         add(scroll, BorderLayout.CENTER);
         add(actions, BorderLayout.SOUTH);
     }
 
+    int verticalOverflow() {
+        JViewport viewport = scroll.getViewport();
+        return Math.max(0, viewport.getViewSize().height - viewport.getExtentSize().height);
+    }
+
     private static void paragraph(JPanel panel, GridBagConstraints c, String text, boolean warning) {
-        JTextArea area = new JTextArea(text);
+        JTextArea area = new JTextArea(text) {
+            @Override public Dimension getPreferredSize() {
+                // Keep the wrapping width stable, but remeasure height with current font metrics.
+                return new Dimension(420, super.getPreferredSize().height);
+            }
+        };
         area.setEditable(false);
         area.setFocusable(false);
         area.setLineWrap(true);
@@ -88,7 +104,6 @@ final class RecoveryPanel extends JPanel {
             area.setForeground(new Color(94, 55, 0));
         }
         area.setSize(420, Short.MAX_VALUE);
-        area.setPreferredSize(new Dimension(420, area.getPreferredSize().height + 4));
         panel.add(area, c);
     }
 
