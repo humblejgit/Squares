@@ -110,7 +110,7 @@ zaregistruje pomoci `PUT /me/installations/{installationId}`. Posila pouze:
 - verzi `squares-core`,
 - locale a cas posledniho kontaktu.
 
-Kopírování ID instalace z dialogu je plánované. Samo o sobě neprokazuje totožnost. Server ověřuje
+V dialogu účtu lze zkopírovat ID instalace. Samotné ID neprokazuje totožnost. Server ověřuje
 access token a aktuální stav účtu. Odvolání se vztahuje jen na dvojici účtu
 a instalace. Neodhlašuje uživatele a nemění ostatní instalace ani účty.
 
@@ -193,16 +193,32 @@ BLOCKED 403 `account-blocked`, dokud jiná operace nebo plánovač nepotvrdí AC
 Během změny může čtení vidět předchozí potvrzený stav. Nový dotaz po COMMIT
 vidí změnu. Výsledek nezaručuje přijetí hry. Oba PUT vše znovu ověří pod zámky.
 
-**Plánovaný desktop.** Teprve výslovná volba „Ověřit a pokračovat“ po povolení
-správcem umožní ověření. Obnovení synchronizace vyžaduje ve stejné ověřené relaci
-200, přesný tvar odpovědi, ALLOWED, shodu obou ID s místním hráčem a instalací
-a úspěšné místní uložení. Při nesouladu, 401/403/404, jiné odpovědi, výpadku
-či chybě uložení zůstane synchronizace zastavená. Rozhoduje HTTP stav spolu
-s kódem. Obecná 404 od proxy ani odmítnutí metody starším serverem neprokazují
-chybějící registraci. Bez automatického PUT, přenosu výsledků či změny ID.
-SESSION-01, STORE-01, obnova fronty, obě tlačítka včetně „Kopírovat ID instalace“,
-lokalizace dialogu i vizuální testy jsou plánované. Ztrátu novějšího odvolání
-obnovou starého snímku řeší samostatně RESTORE-01.
+**Obnova synchronizace v desktopu 4.7.1.** Správce odvolá přístup
+dvojice účtu a instalace na serveru pomocí `revoke-installation` (`REVOKE`).
+Po 403 `installation-revoked` se známým hráčem klient uloží v SQLite zákaz pro
+jeho `playerId` a `installationId`. Uložený zákaz přežije odhlášení i restart.
+Jiný hráč na stejné instalaci ani jiná instalace téhož hráče jej nepřebírají.
+Povolení přes `allow-installation` (`ALLOW`) ani nové přihlášení uložený příznak
+neodstraní. Obnova starší zálohy může ztratit novější odvolání. Kontrola
+shody obnovených dat zůstává samostatným úkolem (RESTORE-01).
+
+1. Po povolení správcem uživatel zvolí „Ověřit a pokračovat“ a potvrdí obě ID.
+   Výchozí „Zrušit“ nic neodesílá. Běžná synchronizace ani časovač tento GET
+   nevolají. Případný neuložený zákaz musí klient před GET úspěšně uložit.
+2. GET pouze čte. Klient vyžaduje ve stejné relaci HTTP 200, `application/json`,
+   přesně tři uvedená pole, stav `ALLOWED` a shodu obou UUID. Při změně relace
+   nestačí ani návrat ke stejnému hráči. Chyba sítě, neplatná odpověď ani
+   odmítnutí přístup neobnoví. Jen 404 s kódem `installation-not-registered`
+   znamená neznámou registraci. Ani tehdy ověření registraci nezaloží.
+3. Teprve po úspěšném odstranění příznaku dané dvojice v SQLite může klient
+   jednou navázat běžnou synchronizací. Znovu ověří účet, profil a registraci
+   a vybere splatné položky. Změna relace nebo nové omezení může pokračování
+   zastavit. Úspěch ověření nezaručuje odeslání ani přijetí všech výsledků.
+
+Při chybě zápisu klient drží zákaz v paměti i přes odhlášení. Po restartu
+nelze bez dochovaného příznaku zaručit místní pauzu. Pokud už server přístup
+povolil, běžná kontrola a registrace mohou přenos obnovit bez dalšího potvrzení.
+Po neúspěšném ověření je pro další GET potřeba nové potvrzení.
 
 #### Ostatní osobní operace
 
@@ -229,9 +245,13 @@ rozhodnutí je přípustné.
 Po odblokování posuzuje server nové podání podle historie vlastního účtu.
 Pod zámkem hry nejdřív hledá stejného vlastníka v obou evidencích. Teprve
 u nového výsledku načte čas PostgreSQL přes `clock_timestamp()`. Účet soupeře
-nezamyká. Výsledek posouzení vrací podle oddílu 5.2. Desktop zatím novou
-hlavičku nevyhodnocuje.
-Klient 4.7.0 může po 403 při odesílání označit položku DEAD.
+nezamyká. Výsledek posouzení vrací podle oddílu 5.2.
+
+Při 403 během předběžné kontroly účtu, profilu či registrace se hra ještě
+nevybírá. Při 403 během PUT hry vrátí klient 4.7.1 převzatou položku do
+`RETRY` a zastaví dávku. Další hry zůstanou nedotčené. Klient 4.7.0 může
+v tomto druhém případě označit položku `DEAD` a pokračovat další hrou.
+Místní historie zůstane zachovaná, běžný přenos položky `DEAD` se neopakuje.
 Meziverze není určena k nasazení.
 
 ## 5. Odeslani hry a duveryhodnost
@@ -264,13 +284,18 @@ dukaz, ze klienti nebyli upraveni.
 - Uspesny vlastni PUT (201 pri vytvoreni, 200 pri opakovani) i GET (200)
   vraci jedinou hlavicku `X-Squares-Score-Eligibility`. JSON ma stale pole
   `gameId`, `submissionStatus`, `verificationStatus`, `ranked`, `receivedAt` a `updatedAt`.
-  Chyby ani verejne odpovedi hlavicku neobsahuji. Chybejici nebo neznamou hodnotu
-  nelze povazovat za rozhodnuti. GET nevyzaduje instalaci a bez vlastniho podani vraci 404.
-- `ELIGIBLE` znamena bezne podani vcetne starsich her. Body vyzaduji profil a hru
-  bez konfliktu. I pozdejsi zalozeni profilu muze zpristupnit puvodni vysledek.
-- `INELIGIBLE` znamena konecne vlastni potvrzeni `ACCEPTED` i u NETWORK,
-  `UNVERIFIED`, `ranked=false`, `updatedAt=receivedAt`. Bez bodu, obsazeni sedadla,
-  parovani nebo vlivu na soupere. Samotne ACCEPTED nevypovida o zpusobilosti.
+  Chyby ani veřejné odpovědi hlavičku neobsahují. GET nevyžaduje instalaci
+  a bez vlastního podání vrací 404.
+- Klient 4.7.1 čte hlavičku u PUT i GET. Chybějící, víceznačnou nebo neznámou
+  hodnotu bere jako `UNKNOWN_LEGACY`. Jinak platné potvrzení přijme, ale
+  způsobilost z něj neodvozuje a dříve uložené rozhodnutí nepřepíše.
+  Klient 4.7.0 čte jen tělo odpovědi.
+- `ELIGIBLE` znamená běžné podání, nikoli příslib bodů. Body vyžadují profil a hru
+  bez konfliktu. I pozdější založení profilu může zpřístupnit původní výsledek.
+- `INELIGIBLE` znamená konečné vlastní potvrzení `ACCEPTED` i u NETWORK,
+  `UNVERIFIED`, `ranked=false`, `updatedAt=receivedAt`. Bez bodů, obsazení sedadla,
+  párování nebo vlivu na soupeře. Klient už nečeká na soupeře. Samotné
+  `ACCEPTED` neznamená, že se hra započítá.
 - Po kontrole aktualniho pristupu, instalace a platnosti PUT ma vlastni opakovani
   prednost pred novym posouzenim. Aktualni blokace ci smazani brani i GET (403).
   U nove hry rozhoduje pouze `finishedAt` odesilatele v UTC oriznute dolu na mikrosekundy
@@ -281,9 +306,20 @@ dukaz, ze klienti nebyli upraveni.
   `submission-deferred` a `Retry-After` v sekundach zaokrouhlenych nahoru (nejmene 1).
   Nad pet minut vraci 429 `submission-clock-skew` bez harmonogramu, overte hodiny zarizeni.
   Po dosazeni casu lze podani zopakovat. Od limitu proxy rozlisujte tyto chyby podle kodu.
-  Desktop 4.7.0 a dosavadni 4.7.1 pri 429 pouziji vlastni RETRY a ukonci aktualni pruchod.
 
-### 5.3 Idempotence a outbox
+**HTTP 429 při PUT hry.** Klient 4.7.1 uloží položku do `RETRY`.
+Podle kódu rozhodne, zda v témže průchodu může vybrat další hru.
+
+| Kód | Další výběr v dávce | Další pokus o tuto hru |
+|---|---|---|
+| `submission-deferred` | Pokračuje | Časovač respektuje jedinou hodnotu `Retry-After` v celých sekundách 1 až 300. Při chybějící, opakované či neplatné hodnotě použije vlastní exponenciální odklad od minuty do hodiny. Ani ruční pokus uložený termín nepředběhne. |
+| `submission-clock-skew` | Pokračuje | Pro tuto hru se časovač nenastaví. Zkontrolujte hodiny zařízení a zvolte „Synchronizovat“. |
+| Jiná nebo nerozpoznaná 429 | Průchod končí | Klient nepoužije `Retry-After`. Použije vlastní exponenciální odklad, ručně lze zkusit přenos dříve. |
+
+V jednom průchodu se stejná položka nevybere dvakrát. Po dokončení dávky
+klient plánuje nejbližší další pokus nebo kontrolu soupeře.
+U GET se časové kódy pro PUT neuplatní.
+Klient 4.7.0 při každé 429 během PUT použije vlastní odklad a ukončí průchod.
 
 Soucasny lokalni outbox muze pouzit `aggregate_id` jako `{gameId}` v URL. Stavovy
 automat klienta:
@@ -313,8 +349,8 @@ relaci po docasnem vypadku naplanuje dalsi pokus s exponencialnim odkladem
 od jedne minuty do jedne hodiny. Desktop 4.7.1 kontroluje `PENDING_PEER`
 podle stari od prvniho serveroveho `receivedAt`. V prvni hodine po 5 minutach,
 od jedne hodiny po 30 minutach a od 24 hodin po 6 hodinach. Od 168 hodin
-pouze rucne. Kazdy pruchod overi nejvyse 25 her. Automaticky vybere splatne
-hry, rucne prednostne nejdele nekontrolovane vcetne her po lhute.
+pouze ručně. Limit 25 her na průchod platí pro kontroly přes GET. Automaticky
+klient vybírá splatné hry, ručně přednostně nejdéle nekontrolované včetně her po lhůtě.
 Prave odeslanou hru ve stejnem pruchodu znovu nedotazuje.
 
 ## 6. Navrh serverove databaze
@@ -390,7 +426,7 @@ serverove rizenou online hrou.
 
 - `400` - syntakticky nebo obecne neplatny pozadavek.
 - `401` - chybejici/neplatny access token.
-- `403` - ucet nema opravneni, je blokovan nebo byl odstranen.
+- `403` - odepřený přístup k účtu nebo instalaci. U PUT hry také chybějící registrace.
 - `404` - zdroj neexistuje nebo k nemu uzivatel nema pristup.
 - `409` - obsazeny handle nebo konflikt idempotentniho podani.
 - `422` - JSON odpovida schematu, ale porusuje herni invariant.

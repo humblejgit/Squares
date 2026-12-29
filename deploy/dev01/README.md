@@ -208,8 +208,9 @@ plánovaném konci. Při odstranění účtu se historie kaskádově nemaže.
 
 ### Místní správa účtů přes SSH
 
-Vývojová verze není připravená k nasazení. Posuzování her podle času blokace
-(varianta B) čeká na R4B.2c. Nástroj nepřepočítává výsledky ani pořadí.
+Vývojová verze není připravená k nasazení. Server už posuzuje nová podání
+podle času dokončení hry a historie blokací odesílatele (varianta B).
+Nástroj správy účtů nepřepočítává výsledky ani pořadí.
 Po samostatném schválení používejte jen důvěryhodnou instalaci v soukromém
 adresáři admin (0700), přes SSH v Tailscale. Spouštěč account-admin.sh (0700)
 a modul account-admin.py (0600) vlastní admin. Potřebují Bash, Python 3.9+
@@ -320,9 +321,10 @@ EXECUTE je ve V5 odebráno PUBLIC u všech čtyř funkcí. Oprávnění vlastní
 squares zůstávají. Role identity_app nemá přístup k aplikační databázi.
 Staré uzavřené intervaly nástroj nemění ani nemaže.
 Vlastník DB může řádky přímo změnit či odstranit a upravit ochranná omezení.
-Historie proto není nezměnitelný audit. Pro pozdější čtení v R4B.2c se počítá
-s dotazem na existenci řádku podle account_id a `effective_period @> finishedAt`
-pro každého doloženého účastníka samostatně. Do té doby nelze zaručit variantu B.
+Historie proto není nezměnitelný audit. U nového podání server ověřuje
+`effective_period @> finishedAt` pouze pro účet odesílatele. Podání z doby
+blokace eviduje od V6 odděleně bez bodů. Platné opakování téhož podání
+zachovává původní rozhodnutí.
 
 ### Ověření zálohy a návrat před V4
 
@@ -508,7 +510,8 @@ Při ztrátě počítače zablokujte účet A, odvolejte A/X a ověřte potvrzen
 Po odblokování A zůstává A/X odvolaná až do výslovného ALLOW.
 A/Y a B/X mají vlastní stav. Odvolání neukončuje relace Keycloaku,
 nerozlišuje fyzické kopie stejného ID, nemá expiraci a neurčuje historické
-bodování. Výslovné ověření původní dvojice po povolení na desktopu patří do R4B.3-3.
+bodování. ALLOW na serveru neodstraní uložený zákaz v klientovi 4.7.1.
+Uživatel v dialogu účtu zvolí „Ověřit a pokračovat“ a potvrdí obě ID.
 
 Přesné opakování dříve potvrzeného ALLOW během blokace i REVOKE po
 pozdějším povolení vrátí DUPLICATE bez zápisu. Původní applied_revision

@@ -14,12 +14,16 @@ pomoci vlastnosti `squares.dataDir`.
 
 ## Aktualizace na 4.7.1
 
-**Vývojová meziverze R4B.2b není určena k nasazení.**
-Při přechodu z verze 4.6.1, 4.6.2 nebo 4.7.0 se místní SQLite nemění.
-Server při startu použije migraci Flyway V4 pro historii blokací v PostgreSQL
-a V5 pro přechody stavu účtu. Plánované ukončení se vyhodnotí při každém
-osobním požadavku i v pravidelných dávkách. Lokální [správa účtů přes SSH](deploy/dev01/README.md#místní-správa-účtů-přes-ssh)
-používá funkce V5. Posuzování jednotlivých her podle doby blokace čeká na R4B.2c.
+**Vývojová meziverze R4B.3 není určena k nasazení.**
+Při přechodu z verze 4.6.1, 4.6.2 nebo 4.7.0 se schéma místní SQLite nemění.
+Na serveru zavádí Flyway V4 historii blokací v PostgreSQL a V5 přechody
+stavu účtu. Expiraci kontroluje server v dávkách a při osobních operacích
+s výjimkou čistě čtecího ověření instalace. V6 přidává evidenci podání bez bodů.
+U nového podání server porovná čas dokončení hry s blokacemi odesílatele.
+V7 zavádí revize a audit změn oprávnění instalace. V8 umožňuje správci
+instalaci během blokace odvolat, ale ne nově povolit.
+Viz [správa účtů](deploy/dev01/README.md#místní-správa-účtů-přes-ssh)
+a [správa instalací](deploy/dev01/README.md#správa-instalací-ve-v8).
 Před upgradem je nutná ověřená párová záloha a odstavení starých zápisů.
 Podrobnosti uvádí [postup přechodu a obnovy](deploy/dev01/README.md#historie-blokací-v4).
 
@@ -135,10 +139,13 @@ ani nezjišťuje jeho stav na serveru. Při odpojení profilu si uloží přízn
 review, aby druhé sedadlo nepřevzalo výsledek. Ruční přidělení není dostupné.
 Ostatní hry se synchronizují dál. Klient automaticky neobnovuje položky DEAD.
 
-Verze serveru 4.7.0 neposkytuje historii blokací. Samotné 403 neurčuje,
-které hry během blokace vznikly. Rozlišení jednotlivých her před přenosem
-a při přijetí vyžaduje navazující serverovou podporu. Starší klient 4.7.0
-může při 403 během podání výsledek trvale vyřadit ze synchronizace.
+Server 4.7.0 nemá historii blokací a podle ní hry neposuzuje. Samotné
+HTTP 403 neříká, kdy hra skončila ani zda se započítá. Starý zapisující
+server nesmí běžet nad schématem V6 ani novějším.
+
+Klient 4.7.0 při 403 před výběrem hry žádnou položku nepřevezme. Při 403
+během PUT výsledku však může položku označit jako `DEAD`. Hra zůstane
+v místní historii, ale běžná synchronizace ji znovu neodešle.
 
 ## Diagnostika od verze 4.6.2
 
