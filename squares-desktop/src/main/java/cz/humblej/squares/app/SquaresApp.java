@@ -493,13 +493,7 @@ public final class SquaresApp {
             }
 
             int boardSize = hostSettings.gameOptions().boardSize();
-            int choice = JOptionPane.showConfirmDialog(frame,
-                    Messages.settingsRestartConfirm(),
-                    Messages.CHANGE_SIZE_TITLE,
-                    JOptionPane.YES_NO_OPTION,
-                    JOptionPane.QUESTION_MESSAGE);
-
-            if (choice == JOptionPane.YES_OPTION) {
+            if (AppWindowSupport.confirmSettings(frame)) {
                 if (hostSettings.networkChanged(hostController.hostAddress(), hostController.port())
                         && !hostController.changeNetworkEndpoint(hostSettings.hostAddress(), hostSettings.port())) {
                     JOptionPane.showMessageDialog(frame,
@@ -530,13 +524,7 @@ public final class SquaresApp {
             }
 
             int boardSize = gameOptions.boardSize();
-            int choice = JOptionPane.showConfirmDialog(frame,
-                    Messages.settingsRestartConfirm(),
-                    Messages.CHANGE_SIZE_TITLE,
-                    JOptionPane.YES_NO_OPTION,
-                    JOptionPane.QUESTION_MESSAGE);
-
-            if (choice == JOptionPane.YES_OPTION) {
+            if (AppWindowSupport.confirmSettings(frame)) {
                 panel.setThinkingTimeLimitSeconds(gameOptions.thinkingTimeSeconds());
                 panel.setRandomInitialEdgesEnabled(gameOptions.randomEdges());
                 if (computerOpponent) {

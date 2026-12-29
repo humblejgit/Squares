@@ -259,12 +259,19 @@ public final class SquaresPanel extends JPanel {
         return info.getPreferredSize().height + 2 * INFO_GAP;
     }
 
+    @Override
+    public Dimension getMinimumSize() {
+        if (isMinimumSizeSet() || infoScroll == null) return super.getMinimumSize();
+        // Font metrics may change when the window moves without a text update.
+        int footer = Math.max(info.getFontMetrics(info.getFont()).getHeight() * 2,
+                infoScroll.getVerticalScrollBar().getMinimumSize().height);
+        return new Dimension(engine.columns() * CELL_SIZE + 2 * PADDING,
+                gridTop() + engine.rows() * CELL_SIZE + footer + 2 * INFO_GAP);
+    }
+
     private void measureInfo() {
         int width = engine.columns() * CELL_SIZE;
         int bottom = gridTop() + engine.rows() * CELL_SIZE;
-        int minimum = Math.max(info.getFontMetrics(info.getFont()).getHeight() * 2,
-                infoScroll.getVerticalScrollBar().getMinimumSize().height);
-        setMinimumSize(new Dimension(width + 2 * PADDING, bottom + minimum + 2 * INFO_GAP));
         // Pack at board width, independently of any previous board or manually enlarged window.
         int preferred = Math.max(INFO_HEIGHT + PADDING, infoHeight(width));
         setPreferredSize(new Dimension(width + 2 * PADDING, bottom + preferred));
