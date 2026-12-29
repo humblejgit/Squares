@@ -8,6 +8,7 @@ import javax.swing.JPanel;
 import javax.swing.SwingUtilities;
 import java.awt.BorderLayout;
 import java.awt.GraphicsConfiguration;
+import java.awt.Insets;
 import java.awt.Rectangle;
 import java.awt.Window;
 import java.awt.event.WindowAdapter;
@@ -20,38 +21,40 @@ public final class AppWindowSupport {
     private AppWindowSupport() {
     }
 
-    public static void growForInfo(SquaresPanel panel) {
+    public static void growForInfo(SquaresPanel panel, int requiredHeight) {
         Window window = SwingUtilities.getWindowAncestor(panel);
         if (window == null || !window.isShowing()) {
             return;
         }
-        int extra = panel.getPreferredSize().height - panel.getHeight();
-        int room = usableBottom(window) - window.getY();
+        int extra = requiredHeight - panel.getHeight();
+        Rectangle work = workArea(window);
+        int room = work.y + work.height - window.getY();
         int height = Math.min(window.getHeight() + extra, room);
         if (height > window.getHeight()) {
             window.setSize(window.getWidth(), height);
+            // Another update on this EDT turn must see the new panel height.
+            window.validate();
         }
     }
 
-    private static int usableBottom(Window window) {
+    private static Rectangle workArea(Window window) {
         GraphicsConfiguration screen = window.getGraphicsConfiguration();
         Rectangle bounds = screen.getBounds();
-        return bounds.y + bounds.height - window.getToolkit().getScreenInsets(screen).bottom;
+        Insets bars = window.getToolkit().getScreenInsets(screen);
+        return new Rectangle(bounds.x + bars.left, bounds.y + bars.top,
+                bounds.width - bars.left - bars.right, bounds.height - bars.top - bars.bottom);
     }
 
     public static void fitToContent(JFrame frame) {
+        // Remember the monitor before packing. Both frame heights already include menu and decorations.
+        Rectangle work = workArea(frame);
         frame.setMinimumSize(null);
         frame.pack();
-        GraphicsConfiguration screen = frame.getGraphicsConfiguration();
-        int top = screen.getBounds().y + frame.getToolkit().getScreenInsets(screen).top;
-        int available = usableBottom(frame) - top;
-        // Only cap the additional text height. The board itself has fixed-size cells.
-        int minimum = frame.getMinimumSize().height;
-        if (frame.getHeight() > available && frame.getHeight() > minimum) {
-            frame.setSize(frame.getWidth(), Math.max(minimum, available));
-        }
+        int height = Math.max(frame.getMinimumSize().height, Math.min(frame.getHeight(), work.height));
+        frame.setSize(frame.getWidth(), height);
         frame.setMinimumSize(frame.getSize());
-        frame.setLocationRelativeTo(null);
+        frame.setLocation(work.x + Math.max(0, (work.width - frame.getWidth()) / 2),
+                work.y + Math.max(0, (work.height - frame.getHeight()) / 2));
     }
 
     public static void showNetworkContent(JFrame frame, SquaresPanel panel, ChatPanel chatPanel) {

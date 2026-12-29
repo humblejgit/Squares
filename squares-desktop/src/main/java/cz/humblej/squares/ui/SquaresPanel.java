@@ -253,21 +253,32 @@ public final class SquaresPanel extends JPanel {
         return computerDifficulty;
     }
 
+    private int infoHeight(int width) {
+        // Start without a scrollbar. Swing reflows at the reduced width if scrolling is needed.
+        info.setSize(width, Short.MAX_VALUE);
+        return info.getPreferredSize().height + 2 * INFO_GAP;
+    }
+
     private void measureInfo() {
         int width = engine.columns() * CELL_SIZE;
-        // Measure the same wrapped view that Swing paints, at the narrowest board width.
-        info.setSize(width, Short.MAX_VALUE);
-        int height = Math.max(INFO_HEIGHT + PADDING, info.getPreferredSize().height + 2 * INFO_GAP);
-        setMinimumSize(new Dimension(width + 2 * PADDING,
-                gridTop() + engine.rows() * CELL_SIZE + INFO_HEIGHT + PADDING));
-        setPreferredSize(new Dimension(width + 2 * PADDING, gridTop() + engine.rows() * CELL_SIZE + height));
+        int bottom = gridTop() + engine.rows() * CELL_SIZE;
+        int minimum = Math.max(info.getFontMetrics(info.getFont()).getHeight() * 2,
+                infoScroll.getVerticalScrollBar().getMinimumSize().height);
+        setMinimumSize(new Dimension(width + 2 * PADDING, bottom + minimum + 2 * INFO_GAP));
+        // Pack at board width, independently of any previous board or manually enlarged window.
+        int preferred = Math.max(INFO_HEIGHT + PADDING, infoHeight(width));
+        setPreferredSize(new Dimension(width + 2 * PADDING, bottom + preferred));
     }
 
     public void setNetworkInfo(String networkInfo) {
         info.setText(networkInfo == null ? "" : networkInfo);
         info.setCaretPosition(0);
         measureInfo();
-        AppWindowSupport.growForInfo(this);
+        int width = getWidth() - 2 * PADDING;
+        if (width > 0) {
+            int required = gridTop() + engine.rows() * CELL_SIZE + infoHeight(width);
+            AppWindowSupport.growForInfo(this, required);
+        }
         revalidate();
         repaint();
     }
