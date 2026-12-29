@@ -1,5 +1,6 @@
 package cz.humblej.squares.ui;
 
+import cz.humblej.squares.app.AppWindowSupport;
 import cz.humblej.squares.model.GameResult;
 import cz.humblej.squares.model.PlayerProfile;
 import cz.humblej.squares.game.GameEngine;
@@ -10,10 +11,13 @@ import cz.humblej.squares.game.GameSnapshot;
 
 import javax.swing.JButton;
 import javax.swing.JPanel;
+import javax.swing.JScrollPane;
+import javax.swing.JTextArea;
 import javax.swing.Timer;
 import java.awt.Color;
 import java.awt.Cursor;
 import java.awt.Dimension;
+import java.awt.Font;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.event.MouseAdapter;
@@ -24,7 +28,8 @@ public final class SquaresPanel extends JPanel {
     static final int CELL_SIZE = 48;
     static final int PADDING = 24;
     static final int STATUS_HEIGHT = 66;
-    static final int INFO_HEIGHT = 72;
+    private static final int INFO_HEIGHT = 72;
+    private static final int INFO_GAP = 8;
     private static final int RESTART_BUTTON_WIDTH = 76;
     private static final int RESTART_BUTTON_HEIGHT = 30;
     private static final int CLICK_TOLERANCE = 8;
@@ -43,7 +48,8 @@ public final class SquaresPanel extends JPanel {
     private RestartHandler restartHandler;
     private ClockTickHandler clockTickHandler;
     private int localPlayer = NO_PLAYER;
-    private String networkInfo = "";
+    private final JTextArea info = new JTextArea();
+    private final JScrollPane infoScroll = new JScrollPane(info);
     private boolean gameOverAnnounced;
     private boolean clockEnabled = true;
     private boolean clockPausedByDialog;
@@ -59,9 +65,6 @@ public final class SquaresPanel extends JPanel {
     public SquaresPanel(int rows, int columns) {
         this.engine = new GameEngine(rows, columns);
 
-        int width = engine.columns() * CELL_SIZE + PADDING * 2;
-        int height = engine.rows() * CELL_SIZE + PADDING * 2 + STATUS_HEIGHT + INFO_HEIGHT;
-        setPreferredSize(new Dimension(width, height));
         setBackground(BACKGROUND);
         setLayout(null);
 
@@ -70,6 +73,18 @@ public final class SquaresPanel extends JPanel {
         restartButton.setMargin(new java.awt.Insets(2, 6, 2, 6));
         restartButton.addActionListener(event -> requestRestart());
         add(restartButton);
+
+        info.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 13));
+        info.setForeground(new Color(96, 104, 114));
+        info.setBackground(BACKGROUND);
+        info.setEditable(false);
+        info.setFocusable(false);
+        info.setLineWrap(true);
+        info.setWrapStyleWord(true);
+        infoScroll.setBorder(null);
+        infoScroll.getViewport().setBackground(BACKGROUND);
+        add(infoScroll);
+        measureInfo();
 
         Timer clockTimer = new Timer(1000, event -> updateClock());
         clockTimer.start();
@@ -103,6 +118,14 @@ public final class SquaresPanel extends JPanel {
         int x = gridLeft() + ((engine.columns() * CELL_SIZE) - RESTART_BUTTON_WIDTH) / 2;
         int y = PADDING + 2;
         restartButton.setBounds(x, y, RESTART_BUTTON_WIDTH, RESTART_BUTTON_HEIGHT);
+        int top = gridTop() + engine.rows() * CELL_SIZE + INFO_GAP;
+        int width = Math.max(0, getWidth() - 2 * PADDING);
+        int height = Math.max(0, getHeight() - top - INFO_GAP);
+        if (width != infoScroll.getWidth() || height != infoScroll.getHeight()) {
+            // Reflow at full width first. A previous vertical bar can otherwise keep itself visible.
+            info.setSize(width, height);
+            infoScroll.setBounds(PADDING, top, width, height);
+        }
     }
 
     @Override
@@ -117,7 +140,7 @@ public final class SquaresPanel extends JPanel {
                     snapshot.verticalEdges(), snapshot.completedCells(), hoveredEdge,
                     toBoardEdge(snapshot.lastMove()), localPlayer, snapshot.currentPlayer(),
                     snapshot.totalSeconds(), snapshot.redThinkingSeconds(),
-                    snapshot.blueThinkingSeconds(), networkInfo));
+                    snapshot.blueThinkingSeconds()));
         } finally {
             g2.dispose();
         }
@@ -230,8 +253,22 @@ public final class SquaresPanel extends JPanel {
         return computerDifficulty;
     }
 
+    private void measureInfo() {
+        int width = engine.columns() * CELL_SIZE;
+        // Measure the same wrapped view that Swing paints, at the narrowest board width.
+        info.setSize(width, Short.MAX_VALUE);
+        int height = Math.max(INFO_HEIGHT + PADDING, info.getPreferredSize().height + 2 * INFO_GAP);
+        setMinimumSize(new Dimension(width + 2 * PADDING,
+                gridTop() + engine.rows() * CELL_SIZE + INFO_HEIGHT + PADDING));
+        setPreferredSize(new Dimension(width + 2 * PADDING, gridTop() + engine.rows() * CELL_SIZE + height));
+    }
+
     public void setNetworkInfo(String networkInfo) {
-        this.networkInfo = networkInfo == null ? "" : networkInfo;
+        info.setText(networkInfo == null ? "" : networkInfo);
+        info.setCaretPosition(0);
+        measureInfo();
+        AppWindowSupport.growForInfo(this);
+        revalidate();
         repaint();
     }
 
@@ -266,7 +303,7 @@ public final class SquaresPanel extends JPanel {
     }
 
     public String networkInfo() {
-        return networkInfo;
+        return info.getText();
     }
 
     public void resetGame() {
@@ -285,9 +322,7 @@ public final class SquaresPanel extends JPanel {
         gameOverAnnounced = false;
         engine.resize(rows, columns, randomInitialEdgesEnabled, random);
 
-        int width = columns * CELL_SIZE + PADDING * 2;
-        int height = rows * CELL_SIZE + PADDING * 2 + STATUS_HEIGHT + INFO_HEIGHT;
-        setPreferredSize(new Dimension(width, height));
+        measureInfo();
         revalidate();
         doLayout();
         repaint();

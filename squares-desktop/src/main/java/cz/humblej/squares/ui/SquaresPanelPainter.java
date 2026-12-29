@@ -20,7 +20,6 @@ final class SquaresPanelPainter {
     private static final Color BLUE_EDGE = new Color(52, 116, 224);
     private static final Color ACTIVE_SCORE_BORDER = new Color(16, 18, 20);
     private static final Color SCORE_TEXT = new Color(255, 255, 255);
-    private static final Color INFO_TEXT = new Color(96, 104, 114);
 
     private SquaresPanelPainter() {
     }
@@ -32,7 +31,6 @@ final class SquaresPanelPainter {
         drawGhostEdge(graphics, state);
         drawSelectedEdges(graphics, state);
         drawOuterBorder(graphics, state);
-        drawInfo(graphics, state);
     }
 
     private static void drawStatus(Graphics2D graphics, State state) {
@@ -83,27 +81,6 @@ final class SquaresPanelPainter {
     private static void drawCenteredText(Graphics2D graphics, String text, int centerX, int baselineY) {
         FontMetrics metrics = graphics.getFontMetrics();
         graphics.drawString(text, centerX - metrics.stringWidth(text) / 2, baselineY);
-    }
-
-    private static void drawInfo(Graphics2D graphics, State state) {
-        if (state.networkInfo.trim().isEmpty()) {
-            return;
-        }
-
-        graphics.setColor(INFO_TEXT);
-        graphics.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 13));
-
-        String[] lines = state.networkInfo.split("\\n");
-        int textX = SquaresPanel.PADDING;
-        FontMetrics metrics = graphics.getFontMetrics();
-        int blockHeight = lines.length * metrics.getHeight();
-        int infoTop = gridTop() + state.rows * SquaresPanel.CELL_SIZE;
-        int textY = infoTop + ((SquaresPanel.INFO_HEIGHT - blockHeight) / 2) + metrics.getAscent();
-
-        for (String line : lines) {
-            graphics.drawString(line, textX, textY);
-            textY += metrics.getHeight();
-        }
     }
 
     private static void drawCells(Graphics2D graphics, State state) {
@@ -258,11 +235,10 @@ final class SquaresPanelPainter {
         final int totalSeconds;
         final int redThinkingSeconds;
         final int blueThinkingSeconds;
-        final String networkInfo;
 
         State(int rows, int columns, int[][] horizontalEdges, int[][] verticalEdges, int[][] completedCells,
               BoardEdge hoveredEdge, BoardEdge lastMove, int localPlayer, int currentPlayer,
-              int totalSeconds, int redThinkingSeconds, int blueThinkingSeconds, String networkInfo) {
+              int totalSeconds, int redThinkingSeconds, int blueThinkingSeconds) {
             this.rows = rows;
             this.columns = columns;
             this.horizontalEdges = horizontalEdges;
@@ -275,7 +251,6 @@ final class SquaresPanelPainter {
             this.totalSeconds = totalSeconds;
             this.redThinkingSeconds = redThinkingSeconds;
             this.blueThinkingSeconds = blueThinkingSeconds;
-            this.networkInfo = networkInfo;
         }
     }
 }
