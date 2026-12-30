@@ -532,6 +532,28 @@ class BearerJwtIntegrationTest {
         assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM games WHERE game_id=?", Integer.class, game));
     }
 
+    @Test
+    void freshBearerForDeletedIdentityCannotProvisionAnotherPlayer() throws Exception {
+        var claims = claims();
+        String original = sign(claims, SIGNER);
+        String name = handle();
+        authenticated(profile(name), original).andExpect(status().isCreated());
+        assertEquals(1, jdbc.update("""
+                UPDATE accounts SET status='DELETED' WHERE account_id=(
+                    SELECT account_id FROM account_identities WHERE issuer=? AND subject=?)
+                """, ISSUER, claims.get("sub")));
+        var deleted = snapshot();
+        claims.put("jti", UUID.randomUUID().toString());
+        String fresh = sign(claims, SIGNER);
+        assertNotEquals(original, fresh);
+        for (String token : List.of(original, fresh)) {
+            denied(get(ME), token, "DELETED", true);
+            denied(profile(handle()), token, "DELETED", true);
+            denied(get(INSTALL + UUID.randomUUID()), token, "DELETED", true);
+            assertEquals(deleted, snapshot());
+        }
+    }
+
     private String handle() {
         return "p" + UUID.randomUUID().toString().substring(0, 8);
     }

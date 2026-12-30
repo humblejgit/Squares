@@ -130,6 +130,210 @@ class CasualScoringIntegrationTest {
         putProfile(player.subject, player.subject.substring(0, 20), "Casual player");
     }
 
+    // Synthetic state only: there is no account removal operation yet.
+    private void markDeleted(Player owner) {
+        assertEquals(1, jdbc.update("UPDATE accounts SET status='DELETED' WHERE account_id=? AND status='ACTIVE'",
+                account(owner)));
+    }
+
+    @Test
+    void characterizeDeletedProfileStillExposesOriginalPublicFields() throws Exception {
+        players(true);
+        Game game = new Game("LOCAL", 8, 4);
+        game.request(a, game.body(a).put("coreVersion", "4.7.1")).andExpect(status().isCreated());
+        var profile = publicEntry(a).get("player");
+        assertEquals(a.id.toString(), profile.get("playerId").asText());
+        assertEquals(a.subject.substring(0, 20), profile.get("handle").asText());
+        assertEquals("Casual player", profile.get("displayName").asText());
+        assertEquals(1, profile.get("revision").asLong());
+        Instant.parse(profile.get("createdAt").asText());
+
+        markDeleted(a);
+        assertEquals(profile, publicEntry(a).get("player"));
+    }
+
+    @Test
+    void blockedAndRevokedOwnersKeepTheirPublicProfileAndStatistics() throws Exception {
+        players(true);
+        Game game = new Game("LOCAL", 8, 4);
+        game.request(a, game.body(a).put("coreVersion", "4.7.1")).andExpect(status().isCreated());
+        var entry = publicEntry(a);
+        assertEquals(WIN, readStats(a));
+        installation("REVOKE", 0, "APPLIED");
+        registration(a.subject, a.installation).andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("installation-revoked"));
+        assertEquals(entry, publicEntry(a));
+        installation("ALLOW", 1, "APPLIED");
+        UUID block = UUID.randomUUID();
+        assertEquals("CREATED", jdbc.queryForObject("SELECT block_account(?,?,'test','test')",
+                String.class, account(a), block));
+        read(game, a).andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("account-blocked"));
+        assertEquals(entry, publicEntry(a));
+        assertEquals("UNBLOCKED", jdbc.queryForObject("SELECT unblock_account(?,?,'test','test')",
+                String.class, account(a), block));
+        assertEquals(entry, publicEntry(a));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void deletedOwnerKeepsMatchedScoresAndPeerCanReplayLostResponse(boolean deletedRed) throws Exception {
+        players(true);
+        Game game = new Game("NETWORK", 8, 4);
+        Player owner = deletedRed ? a : b;
+        Player peer = deletedRed ? b : a;
+        var original = game.body(owner).put("coreVersion", "4.7.1");
+        var reply = game.body(peer).put("coreVersion", "4.7.1");
+        response(game.request(owner, original), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        var accepted = response(game.request(peer, reply), game, 201, true, "MATCHED", "PEER_CONFIRMED");
+        standings(WIN, LOSS);
+        var peerEntry = publicEntry(peer);
+        markDeleted(owner);
+
+        read(game, owner).andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("account-deleted"));
+        game.request(owner, original).andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("account-deleted"));
+        assertEquals(accepted, response(game.request(peer, reply), game, 200, true, "MATCHED", "PEER_CONFIRMED"));
+        assertEquals(accepted, response(read(game, peer), game, 200, true, "MATCHED", "PEER_CONFIRMED"));
+        assertEquals(peerEntry, publicEntry(peer));
+        assertEquals(WIN, readStats(a));
+        assertEquals(LOSS, readStats(b));
+        assertNetworkOwners(game, "MATCHED");
+    }
+
+    private void assertNetworkOwners(Game game, String state) {
+        counts(game, 2, 0);
+        game.assertSeat("RED", a.id, "PROFILE", 8, "WIN");
+        game.assertSeat("BLUE", b.id, "PROFILE", 4, "LOSS");
+        for (Player owner : List.of(a, b)) {
+            assertEquals(1, jdbc.queryForObject("""
+                    SELECT count(*) FROM game_submissions
+                    WHERE game_id=? AND submitted_by_account_id=? AND submitted_by_player_id=?
+                      AND installation_id=? AND status=?
+                    """, Integer.class, game.id, account(owner), owner.id, owner.installation, state));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,false", "false,false", "true,true", "false,true"})
+    void latePeerAfterDeletionDistinguishesNameConflictFromOwnReplay(boolean deletedRed, boolean differentName)
+            throws Exception {
+        players(true);
+        Player owner = deletedRed ? a : b;
+        Player peer = deletedRed ? b : a;
+        Game game = new Game("NETWORK", 8, 4);
+        var original = game.body(owner).put("coreVersion", "4.7.1");
+        var late = game.body(peer).put("coreVersion", "4.7.1");
+        response(game.request(owner, original), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        counts(game, 1, 0);
+        standings(deletedRed ? WIN : null, deletedRed ? null : LOSS);
+        markDeleted(owner);
+        error(read(game, peer), 404);
+        assertEquals(deletedRed ? WIN : LOSS, readStats(owner));
+        assertNull(readStats(peer));
+
+        int ownerSeat = deletedRed ? 0 : 1;
+        if (differentName) {
+            ((ObjectNode) late.get("players").get(ownerSeat)).put("displayNameSnapshot", "Different");
+        }
+        String state = differentName ? "CONFLICTED" : "MATCHED";
+        String verification = differentName ? "CONFLICTED" : "PEER_CONFIRMED";
+        var first = response(game.request(peer, late), game, 201, true, state, verification);
+        assertEquals(first, response(game.request(peer, late), game, 200, true, state, verification));
+        var changed = late.deepCopy();
+        ((ObjectNode) changed.get("players").get(ownerSeat)).put("displayNameSnapshot", "Changed again");
+        game.request(peer, changed).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("submission-payload-conflict"));
+        assertEquals(first, response(read(game, peer), game, 200, true, state, verification));
+        assertNetworkOwners(game, state);
+        assertEquals(differentName ? null : WIN, readStats(a));
+        assertEquals(differentName ? null : LOSS, readStats(b));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void deletedUnscoredOwnerDoesNotOccupyPeersSeat(boolean deletedRed) throws Exception {
+        players(true);
+        Player owner = deletedRed ? a : b;
+        Player peer = deletedRed ? b : a;
+        history(owner);
+        Game game = new Game("NETWORK", 8, 4);
+        var body = game.body(owner).put("coreVersion", "4.7.1");
+        var receipt = response(game.request(owner, body), game, 201, false, "ACCEPTED", "UNVERIFIED");
+        assertEquals(receipt, response(game.request(owner, body), game, 200, false, "ACCEPTED", "UNVERIFIED"));
+        counts(game, 0, 1);
+        markDeleted(owner);
+        error(read(game, peer), 404);
+        error(game.request(owner, body), 403);
+        var late = game.body(peer).put("coreVersion", "4.7.1");
+        response(game.request(peer, late), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        response(game.request(peer, late), game, 200, true, "PENDING_PEER", "UNVERIFIED");
+        counts(game, 1, 1);
+        assertTrue(jdbc.queryForObject("""
+                SELECT submitted_by_account_id=? AND submitted_by_player_id=? AND installation_id=?
+                       AND submitted_by_seat=? FROM unscored_game_submissions WHERE game_id=?
+                """, Boolean.class, account(owner), owner.id, owner.installation, deletedRed ? "RED" : "BLUE", game.id));
+        game.assertSeat("RED", deletedRed ? null : a.id, "PROFILE", 8, "WIN");
+        game.assertSeat("BLUE", deletedRed ? b.id : null, "PROFILE", 4, "LOSS");
+        assertNull(readStats(owner));
+        checkStanding(peer, deletedRed ? LOSS : WIN);
+    }
+
+    private ResultActions mangoProfile(Player actor, String handle) throws Exception {
+        return mockMvc.perform(put("/api/v1/me/profile").with(identity(actor.subject))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(mapper.createObjectNode().put("handle", handle).put("displayName", "Mango").toString()));
+    }
+
+    private List<String> profiles(Player owner, Player creator, Player editor) {
+        return jdbc.queryForList("""
+                SELECT row_to_json(p)::text FROM players p WHERE player_id IN (?,?,?) ORDER BY player_id
+                """, String.class, owner.id, creator.id, editor.id);
+    }
+
+    @Test
+    void onlyLastHandleIsOccupiedAndDisplayNameCanBeReused() throws Exception {
+        Player owner = player(false);
+        Player creator = player(false);
+        Player editor = player(true);
+        putProfile(owner.subject, "former-mango", "Mango");
+        mangoProfile(owner, "last-mango").andExpect(status().isOk());
+        markDeleted(owner);
+        var before = profiles(owner, creator, editor);
+        for (Player actor : List.of(creator, editor)) {
+            mangoProfile(actor, "last-mango").andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.code").value("handle-unavailable"));
+            assertEquals(before, profiles(owner, creator, editor));
+        }
+        mangoProfile(creator, "former-mango").andExpect(status().isCreated())
+                .andExpect(jsonPath("$.playerId").value(creator.id.toString()))
+                .andExpect(jsonPath("$.displayName").value("Mango"));
+    }
+
+    @Test
+    void characterizeOccupiedHandleCaseValidationBeforeAndAfterDeletion() throws Exception {
+        Player owner = player(false);
+        Player creator = player(false);
+        Player editor = player(true);
+        putProfile(owner.subject, "mango", "Mango");
+        var before = profiles(owner, creator, editor);
+        assertEquals(2, before.size());
+        for (boolean deleted : List.of(false, true)) {
+            if (deleted) markDeleted(owner);
+            for (Player actor : List.of(creator, editor)) {
+                mangoProfile(actor, "mango").andExpect(status().isConflict())
+                        .andExpect(jsonPath("$.code").value("handle-unavailable"));
+                assertEquals(before, profiles(owner, creator, editor));
+                for (String spelling : List.of("Mango", "MANGO")) {
+                    mangoProfile(actor, spelling).andExpect(status().isBadRequest())
+                            .andExpect(jsonPath("$.code").value("validation-failed"));
+                    assertEquals(before, profiles(owner, creator, editor));
+                }
+            }
+        }
+        mangoProfile(creator, "fresh-mango").andExpect(status().isCreated())
+                .andExpect(jsonPath("$.displayName").value("Mango"));
+    }
+
     // C1, C2 and C5. A is RED, B is BLUE throughout.
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
