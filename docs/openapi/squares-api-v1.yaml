@@ -393,17 +393,28 @@ paths:
             default: 50
         - name: cursor
           in: query
-          description: Nepruhledny kurzor z predchozi odpovedi.
+          description: Neprůhledný kurzor stejného formátu. Po změně dat začněte od první stránky.
           schema:
             type: string
             maxLength: 512
       responses:
         '200':
           description: Stranka zebricku.
+          headers:
+            Vary:
+              description: Obsahuje Accept vedle případných dalších hodnot.
+              schema: {type: string}
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/LeaderboardPage'
+            application/vnd.squares.leaderboard-ranges+json:
+              schema:
+                $ref: '#/components/schemas/LeaderboardRangePage'
+        '406':
+          description: Žádný podporovaný formát není přijatelný.
+        '503':
+          $ref: '#/components/responses/LeaderboardUnavailable'
         '400':
           $ref: '#/components/responses/BadRequest'
         '429':
@@ -416,10 +427,21 @@ paths:
       responses:
         '200':
           description: Pozice a casual statistiky prihlaseneho hrace.
+          headers:
+            Vary:
+              description: Obsahuje Accept vedle případných dalších hodnot.
+              schema: {type: string}
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/LeaderboardEntry'
+            application/vnd.squares.leaderboard-ranges+json:
+              schema:
+                $ref: '#/components/schemas/LeaderboardRangeEntry'
+        '406':
+          description: Žádný podporovaný formát není přijatelný.
+        '503':
+          $ref: '#/components/responses/LeaderboardUnavailable'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -526,6 +548,12 @@ components:
             $ref: '#/components/schemas/Problem'
     UnprocessableContent:
       description: Pozadavek porusuje domenovy nebo herni invariant.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    LeaderboardUnavailable:
+      description: Dočasně nedostupné pořadí při neúplné veřejné identitě, kód leaderboard-unavailable.
       content:
         application/problem+json:
           schema:
@@ -857,6 +885,54 @@ components:
         rank:
           type: integer
           minimum: 1
+        player:
+          $ref: '#/components/schemas/PublicPlayer'
+        statistics:
+          $ref: '#/components/schemas/Statistics'
+        rating:
+          type: integer
+          minimum: 0
+    LeaderboardRangePage:
+      type: object
+      additionalProperties: false
+      required: [board, rankingMetric, entries, generatedAt]
+      properties:
+        board:
+          type: string
+          enum: [casual, ranked]
+        rankingMetric:
+          type: string
+          enum: [TOTAL_SCORE, RATING]
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/LeaderboardRangeEntry'
+        nextCursor:
+          type: string
+          maxLength: 512
+        generatedAt:
+          type: string
+          format: date-time
+    LeaderboardRangeEntry:
+      type: object
+      additionalProperties: false
+      required: [rank, rankFrom, rankTo, player, statistics]
+      properties:
+        rank:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Jedinečné číslo řádku pro stránkování.
+        rankFrom:
+          type: integer
+          format: int64
+          minimum: 1
+          description: První místo celé skupiny, nejvýše rank.
+        rankTo:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Poslední místo celé skupiny, nejméně rank.
         player:
           $ref: '#/components/schemas/PublicPlayer'
         statistics:

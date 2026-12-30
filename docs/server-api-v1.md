@@ -151,6 +151,88 @@ odvolání ani povolení instalace.
 
 API neprijima `account_id` od klienta. Vlastnika vzdy odvozuje z access tokenu.
 
+### Žebříček a sdílené umístění
+
+Pro GET a HEAD na `/api/v1/leaderboards/casual` a `/api/v1/me/leaderboards/casual`
+platí stejné vyjednávání. Bez Accept, s `*/*` nebo s `application/json` zůstává
+původní JSON. Pouze explicitní `Accept: application/vnd.squares.leaderboard-ranges+json`
+nabídne meze. Vyšší q má přednost, q=0 typ zakazuje. Při shodě dvou
+konkrétních typů vítězí původní JSON, explicitní rozšíření má při rovnosti
+přednost před zástupným typem. Nedostupná volba vrací 406. Úspěšná odpověď
+má příslušný Content-Type a Vary obsahující Accept. HEAD nepřenáší tělo.
+
+Příklad původní odpovědi vlastníka (stejný objekt je prvkem entries)
+
+```json
+{
+  "rank": 2,
+  "player": {
+    "playerId": "b7219a66-031a-4697-80e7-5e1b45ba882a",
+    "handle": "dana",
+    "displayName": "Dana",
+    "revision": 1,
+    "createdAt": "2026-01-01T00:00:00Z"
+  },
+  "statistics": {
+    "games": 3,
+    "wins": 2,
+    "draws": 0,
+    "losses": 1,
+    "totalScore": 24,
+    "winPercentage": 66.66666666666667
+  }
+}
+```
+
+Rozšířený formát téhož výsledku
+
+```json
+{
+  "rank": 2,
+  "player": {
+    "playerId": "b7219a66-031a-4697-80e7-5e1b45ba882a",
+    "handle": "dana",
+    "displayName": "Dana",
+    "revision": 1,
+    "createdAt": "2026-01-01T00:00:00Z"
+  },
+  "statistics": {
+    "games": 3,
+    "wins": 2,
+    "draws": 0,
+    "losses": 1,
+    "totalScore": 24,
+    "winPercentage": 66.66666666666667
+  },
+  "rankFrom": 1,
+  "rankTo": 3
+}
+```
+
+Stránka má v obou případech board, rankingMetric, entries, generatedAt a při
+pokračování nextCursor. Parametr limit je 1 až 100, výchozí 50. Klient
+předává nezměněný kurzor se stejným Accept. Nesmí jej přenést mezi formáty
+(400 invalid-leaderboard-cursor). Kurzory pokračují za posledním vráceným
+řádkem. Při změně dat mohou hráče opakovat nebo vynechat. Server zatím
+nerozpozná změnu generace. Po přejmenování nebo obnovení dat zahoďte také
+zásobník předchozích kurzorů a načtěte první stránku.
+
+V rozšíření platí `1 ≤ rankFrom ≤ rank ≤ rankTo` (int64). Celkové body,
+výhry a počet her sestupně určují společné umístění nad celým žebříčkem.
+Veřejný handle a UUID rozhodují pouze o pořadí řádků. Pro vlastní výsledek
+se použije ověřená identita, bez výsledku 404. Instalace REVOKE toto čtení
+neomezuje. BLOCKED a DELETED mají na osobní cestě přednostní 403.
+Oba formáty používají veřejný alias. DELETED s výsledkem bez aliasu dočasně
+zastaví celý žebříček včetně osobních výsledků (503 application/problem+json,
+kód `leaderboard-unavailable`). Bez započtené položky výdej neblokuje.
+Při 503 skrýt stará data, nezkoušet druhý formát jako náhradu.
+
+Budoucí desktop musí ověřit Content-Type, číst všechny tři hodnoty jako long
+a vykreslit rozsah až v UI (CZ „1.–3.“ nebo „4.“, EN „1–3“ nebo „4“).
+Zvýraznění používá veřejné ID aktivního hráče. Z jedné stránky ani ze starého
+rank nelze odvodit meze. Při návratu ke starému serveru začít nový průchod
+v původním formátu a zobrazit jen pořadové číslo. Viz [OpenAPI](openapi/squares-api-v1.yaml).
+
 ### 4.1 Stav účtu na serveru 4.7.1
 
 Každá osobní operace pod `/api/v1/me` včetně HEAD ověřuje aktuální
@@ -159,7 +241,7 @@ Pouze ACTIVE umožní pokračovat. BLOCKED vrací 403 s kódem `account-blocked`
 DELETED vrací 403 s kódem `account-deleted`. Neznámý stav nebo ztráta
 rozpoznaného řádku znamená obecné 403 `forbidden`. Odpovědi používají
 `application/problem+json`, výchozí češtinu a angličtinu podle Accept-Language.
-HEAD vrací stejný stav bez těla. Veřejný žebříček zobrazuje dosavadní výsledky.
+HEAD vrací stejný stav bez těla. Veřejný žebříček zobrazuje dosavadní výsledky pouze při úplné veřejné identitě všech bodujících hráčů.
 
 Nejprve se ověřuje JWT. Chybějící přihlášení vrací 401 `unauthorized`,
 neplatný bearer 401 s výzvou Bearer a prázdným tělem. Při platném JWT
@@ -428,9 +510,12 @@ serverove rizenou online hrou.
 - `401` - chybejici/neplatny access token.
 - `403` - odepřený přístup k účtu nebo instalaci. U PUT hry také chybějící registrace.
 - `404` - zdroj neexistuje nebo k nemu uzivatel nema pristup.
+- `406` - pro žebříček nebyl přijat žádný podporovaný formát.
 - `409` - obsazeny handle nebo konflikt idempotentniho podani.
 - `422` - JSON odpovida schematu, ale porusuje herni invariant.
 - `429` - omezeni frekvence nebo budouci cas hry podle oddilu 5.2.
+
+- `503` - žebříček je dočasně nedostupný při chybějícím aliasu.
 
 Problem Details obsahuje stabilni strojovy `code`; klient nesmi rozhodovat podle
 lokalizovaneho `detail`.

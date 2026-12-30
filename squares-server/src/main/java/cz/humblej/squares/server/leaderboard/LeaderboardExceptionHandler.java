@@ -19,6 +19,25 @@ class LeaderboardExceptionHandler {
         this.messages = messages;
     }
 
+    @ExceptionHandler({jakarta.validation.ConstraintViolationException.class,
+            org.springframework.web.method.annotation.MethodArgumentTypeMismatchException.class})
+    ResponseEntity<ProblemDetail> invalidLimit(Locale locale) {
+        var problem = ProblemDetail.forStatus(HttpStatus.BAD_REQUEST);
+        problem.setTitle(messages.getMessage("identity.api.invalid-request.title", null, locale));
+        problem.setProperty("code", "validation-failed");
+        return ResponseEntity.badRequest().contentType(org.springframework.http.MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
+    @ExceptionHandler(IncompleteLeaderboardException.class)
+    ResponseEntity<ProblemDetail> incomplete(Locale locale) {
+        var problem = ProblemDetail.forStatus(HttpStatus.SERVICE_UNAVAILABLE);
+        problem.setTitle(messages.getMessage("squares.api.leaderboard.unavailable.title", null, locale));
+        problem.setProperty("code", "leaderboard-unavailable");
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .contentType(org.springframework.http.MediaType.APPLICATION_PROBLEM_JSON).body(problem);
+    }
+
     @ExceptionHandler(InvalidLeaderboardCursorException.class)
     ResponseEntity<ProblemDetail> invalidCursor(
             InvalidLeaderboardCursorException exception, Locale locale) {
@@ -29,6 +48,6 @@ class LeaderboardExceptionHandler {
         problem.setTitle(messages.getMessage(
                 ServerMessageKeys.LEADERBOARD_INVALID_CURSOR_TITLE, null, locale));
         problem.setProperty("code", "invalid-leaderboard-cursor");
-        return ResponseEntity.badRequest().body(problem);
+        return ResponseEntity.badRequest().contentType(org.springframework.http.MediaType.APPLICATION_PROBLEM_JSON).body(problem);
     }
 }

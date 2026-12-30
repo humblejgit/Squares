@@ -136,8 +136,15 @@ class CasualScoringIntegrationTest {
                 account(owner)));
     }
 
+    private void alias(Player owner) {
+        UUID id = account(owner);
+        jdbc.update("INSERT INTO account_removals(request_id,account_id) VALUES (gen_random_uuid(),?)", id);
+        jdbc.update("UPDATE account_removals SET phase='PROCESSING' WHERE account_id=?", id);
+        jdbc.update("INSERT INTO removal_aliases(player_id,account_id) VALUES (?,?)", owner.id, id);
+    }
+
     @Test
-    void characterizeDeletedProfileStillExposesOriginalPublicFields() throws Exception {
+    void incompleteDeletedProfileTemporarilyStopsPublication() throws Exception {
         players(true);
         Game game = new Game("LOCAL", 8, 4);
         game.request(a, game.body(a).put("coreVersion", "4.7.1")).andExpect(status().isCreated());
@@ -149,7 +156,12 @@ class CasualScoringIntegrationTest {
         Instant.parse(profile.get("createdAt").asText());
 
         markDeleted(a);
-        assertEquals(profile, publicEntry(a).get("player"));
+        mockMvc.perform(get("/api/v1/leaderboards/casual"))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.code").value("leaderboard-unavailable"));
+        alias(a);
+        assertNull(publicEntry(a));
+        assertEquals(WIN, readStats(a));
     }
 
     @Test
@@ -188,6 +200,7 @@ class CasualScoringIntegrationTest {
         standings(WIN, LOSS);
         var peerEntry = publicEntry(peer);
         markDeleted(owner);
+        alias(owner);
 
         read(game, owner).andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("account-deleted"));
         game.request(owner, original).andExpect(status().isForbidden())
@@ -227,6 +240,7 @@ class CasualScoringIntegrationTest {
         counts(game, 1, 0);
         standings(deletedRed ? WIN : null, deletedRed ? null : LOSS);
         markDeleted(owner);
+        alias(owner);
         error(read(game, peer), 404);
         assertEquals(deletedRed ? WIN : LOSS, readStats(owner));
         assertNull(readStats(peer));

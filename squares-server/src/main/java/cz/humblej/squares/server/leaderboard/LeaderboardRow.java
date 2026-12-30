@@ -7,6 +7,8 @@ import cz.humblej.squares.server.identity.PublicPlayerResponse;
 
 record LeaderboardRow(
         long rank,
+        long rankFrom,
+        long rankTo,
         UUID playerId,
         String handle,
         String displayName,
@@ -17,9 +19,15 @@ record LeaderboardRow(
         long draws,
         long losses,
         long totalScore) {
-    LeaderboardEntryResponse response() {
+    LeaderboardRow {
+        if (rankFrom < 1 || rankFrom > rank || rank > rankTo) {
+            throw new IllegalStateException("Invalid leaderboard range");
+        }
+    }
+
+    LeaderboardEntryResponse response(boolean ranges) {
         return new LeaderboardEntryResponse(
-                rank,
+                rank, ranges ? rankFrom : null, ranges ? rankTo : null,
                 new PublicPlayerResponse(
                         playerId, handle, displayName, revision, createdAt),
                 StatisticsResponse.of(games, wins, draws, losses, totalScore),

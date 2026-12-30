@@ -17,6 +17,7 @@ import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.annotation.Transactional;
@@ -32,7 +33,10 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.head;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 // Exact positions require a board independent of every other test's submissions.
@@ -63,6 +67,171 @@ class LeaderboardTiesIntegrationTest {
 
     @Autowired private ObjectMapper mapper;
     private MockMvc mvc;
+
+    private static final String RANGES = "application/vnd.squares.leaderboard-ranges+json";
+    private static final String JSON = "application/json";
+    private static final String OWN = "/api/v1/me/leaderboards/casual";
+
+    private JsonNode negotiated(MockHttpServletRequestBuilder request,
+                                String accept, String expected) throws Exception {
+        if (accept != null) request.header("Accept", accept);
+        var response = mvc.perform(request).andExpect(status().isOk()).andReturn().getResponse();
+        assertTrue(MediaType.parseMediaType(response.getContentType()).equalsTypeAndSubtype(MediaType.parseMediaType(expected)));
+        assertTrue(response.getHeaders("Vary").stream().anyMatch(value -> value.contains("Accept")));
+        return mapper.readTree(response.getContentAsByteArray());
+    }
+
+    private List<JsonNode> walk(String type, int limit, int size) throws Exception {
+        List<JsonNode> rows = new ArrayList<>();
+        var ids = new HashSet<String>();
+        String cursor = null;
+        do {
+            var request = get(BOARD).param("limit", String.valueOf(limit));
+            if (cursor != null) request.param("cursor", cursor);
+            var page = negotiated(request, type, type);
+            assertEquals("casual", page.get("board").asText());
+            assertEquals("TOTAL_SCORE", page.get("rankingMetric").asText());
+            java.time.Instant.parse(page.get("generatedAt").asText());
+            assertEquals(Math.min(size - rows.size(), limit), page.get("entries").size());
+            for (var entry : page.get("entries")) {
+                assertTrue(ids.add(entry.get("player").get("playerId").asText()));
+                rows.add(entry);
+                assertEquals(rows.size(), entry.get("rank").asLong());
+                for (String key : List.of("rankFrom", "rankTo")) assertEquals(type.equals(RANGES), entry.has(key));
+            }
+            cursor = page.path("nextCursor").asText(null);
+            if (rows.size() == size) assertNull(cursor);
+            else assertEquals((type.equals(JSON) ? "v1:" : "ranges1:") + rows.size(),
+                    new String(java.util.Base64.getUrlDecoder().decode(cursor), java.nio.charset.StandardCharsets.US_ASCII));
+        } while (cursor != null);
+        assertEquals(size, rows.size());
+        return rows;
+    }
+
+    private List<JsonNode> bothFormats(int size) throws Exception {
+        var ranges = walk(RANGES, 50, size);
+        var plain = walk(JSON, 50, size);
+        var expected = standings("ORDER BY row_no");
+        assertEquals(size, expected.size());
+        for (int i = 0; i < size; i++) {
+            var row = ranges.get(i);
+            var position = expected.get(i);
+            assertEquals(position.from, row.get("rankFrom").asLong());
+            assertEquals(position.to, row.get("rankTo").asLong());
+            assertEquals(position.id.toString(), row.get("player").get("playerId").asText());
+            assertEquals(position.handle, row.get("player").get("handle").asText());
+            var copy = (ObjectNode) row.deepCopy();
+            copy.remove("rankFrom");
+            copy.remove("rankTo");
+            assertEquals(plain.get(i), copy);
+        }
+        for (int limit : List.of(1, 2)) {
+            assertEquals(ranges, walk(RANGES, limit, size));
+            assertEquals(plain, walk(JSON, limit, size));
+        }
+        return ranges;
+    }
+
+    @Test
+    void emptySingleAndNegotiation() throws Exception {
+        assertTrue(bothFormats(0).isEmpty());
+        mvc.perform(get(OWN).with(identity("solo")).accept(RANGES)).andExpect(status().isNotFound());
+        games("solo", 8);
+        var only = bothFormats(1).getFirst();
+        assertEquals(1, only.get("rankFrom").asInt());
+        assertEquals(1, only.get("rankTo").asInt());
+        for (String path : List.of(BOARD, OWN)) {
+            for (String accept : new String[]{null, "*/*", JSON, RANGES + ";q=0, */*",
+                    RANGES + ";q=0.1, application/json;q=0.8", JSON + ", " + RANGES}) {
+                var body = negotiated(get(path).with(identity("solo")), accept, JSON);
+                assertFalse(body.toString().contains("rankFrom"));
+                assertFalse(body.toString().contains("rankTo"));
+            }
+            for (String accept : List.of(RANGES, JSON + ";q=0.2," + RANGES, JSON + ";q=0,*/*," + RANGES)) {
+                var body = negotiated(get(path).with(identity("solo")), accept, RANGES);
+                assertEquals(only, path.equals(OWN) ? body : body.get("entries").get(0));
+            }
+            for (String accept : List.of("text/plain", RANGES + ";q=0", JSON + ";q=0,*/*")) {
+                mvc.perform(get(path).with(identity("solo")).header("Accept", accept))
+                        .andExpect(status().isNotAcceptable());
+            }
+            var headerRequest = head(path).accept(RANGES);
+            if (path.equals(OWN)) headerRequest.with(identity("solo"));
+            mvc.perform(headerRequest).andExpect(status().isOk())
+                    .andExpect(content()
+                            .contentTypeCompatibleWith(RANGES));
+        }
+        mvc.perform(get(OWN).accept(RANGES)).andExpect(status().isUnauthorized());
+        mvc.perform(head(OWN).accept(RANGES))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/v1/meta").accept(JSON)).andExpect(status().isOk())
+                .andExpect(content()
+                        .contentTypeCompatibleWith(JSON));
+    }
+
+    @Test
+    void rangesAcrossRenameAndOldCursors() throws Exception {
+        seed();
+        var before = bothFormats(7);
+        for (String subject : List.of("dana", "ivan")) {
+            int index = BEFORE.indexOf(subject);
+            assertEquals(before.get(index), negotiated(get(OWN).with(identity(subject))
+                    .param("playerId", UUID.randomUUID().toString()), RANGES, RANGES));
+            assertEquals(walk(JSON, 50, 7).get(index), own(subject));
+        }
+        String v1 = page(1, null).get("nextCursor").asText();
+        String old = negotiated(get(BOARD).param("limit", "1"), RANGES, RANGES).get("nextCursor").asText();
+        for (String type : List.of(JSON, RANGES)) {
+            for (String cursor : List.of("!", "x".repeat(513), type.equals(JSON) ? old : v1)) {
+                mvc.perform(get(BOARD).accept(type).param("cursor", cursor)).andExpect(status().isBadRequest())
+                        .andExpect(content()
+                                .contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON));
+            }
+            for (String limit : List.of("0", "101", "abc")) {
+                mvc.perform(get(BOARD).accept(type).param("limit", limit)).andExpect(status().isBadRequest())
+                        .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                        .andExpect(jsonPath("$.code").value("validation-failed"));
+            }
+        }
+        profile("dana", "adam", 200);
+        var after = bothFormats(7);
+        assertEquals(AFTER, after.stream().map(e -> e.get("player").get("handle").asText()).toList());
+        for (var entry : before) {
+            var updated = after.stream().filter(e -> e.get("player").get("playerId")
+                    .equals(entry.get("player").get("playerId"))).findFirst().orElseThrow();
+            for (String key : List.of("rankFrom", "rankTo", "statistics")) assertEquals(entry.get(key), updated.get(key));
+        }
+        assertEquals(before.getFirst().get("player"), negotiated(get(BOARD).param("cursor", old)
+                .param("limit", "1"), RANGES, RANGES).get("entries").get(0).get("player"));
+    }
+
+    @Test
+    void restrictionsPrecedeIncompleteStandings() throws Exception {
+        games("solo", 8);
+        var original = bothFormats(1);
+        UUID account = db.queryForObject("SELECT account_id FROM player_identities", UUID.class);
+        db.update("INSERT INTO accounts VALUES (gen_random_uuid(),'DELETED',now(),now())");
+        assertEquals("APPLIED", db.queryForObject("""
+                SELECT outcome FROM installation_transition(?,(SELECT installation_id FROM installations),
+                    'REVOKE',0,gen_random_uuid(),'test','test')
+                """, String.class, account));
+        assertEquals(walk(JSON, 50, 1).getFirst(), own("solo"));
+        assertEquals(original.getFirst(), negotiated(get(OWN).with(identity("solo")), RANGES, RANGES));
+        assertEquals(original, bothFormats(1));
+        UUID block = UUID.randomUUID();
+        assertEquals("CREATED", db.queryForObject("SELECT block_account(?,?,'test','test')",
+                String.class, account, block));
+        assertEquals(original, bothFormats(1));
+        for (String type : List.of(JSON, RANGES)) {
+            mvc.perform(get(OWN).with(identity("solo")).accept(type)).andExpect(status().isForbidden())
+                    .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                    .andExpect(jsonPath("$.code").value("account-blocked"));
+        }
+        assertEquals("UNBLOCKED", db.queryForObject("SELECT unblock_account(?,?,'test','test')",
+                String.class, account, block));
+        assertEquals(original.getFirst(), negotiated(get(OWN).with(identity("solo")), RANGES, RANGES));
+    }
+
 
     @Autowired private org.springframework.jdbc.core.JdbcTemplate db;
 
@@ -126,7 +295,9 @@ class LeaderboardTiesIntegrationTest {
         var original = checkPositions(BEFORE);
         profile("dana", "adam", 200);
         assertEquals(original, checkPositions(AFTER));
+        db.update("UPDATE players SET revision=17 WHERE handle IN ('eva','ivan')");
         var legacy = stableBoard(AFTER);
+        var previous = bothFormats(7);
         for (String handle : List.of("eva", "ivan")) {
             UUID player = db.queryForObject("SELECT player_id FROM players WHERE handle=?", UUID.class, handle);
             UUID account = db.queryForObject("SELECT account_id FROM player_identities WHERE player_id=?", UUID.class, player);
@@ -134,6 +305,17 @@ class LeaderboardTiesIntegrationTest {
             db.update("UPDATE account_removals SET phase='PROCESSING' WHERE account_id=?", account);
             db.update("UPDATE accounts SET status='DELETED' WHERE account_id=?", account);
             assertTrue(standings("WHERE player_id=? OR handle=?", player, handle).isEmpty());
+            for (String type : List.of(JSON, RANGES)) {
+                mvc.perform(get(BOARD).accept(type)).andExpect(status().isServiceUnavailable())
+                        .andExpect(content()
+                                .contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON));
+                mvc.perform(get(OWN).with(identity("boris")).accept(type)).andExpect(status().isServiceUnavailable());
+                mvc.perform(head(BOARD).accept(type)).andExpect(status().isServiceUnavailable());
+                mvc.perform(head(OWN).with(identity(handle)).accept(type)).andExpect(status().isForbidden());
+                mvc.perform(get(OWN).with(identity(handle)).accept(type)).andExpect(status().isForbidden())
+                        .andExpect(jsonPath("$.code")
+                                .value("account-deleted"));
+            }
             db.update("INSERT INTO removal_aliases(player_id,account_id) VALUES (?,?)", player, account);
             assertTrue(standings("WHERE player_id=? OR handle=?", player, handle).isEmpty());
             assertTrue(db.queryForObject("""
@@ -149,7 +331,30 @@ class LeaderboardTiesIntegrationTest {
         assertNotEquals(names.getFirst(), names.getLast());
         assertEquals(original, checkPositions(List.of("adam", names.getFirst(), "boris", "filip",
                 names.getLast(), "hana", "jan")));
-        assertEquals(legacy, stableBoard(AFTER));
+        var visible = bothFormats(7);
+        var visibleV1 = walk(JSON, 2, 7);
+        for (int i = 0; i < 7; i++) {
+            var old = previous.get(i);
+            String handle = AFTER.get(i);
+            boolean removed = handle.equals("eva") || handle.equals("ivan");
+            String name = removed ? names.get(handle.equals("eva") ? 0 : 1) : handle;
+            var current = visible.stream().filter(e -> name.equals(e.get("player").get("handle").asText()))
+                    .findFirst().orElseThrow();
+            for (String key : List.of("statistics", "rankFrom", "rankTo")) assertEquals(old.get(key), current.get(key));
+            if (removed) {
+                for (String field : List.of("handle", "displayName", "playerId", "createdAt")) {
+                    String value = old.get("player").get(field).asText();
+                    assertFalse(visible.toString().contains("\"" + value + "\""));
+                    assertFalse(visibleV1.toString().contains("\"" + value + "\""));
+                }
+                assertEquals(17, old.get("player").get("revision").asLong());
+                assertEquals(name, current.get("player").get("displayName").asText());
+                assertEquals(1, current.get("player").get("revision").asLong());
+                assertEquals("2000-01-01T00:00:00Z", current.get("player").get("createdAt").asText());
+            } else {
+                assertEquals(legacy.get(i).get("player"), current.get("player"));
+            }
+        }
     }
 
     @BeforeEach

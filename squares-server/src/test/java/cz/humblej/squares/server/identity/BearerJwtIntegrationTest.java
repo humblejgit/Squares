@@ -659,6 +659,16 @@ class BearerJwtIntegrationTest {
             } else {
                 jdbc.update("UPDATE accounts SET status='DELETED' WHERE account_id=?", account);
             }
+            UUID publicPlayer = player;
+            if (populated && state.equals("DELETED")) {
+                mvc.perform(get("/api/v1/leaderboards/casual")).andExpect(status().isServiceUnavailable());
+                jdbc.update("INSERT INTO account_removals(request_id,account_id) VALUES (gen_random_uuid(),?)", account);
+                jdbc.update("UPDATE account_removals SET phase='PROCESSING' WHERE account_id=?", account);
+                publicPlayer = jdbc.queryForObject("""
+                        INSERT INTO removal_aliases(player_id,account_id) VALUES (?,?) RETURNING public_id
+                        """, UUID.class, player, account);
+                assertNotEquals(player, publicPlayer);
+            }
             UUID revoked = UUID.randomUUID();
             if (populated) {
                 jdbc.update("""
@@ -699,8 +709,10 @@ class BearerJwtIntegrationTest {
                 headOnWire(path, token, 200);
             }
             if (populated) {
-                assertTrue(authenticated(get("/api/v1/leaderboards/casual"), token).andReturn()
-                        .getResponse().getContentAsString().contains(player.toString()));
+                String body = authenticated(get("/api/v1/leaderboards/casual"), token).andReturn()
+                        .getResponse().getContentAsString();
+                assertTrue(body.contains(publicPlayer.toString()));
+                assertEquals(state.equals("BLOCKED"), body.contains(player.toString()));
             }
             assertEquals(before, snapshot());
             if (populated && state.equals("BLOCKED")) {
