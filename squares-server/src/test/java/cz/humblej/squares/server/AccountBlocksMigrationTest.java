@@ -495,6 +495,271 @@ class AccountBlocksMigrationTest {
 
     private record Owner(UUID account, UUID player, UUID device) {}
 
+    private List<String> v8Rows(JdbcTemplate db) {
+        return db.queryForList("""
+                SELECT 'accounts', to_jsonb(t)::text AS contents FROM accounts t
+                UNION ALL SELECT 'subjects', to_jsonb(t)::text FROM account_identities t
+                UNION ALL SELECT 'identities', to_jsonb(t)::text FROM player_identities t
+                UNION ALL SELECT 'profiles', to_jsonb(t)::text FROM players t
+                UNION ALL SELECT 'installations', to_jsonb(t)::text FROM installations t
+                UNION ALL SELECT 'events', to_jsonb(t)::text FROM installation_events t
+                UNION ALL SELECT 'blocks', to_jsonb(t)::text FROM account_blocks t
+                UNION ALL SELECT 'start', to_jsonb(t)::text FROM account_block_history_start t
+                UNION ALL SELECT 'games', to_jsonb(t)::text FROM games t
+                UNION ALL SELECT 'seats', to_jsonb(t)::text FROM game_players t
+                UNION ALL SELECT 'submissions', to_jsonb(t)::text FROM game_submissions t
+                UNION ALL SELECT 'receipts', to_jsonb(t)::text FROM unscored_game_submissions t
+                UNION ALL SELECT 'board', to_jsonb(t)::text FROM casual_leaderboard t
+                UNION ALL SELECT 'history', to_jsonb(t)::text FROM flyway_schema_history t WHERE version <> '9'
+                ORDER BY 1, 2
+                """).stream().map(Object::toString).toList();
+    }
+
+    private void populateV8(JdbcTemplate db) {
+        Owner active = owner(db, "active");
+        Owner blocked = owner(db, "blocked");
+        Owner deleted = owner(db, "deleted");
+        for (String status : List.of("ACTIVE", "BLOCKED", "DELETED")) {
+            UUID withoutPlayer = account(db, "ACTIVE");
+            for (UUID id : List.of(withoutPlayer, owner(db, null).account)) {
+                if (status.equals("BLOCKED")) {
+                    assertEquals("CREATED", db.queryForObject("SELECT block_account(?,?,'test','test')",
+                            String.class, id, UUID.randomUUID()));
+                } else if (status.equals("DELETED")) {
+                    db.update("UPDATE accounts SET status='DELETED' WHERE account_id=?", id);
+                }
+            }
+        }
+        db.update("INSERT INTO account_identities SELECT 'synthetic',account_id::text,account_id,now() FROM accounts");
+        db.update("INSERT INTO installations VALUES (?,?,'WINDOWS','4.7.1','4.7.1','cs',now(),now(),null)",
+                blocked.account, active.device);
+        ordinary(db, UUID.randomUUID(), active, deleted, "PEER_CONFIRMED");
+        ordinary(db, UUID.randomUUID(), deleted, null, "UNVERIFIED");
+        ordinary(db, UUID.randomUUID(), blocked, active, "CONFLICTED");
+        block(db, active.account, START, END, END);
+        receipt(db, UUID.randomUUID(), active);
+        assertEquals("APPLIED", transition(db, active, "REVOKE", 0, UUID.randomUUID()));
+        assertEquals("CREATED", db.queryForObject("SELECT block_account(?,?,'test','test')",
+                String.class, blocked.account, UUID.randomUUID()));
+        db.update("UPDATE accounts SET status='DELETED' WHERE account_id=?", deleted.account);
+        assertEquals(List.of("active:1:8", "deleted:2:12"), db.queryForList(
+                "SELECT handle||':'||games||':'||total_score FROM casual_leaderboard ORDER BY handle", String.class));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void v9FreshAndPopulatedUpgrade(boolean upgrade) {
+        var db = database(upgrade ? "nine_upgrade" : "nine_fresh");
+        assertEquals("18.4", db.queryForObject("SELECT current_setting('server_version')", String.class));
+        if (upgrade) {
+            assertEquals(8, flyway(db, "8").migrate().migrationsExecuted);
+            flyway(db, "8").validate();
+            populateV8(db);
+        }
+        var before = upgrade ? v8Rows(db) : List.of();
+        var latest = Flyway.configure().dataSource(db.getDataSource()).locations("classpath:db/migration").load();
+        assertEquals(upgrade ? 1 : 9, latest.migrate().migrationsExecuted);
+        latest.validate();
+        if (upgrade) assertEquals(before, v8Rows(db));
+        var after = v8Rows(db);
+        var history = db.queryForList("""
+                SELECT version||':'||checksum FROM flyway_schema_history
+                WHERE success AND version=installed_rank::text ORDER BY installed_rank
+                """, String.class);
+        assertEquals(9, history.size());
+        assertEquals(List.of("1:978026197", "2:-475367721", "3:-2099425115", "4:1251638628",
+                "5:1430792551", "6:1064014483", "7:-171586797", "8:304763215"), history.subList(0, 8));
+        assertEquals("9:" + latest.info().current().getChecksum(), history.getLast());
+        assertEquals("V9__prepare_account_removal.sql", latest.info().current().getScript());
+        assertEquals(0, latest.migrate().migrationsExecuted);
+        latest.validate();
+        assertEquals(after, v8Rows(db));
+        assertEquals(9, db.queryForObject("SELECT count(*) FROM flyway_schema_history", Integer.class));
+        assertEquals(0, db.queryForObject("""
+                SELECT (SELECT count(*) FROM account_removals) + (SELECT count(*) FROM removal_aliases)
+                     + (SELECT count(*) FROM reserved_handles)
+                """, Integer.class));
+        assertEquals(upgrade ? List.of("active") : List.of(),
+                db.queryForList("SELECT handle FROM casual_public_standings", String.class));
+        assertEquals(upgrade ? 3 : 0, db.queryForObject("""
+                SELECT count(*) FROM accounts LEFT JOIN account_removals USING(account_id)
+                WHERE status='DELETED' AND phase IS DISTINCT FROM 'COMPLETED'
+                """, Integer.class));
+        System.out.println("V9 upgrade=" + upgrade + " rows including history=" + after.size() + " " + history);
+    }
+
+    private static final String REQUEST = "INSERT INTO account_removals(request_id,account_id) VALUES (?,?)";
+    private static final String ALIAS = "INSERT INTO removal_aliases(player_id,account_id,public_id,public_handle) VALUES (?,?,?,?)";
+    private static final String RESERVED = "INSERT INTO reserved_handles VALUES (1,?)";
+    private static final String HANDLE = "anon-0123456789abcdef012";
+
+    private record Write(String sql, Object... args) {
+        String execute(Connection connection) throws SQLException {
+            try (var statement = connection.prepareStatement(sql)) {
+                for (int i = 0; i < args.length; i++) statement.setObject(i + 1, args[i]);
+                statement.setQueryTimeout(20);
+                return "rows=" + statement.executeUpdate();
+            } catch (SQLException e) {
+                return e.getSQLState();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"request", "target", "reservation", "aliasFirst", "profileFirst", "idFirst", "rollback"})
+    void v9ConcurrentWrites(String scenario) throws Exception {
+        var db = database("race_" + scenario.toLowerCase(java.util.Locale.ROOT));
+        flyway(db, "9").migrate();
+        Owner a = owner(db, "alpha");
+        Owner b = owner(db, "bravo");
+        UUID id = UUID.randomUUID();
+        Write first;
+        Write second;
+        boolean rollback = scenario.equals("rollback");
+        String check;
+        switch (scenario) {
+            case "request", "target" -> {
+                first = new Write(REQUEST, id, a.account);
+                second = scenario.equals("request") ? new Write(REQUEST, id, b.account)
+                        : new Write(REQUEST, UUID.randomUUID(), a.account);
+                check = "SELECT count(*) FROM account_removals";
+            }
+            case "reservation" -> {
+                first = second = new Write(RESERVED, new byte[32]);
+                check = "SELECT count(*) FROM reserved_handles";
+            }
+            default -> {
+                processing(db, a.account);
+                var alias = new Write(ALIAS, a.player, a.account, id, HANDLE);
+                var rename = new Write("UPDATE players SET handle=?,normalized_handle=? WHERE player_id=?",
+                        HANDLE, HANDLE, b.player);
+                if (scenario.equals("idFirst")) {
+                    first = new Write("INSERT INTO player_identities VALUES (?,?,now(),now())", id, account(db, "ACTIVE"));
+                    second = alias;
+                } else {
+                    first = scenario.equals("profileFirst") ? rename : alias;
+                    second = scenario.equals("profileFirst") ? alias : rename;
+                }
+                check = "SELECT count(*) FROM removal_aliases";
+            }
+        }
+        try (var executor = Executors.newSingleThreadExecutor();
+             var c1 = db.getDataSource().getConnection(); var c2 = db.getDataSource().getConnection()) {
+            int one = pid(c1);
+            int two = pid(c2);
+            assertNotEquals(one, two);
+            c1.setAutoCommit(false);
+            try {
+                assertEquals("rows=1", first.execute(c1));
+                var pending = executor.submit(() -> second.execute(c2));
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);
+                while (!db.queryForObject("SELECT ?=ANY(pg_blocking_pids(?))", Boolean.class, one, two)) {
+                    if (pending.isDone()) fail("No lock wait: " + pending.get());
+                    assertTrue(System.nanoTime() < deadline);
+                }
+                if (rollback) c1.rollback();
+                else c1.commit();
+                assertEquals(rollback ? "rows=1" : "23505", pending.get(25, TimeUnit.SECONDS));
+            } finally {
+                c1.rollback();
+            }
+        }
+        assertEquals(List.of("profileFirst", "idFirst", "rollback").contains(scenario) ? 0 : 1,
+                db.queryForObject(check, Integer.class));
+        assertEquals(rollback || scenario.equals("profileFirst") ? HANDLE : "bravo",
+                db.queryForObject("SELECT handle FROM players WHERE player_id=?", String.class, b.player));
+        if (scenario.equals("idFirst")) {
+            assertEquals(1, db.queryForObject("SELECT count(*) FROM player_identities WHERE player_id=?", Integer.class, id));
+        }
+        if (scenario.equals("request") || scenario.equals("target")) {
+            assertEquals(a.account, db.queryForObject("SELECT account_id FROM account_removals WHERE request_id=?",
+                    UUID.class, id));
+        }
+    }
+
+    private void processing(JdbcTemplate db, UUID account) {
+        db.update(REQUEST, UUID.randomUUID(), account);
+        db.update("UPDATE account_removals SET phase='PROCESSING' WHERE account_id=?", account);
+        db.update("UPDATE accounts SET status='DELETED' WHERE account_id=?", account);
+    }
+
+    @Test
+    void v9RequestIdentityRetryAndEvidence() {
+        var db = database("nine_request");
+        flyway(db, "9").migrate();
+        Owner a = owner(db, "alpha");
+        UUID other = account(db, "DELETED");
+        UUID request = UUID.randomUUID();
+        rejects("23503", () -> db.update(REQUEST, request, UUID.randomUUID()));
+        rejects("23514", () -> db.update("INSERT INTO account_removals(request_id,account_id,phase) VALUES (?,?,'BAD')",
+                request, a.account));
+        assertEquals(1, db.update(REQUEST, request, a.account));
+        assertEquals(0, db.update(REQUEST + " ON CONFLICT DO NOTHING", request, a.account));
+        assertEquals(a.account, db.queryForObject("SELECT account_id FROM account_removals WHERE request_id=?",
+                UUID.class, request));
+        rejects("23505", () -> db.update(REQUEST, request, other));
+        rejects("23505", () -> db.update(REQUEST, UUID.randomUUID(), a.account));
+        rejects("23514", () -> db.update("UPDATE account_removals SET account_id=?,phase='PROCESSING'", other));
+        rejects("23514", () -> db.update("UPDATE account_removals SET request_id=gen_random_uuid(),phase='PROCESSING'"));
+        String complete = "UPDATE account_removals SET phase='COMPLETED',completion_receipt=? WHERE account_id=?";
+        UUID proof = UUID.randomUUID();
+        rejects("23514", () -> db.update(complete, proof, a.account));
+        for (String phase : List.of("PROCESSING", "RETRYABLE", "PROCESSING")) {
+            assertEquals(1, db.update("UPDATE account_removals SET phase=?", phase));
+        }
+        rejects("23514", () -> db.update(complete, proof, a.account));
+        rejects("23514", () -> db.update(ALIAS, a.player, a.account, UUID.randomUUID(), HANDLE));
+        db.update("UPDATE accounts SET status='DELETED' WHERE account_id=?", a.account);
+        rejects("23514", () -> db.update(complete, proof, a.account));
+        db.update("INSERT INTO removal_aliases(player_id,account_id) VALUES (?,?)", a.player, a.account);
+        rejects("23514", () -> db.update("UPDATE account_removals SET phase='COMPLETED'"));
+        assertEquals(1, db.update(complete, proof, a.account));
+        rejects("23514", () -> db.update("UPDATE account_removals SET phase='PROCESSING',completion_receipt=null"));
+        rejects("23514", () -> db.update("DELETE FROM account_removals"));
+        processing(db, other);
+        rejects("23505", () -> db.update(complete, proof, other));
+        assertEquals(1, db.update(complete, UUID.randomUUID(), other));
+        assertEquals(1, db.queryForObject("SELECT count(*) FROM player_identities", Integer.class));
+    }
+
+    @Test
+    void v9AliasOwnershipAndReservationConstraints() {
+        var db = database("nine_constraints");
+        flyway(db, "9").migrate();
+        Owner a = owner(db, "alpha");
+        Owner b = owner(db, "bravo");
+        Owner empty = owner(db, null);
+        Owner live = owner(db, HANDLE);
+        for (Owner o : List.of(a, b, empty)) processing(db, o.account);
+        UUID id = UUID.randomUUID();
+        String name = "anon-1111111111111111111";
+        rejects("23503", () -> db.update(ALIAS, a.player, b.account, id, name));
+        rejects("23503", () -> db.update(ALIAS, empty.player, empty.account, id, name));
+        rejects("23514", () -> db.update(ALIAS, a.player, a.account, id, "bad"));
+        rejects("23502", () -> db.update(ALIAS, a.player, a.account, id, null));
+        rejects("23505", () -> db.update(ALIAS, a.player, a.account, live.player, name));
+        rejects("23505", () -> db.update(ALIAS, a.player, a.account, id, HANDLE));
+        db.update(ALIAS, a.player, a.account, id, name);
+        String next = "anon-2222222222222222222";
+        rejects("23505", () -> db.update(ALIAS, a.player, a.account, UUID.randomUUID(), next));
+        rejects("23505", () -> db.update(ALIAS, b.player, b.account, id, next));
+        rejects("23505", () -> db.update(ALIAS, b.player, b.account, UUID.randomUUID(), name));
+        UUID free = account(db, "ACTIVE");
+        rejects("23505", () -> db.update("INSERT INTO player_identities VALUES (?,?,now(),now())", id, free));
+        rejects("23505", () -> db.update("UPDATE players SET handle=?,normalized_handle=? WHERE player_id=?",
+                name, name, live.player));
+        rejects("23514", () -> db.update("DELETE FROM removal_aliases"));
+        rejects("23514", () -> db.update("UPDATE removal_aliases SET public_id=gen_random_uuid()"));
+        rejects("23514", () -> db.update(RESERVED, new byte[31]));
+        rejects("23514", () -> db.update("INSERT INTO reserved_handles VALUES (0,?)", new byte[32]));
+        db.update(RESERVED, new byte[32]);
+        rejects("23505", () -> db.update(RESERVED, new byte[32]));
+        rejects("23514", () -> db.update("DELETE FROM reserved_handles"));
+        rejects("23514", () -> db.update("UPDATE reserved_handles SET key_version=2"));
+        rejects("23514", () -> db.execute("TRUNCATE reserved_handles"));
+        assertEquals(1, db.queryForObject("SELECT count(*) FROM reserved_handles", Integer.class));
+    }
+
     private static final String TRANSITION = "SELECT * FROM installation_transition(?,?,?,?,?,?,?)";
 
     private String transition(JdbcTemplate db, Owner o, String action, long expected, UUID request) {

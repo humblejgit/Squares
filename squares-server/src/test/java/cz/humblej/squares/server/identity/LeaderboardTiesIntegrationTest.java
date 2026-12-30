@@ -64,6 +64,94 @@ class LeaderboardTiesIntegrationTest {
     @Autowired private ObjectMapper mapper;
     private MockMvc mvc;
 
+    @Autowired private org.springframework.jdbc.core.JdbcTemplate db;
+
+    private record Position(long row, long from, long to, UUID id, String handle, long score, long wins, long games) {}
+
+    private List<Position> standings(String suffix, Object... args) {
+        return db.query("SELECT * FROM casual_public_standings " + suffix, (rs, i) ->
+                new Position(rs.getLong("row_no"), rs.getLong("rank_from"), rs.getLong("rank_to"),
+                        rs.getObject("player_id", UUID.class), rs.getString("handle"),
+                        rs.getLong("total_score"), rs.getLong("wins"), rs.getLong("games")), args);
+    }
+
+    private Map<UUID, List<Long>> checkPositions(List<String> handles) {
+        var all = standings("ORDER BY row_no");
+        assertEquals(handles, all.stream().map(Position::handle).toList());
+        assertEquals(7, all.stream().map(Position::id).distinct().count());
+        for (int limit : List.of(1, 2)) {
+            var paged = new ArrayList<Position>();
+            for (int offset = 0; offset < 7; offset += limit) {
+                var page = standings("WHERE row_no > ? ORDER BY row_no LIMIT ?", offset, limit);
+                assertEquals(Math.min(limit, 7 - offset), page.size());
+                paged.addAll(page);
+            }
+            assertEquals(all, paged);
+            assertTrue(standings("WHERE row_no > 7").isEmpty());
+        }
+        long[] lower = {1,1,1,4,5,5,7};
+        long[] upper = {3,3,3,4,6,6,7};
+        long[] games = {3,3,3,2,4,4,3};
+        long[] wins = {2,2,2,2,1,1,3};
+        var result = new java.util.HashMap<UUID, List<Long>>();
+        for (int i = 0; i < 7; i++) {
+            var p = all.get(i);
+            assertEquals(new Position(i + 1, lower[i], upper[i], p.id, handles.get(i),
+                    i == 6 ? 23 : 24, wins[i], games[i]), p);
+            assertTrue(p.from <= p.row && p.row <= p.to);
+            assertEquals(List.of(p), standings("WHERE player_id=?", p.id));
+            UUID internal = db.queryForObject("""
+                    SELECT coalesce((SELECT player_id FROM removal_aliases WHERE public_id=?),?::uuid)
+                    """, UUID.class, p.id, p.id);
+            assertNull(result.put(internal, List.of(p.from, p.to, p.score, p.wins, p.games)));
+        }
+        return result;
+    }
+
+    @Test
+    void v9EmptyAndSingle() throws Exception {
+        assertTrue(standings("").isEmpty());
+        games("solo", 8);
+        var only = standings("").getFirst();
+        assertEquals(List.of(new Position(1, 1, 1, only.id, "solo", 8, 1, 1)), standings(""));
+        assertTrue(db.queryForObject("""
+                SELECT pg_typeof(row_no)='bigint'::regtype AND pg_typeof(rank_from)='bigint'::regtype
+                  AND pg_typeof(rank_to)='bigint'::regtype FROM casual_public_standings
+                """, Boolean.class));
+    }
+
+    @Test
+    void v9GlobalRangesSurviveRenameAndTwoAliases() throws Exception {
+        seed();
+        var original = checkPositions(BEFORE);
+        profile("dana", "adam", 200);
+        assertEquals(original, checkPositions(AFTER));
+        var legacy = stableBoard(AFTER);
+        for (String handle : List.of("eva", "ivan")) {
+            UUID player = db.queryForObject("SELECT player_id FROM players WHERE handle=?", UUID.class, handle);
+            UUID account = db.queryForObject("SELECT account_id FROM player_identities WHERE player_id=?", UUID.class, player);
+            db.update("INSERT INTO account_removals(request_id,account_id) VALUES (gen_random_uuid(),?)", account);
+            db.update("UPDATE account_removals SET phase='PROCESSING' WHERE account_id=?", account);
+            db.update("UPDATE accounts SET status='DELETED' WHERE account_id=?", account);
+            assertTrue(standings("WHERE player_id=? OR handle=?", player, handle).isEmpty());
+            db.update("INSERT INTO removal_aliases(player_id,account_id) VALUES (?,?)", player, account);
+            assertTrue(standings("WHERE player_id=? OR handle=?", player, handle).isEmpty());
+            assertTrue(db.queryForObject("""
+                    SELECT s.handle=a.public_handle AND s.display_name=a.public_handle AND s.revision=1
+                       AND s.created_at=timestamptz '2000-01-01 00:00Z' AND s.player_id<>a.player_id
+                    FROM casual_public_standings s JOIN removal_aliases a ON s.player_id=a.public_id
+                    WHERE a.player_id=?
+                    """, Boolean.class, player));
+        }
+        var names = db.queryForList("""
+                SELECT public_handle FROM removal_aliases JOIN players USING(player_id) ORDER BY handle
+                """, String.class);
+        assertNotEquals(names.getFirst(), names.getLast());
+        assertEquals(original, checkPositions(List.of("adam", names.getFirst(), "boris", "filip",
+                names.getLast(), "hana", "jan")));
+        assertEquals(legacy, stableBoard(AFTER));
+    }
+
     @BeforeEach
     void setup(@Autowired WebApplicationContext context) {
         mvc = MockMvcBuilders.webAppContextSetup(context).apply(springSecurity()).build();
