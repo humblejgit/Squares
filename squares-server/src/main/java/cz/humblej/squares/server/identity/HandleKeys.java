@@ -1,7 +1,11 @@
 package cz.humblej.squares.server.identity;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.Map;
@@ -9,41 +13,80 @@ import java.util.Map;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 
 @Component
 final class HandleKeys {
+    private static final Logger LOG = LoggerFactory.getLogger(HandleKeys.class);
     private final Map<Integer, SecretKeySpec> keys;
     private final Integer active;
     private final boolean valid;
 
     HandleKeys(Environment environment) {
-        var parsed = new HashMap<Integer, SecretKeySpec>();
+        Map<Integer, SecretKeySpec> verified = Map.of();
         Integer writer = null;
         boolean ok = false;
+        String fault = "invalid configuration";
         try {
             String ring = environment.getProperty("squares.handles.keys");
             String version = environment.getProperty("squares.handles.active");
-            if (ring != null) {
-                for (String item : ring.strip().split(",", -1)) {
-                    String[] pair = item.split(":", 2);
-                    if (pair.length != 2) throw new IllegalArgumentException();
-                    int id = version(pair[0]);
-                    byte[] material = Base64.getDecoder().decode(pair[1]);
-                    if (material.length != 32 || parsed.put(id, new SecretKeySpec(material, "HmacSHA256")) != null) {
-                        throw new IllegalArgumentException();
-                    }
+            String source = environment.getProperty("squares.handles.reference-file");
+            if (ring == null && version == null && source == null) {
+                ok = true; // Legacy installation. DB coverage is still checked under lock.
+            } else {
+                if (ring == null) throw new IllegalArgumentException();
+                var material = decode(ring);
+                if (version != null) {
+                    writer = version(version.strip());
+                    if (!material.containsKey(writer)) throw new IllegalArgumentException();
                 }
+                fault = "missing or unreadable reference source";
+                if (source == null) throw new IllegalArgumentException();
+                Path path = Path.of(source);
+                if (!path.isAbsolute() || !Files.isRegularFile(path)) throw new IllegalArgumentException();
+                String contents = Files.readString(path, StandardCharsets.US_ASCII);
+                fault = "invalid reference set";
+                var references = decode(contents);
+                if (!material.keySet().equals(references.keySet())) throw new IllegalArgumentException();
+                var checked = new HashMap<Integer, SecretKeySpec>();
+                fault = "reference mismatch";
+                for (var entry : material.entrySet()) {
+                    int id = entry.getKey();
+                    var key = new SecretKeySpec(entry.getValue(), "HmacSHA256");
+                    Mac mac = Mac.getInstance("HmacSHA256");
+                    mac.init(key);
+                    mac.update("squares:handle-key-check:v1".getBytes(StandardCharsets.US_ASCII));
+                    mac.update((byte) 0);
+                    byte[] actual = mac.doFinal(Integer.toString(id).getBytes(StandardCharsets.US_ASCII));
+                    if (!MessageDigest.isEqual(actual, references.get(id))) throw new IllegalArgumentException();
+                    checked.put(id, key);
+                }
+                verified = Map.copyOf(checked);
+                ok = true;
             }
-            if (version != null) writer = version(version.strip());
-            ok = writer == null || parsed.containsKey(writer);
-        } catch (IllegalArgumentException | IllegalStateException ignored) {
-            // Parser errors may contain secret material. Do not retain or log them.
+        } catch (IOException | GeneralSecurityException | RuntimeException ignored) {
+            // Configuration, filesystem and provider exceptions may contain sensitive input.
+            LOG.error("Handle verification unavailable: {}", fault);
         }
-        keys = Map.copyOf(parsed);
-        active = writer;
+        keys = verified;
+        active = ok ? writer : null;
         valid = ok;
+    }
+
+    private static Map<Integer, byte[]> decode(String input) {
+        var result = new HashMap<Integer, byte[]>();
+        for (String item : input.strip().split(",", -1)) {
+            String[] pair = item.split(":", 2);
+            if (pair.length != 2) throw new IllegalArgumentException();
+            int id = version(pair[0]);
+            byte[] value = Base64.getDecoder().decode(pair[1]);
+            if (value.length != 32 || !Base64.getEncoder().encodeToString(value).equals(pair[1])
+                    || result.put(id, value) != null) throw new IllegalArgumentException();
+        }
+        return result;
     }
 
     private static int version(String text) {

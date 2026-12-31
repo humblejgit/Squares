@@ -66,6 +66,16 @@ class HandleRegistryIntegrationTest {
     @Container
     static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:18.4-alpine");
 
+    private static String referenceFile;
+
+    @org.junit.jupiter.api.io.TempDir
+    static java.nio.file.Path referenceDirectory;
+
+    @org.junit.jupiter.api.BeforeAll
+    static void references() throws Exception {
+        referenceFile = HandleTestReferences.file(referenceDirectory, HandleTestReferences.BOTH);
+    }
+
     @DynamicPropertySource
     static void properties(DynamicPropertyRegistry registry) {
         registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
@@ -76,6 +86,7 @@ class HandleRegistryIntegrationTest {
         registry.add("humblej.identity.oidc.jwk-set-uri", () -> ISSUER + "/jwks");
         registry.add("squares.handles.keys", () -> OLD + "," + CURRENT);
         registry.add("squares.handles.active", () -> "2");
+        registry.add("squares.handles.reference-file", () -> referenceFile);
     }
 
     @Autowired private JdbcTemplate db;
@@ -163,7 +174,7 @@ class HandleRegistryIntegrationTest {
 
     @Test
     @Order(3)
-    void configAndIndependentVector() {
+    void configAndIndependentVector(@org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
         var empty = new HandleKeys(new MockEnvironment());
         var legacy = new HandleRegistry(db, empty);
         tx.executeWithoutResult(s -> assertEquals("abc", legacy.assign("ABC", null)));
@@ -172,15 +183,18 @@ class HandleRegistryIntegrationTest {
             var keys = new HandleKeys(new MockEnvironment().withProperty("squares.handles.keys", bad));
             assertThrows(HandleKeys.Unavailable.class, () -> keys.requireCoverage(List.of()));
         }
-        var keys = new HandleKeys(new MockEnvironment().withProperty("squares.handles.keys", OLD));
+        String one = HandleTestReferences.file(directory, HandleTestReferences.ONE);
+        var keys = new HandleKeys(new MockEnvironment().withProperty("squares.handles.keys", OLD)
+                .withProperty("squares.handles.reference-file", one));
         assertThrows(HandleKeys.Unavailable.class, keys::active);
         assertThrows(HandleKeys.Unavailable.class, () -> keys.requireCoverage(List.of(1, 2)));
         // Independent Python hmac.digest vector, bytes 00..1f.
         assertArrayEquals(HexFormat.of().parseHex("36a96b86ae872bc160bde2f726467f430624d3b09e0bb039364bee261caa9d98"),
                 keys.tag(1, "mango"));
-        var wrong = new HandleKeys(new MockEnvironment().withProperty("squares.handles.keys", "1:" + material(1)));
-        wrong.requireCoverage(List.of(1));
-        assertFalse(java.util.Arrays.equals(keys.tag(1, "mango"), wrong.tag(1, "mango")));
+        var wrong = new HandleKeys(new MockEnvironment().withProperty("squares.handles.keys", "1:" + material(1))
+                .withProperty("squares.handles.reference-file", one));
+        assertThrows(HandleKeys.Unavailable.class, () -> wrong.requireCoverage(List.of(1)));
+        assertThrows(HandleKeys.Unavailable.class, () -> wrong.tag(1, "mango"));
     }
 
     @Test
@@ -227,6 +241,7 @@ class HandleRegistryIntegrationTest {
         UUID owner = account("fruit");
         UUID player = db.queryForObject("SELECT player_id FROM player_identities WHERE account_id=?", UUID.class, owner);
         var oldRegistry = new HandleRegistry(db, new HandleKeys(new MockEnvironment()
+                .withProperty("squares.handles.reference-file", referenceFile)
                 .withProperty("squares.handles.keys", OLD + "," + CURRENT).withProperty("squares.handles.active", "1")));
         tx.executeWithoutResult(s -> {
             assertTrue(oldRegistry.reserveLast(owner, player));

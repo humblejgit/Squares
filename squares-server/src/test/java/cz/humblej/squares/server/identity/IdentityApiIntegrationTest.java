@@ -328,6 +328,19 @@ class IdentityApiIntegrationTest {
     }
 
     @Test
+    void unconfiguredServerAllowsProfilesButCannotReserve(@Autowired HandleRegistry registry) throws Exception {
+        String subject = unique("legacy");
+        putProfile(subject, "legacy-available", "Legacy");
+        mockMvc.perform(put("/api/v1/me/profile").with(identity(subject))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"handle\":\"legacy-new\",\"displayName\":\"Legacy\"}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.revision").value(2));
+        org.junit.jupiter.api.Assertions.assertThrows(HandleKeys.Unavailable.class,
+                () -> registry.reserve("legacy-unused"));
+        assertEquals(0, count("SELECT count(*) FROM reserved_handles"));
+    }
+
+    @Test
     void createsAndIdempotentlyReplacesOwnProfile() throws Exception {
         String subject = unique("profile");
         String handle = unique("player").substring(0, 20);
