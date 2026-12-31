@@ -324,7 +324,7 @@ class CasualScoringIntegrationTest {
     }
 
     @Test
-    void characterizeOccupiedHandleCaseValidationBeforeAndAfterDeletion() throws Exception {
+    void occupiedHandleIsCaseInsensitiveBeforeAndAfterDeletion() throws Exception {
         Player owner = player(false);
         Player creator = player(false);
         Player editor = player(true);
@@ -338,8 +338,8 @@ class CasualScoringIntegrationTest {
                         .andExpect(jsonPath("$.code").value("handle-unavailable"));
                 assertEquals(before, profiles(owner, creator, editor));
                 for (String spelling : List.of("Mango", "MANGO")) {
-                    mangoProfile(actor, spelling).andExpect(status().isBadRequest())
-                            .andExpect(jsonPath("$.code").value("validation-failed"));
+                    mangoProfile(actor, spelling).andExpect(status().isConflict())
+                            .andExpect(jsonPath("$.code").value("handle-unavailable"));
                     assertEquals(before, profiles(owner, creator, editor));
                 }
             }

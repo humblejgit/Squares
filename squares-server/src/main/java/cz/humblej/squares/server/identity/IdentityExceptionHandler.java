@@ -19,6 +19,14 @@ class IdentityExceptionHandler {
         this.messages = messages;
     }
 
+    @ExceptionHandler(HandleKeys.Unavailable.class)
+    ResponseEntity<ProblemDetail> checkUnavailable(Locale locale) {
+        var problem = ProblemDetail.forStatus(HttpStatus.SERVICE_UNAVAILABLE);
+        problem.setTitle(messages.getMessage("squares.api.handle-check.title", null, locale));
+        problem.setProperty("code", "handle-check-unavailable");
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(problem);
+    }
+
     @ExceptionHandler(HandleUnavailableException.class)
     ResponseEntity<ProblemDetail> handleUnavailable(
             HandleUnavailableException exception, Locale locale) {

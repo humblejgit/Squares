@@ -17,12 +17,21 @@ class ProfileRepository {
         this.jdbc = jdbc;
     }
 
+    Optional<PlayerRecord> lockPlayer(UUID playerId) {
+        jdbc.queryForObject("SELECT player_id FROM player_identities WHERE player_id=? FOR UPDATE", UUID.class, playerId);
+        return findPlayer(playerId, true);
+    }
+
     Optional<PlayerRecord> findPlayer(UUID playerId) {
+        return findPlayer(playerId, false);
+    }
+
+    private Optional<PlayerRecord> findPlayer(UUID playerId, boolean lock) {
         List<PlayerRecord> players = jdbc.query("""
                 SELECT player_id, handle, display_name, revision, created_at
                 FROM players
                 WHERE player_id = ?
-                """, (result, row) -> new PlayerRecord(
+                """ + (lock ? " FOR UPDATE" : ""), (result, row) -> new PlayerRecord(
                         result.getObject("player_id", UUID.class),
                         result.getString("handle"),
                         result.getString("display_name"),

@@ -2,10 +2,8 @@ package cz.humblej.squares.server.identity;
 
 import java.time.Clock;
 import java.time.Instant;
-import java.util.Locale;
 import java.util.Objects;
 
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.stereotype.Service;
 
@@ -17,11 +15,13 @@ class ProfileService {
     private final ProfileRepository repository;
     private final IdentityService identityService;
     private final Clock clock;
+    private final HandleRegistry handles;
 
-    ProfileService(ProfileRepository repository, IdentityService identityService, Clock clock) {
+    ProfileService(ProfileRepository repository, IdentityService identityService, Clock clock, HandleRegistry handles) {
         this.repository = repository;
         this.identityService = identityService;
         this.clock = clock;
+        this.handles = handles;
     }
 
     PublicPlayerResponse getProfile(Jwt jwt) {
@@ -34,8 +34,8 @@ class ProfileService {
     }
 
     private ProfileMutation putProfile(ResolvedIdentity identity, PutProfileRequest request) {
-        String handle = request.handle().toLowerCase(Locale.ROOT);
-        PlayerRecord existing = repository.findPlayer(identity.playerId()).orElse(null);
+        PlayerRecord existing = repository.lockPlayer(identity.playerId()).orElse(null);
+        String handle = handles.assign(request.handle(), existing == null ? null : existing.handle());
 
         if (existing != null
                 && Objects.equals(existing.handle(), handle)
@@ -44,17 +44,9 @@ class ProfileService {
         }
 
         Instant now = Instant.now(clock);
-        try {
-            if (existing == null) {
-                PlayerRecord created = repository.insertPlayer(
-                        identity.playerId(), handle, handle, request.displayName(), now);
-                return new ProfileMutation(PublicPlayerResponse.from(created), true);
-            }
-            PlayerRecord updated = repository.updatePlayer(
-                    identity.playerId(), handle, handle, request.displayName(), now);
-            return new ProfileMutation(PublicPlayerResponse.from(updated), false);
-        } catch (DuplicateKeyException exception) {
-            throw new HandleUnavailableException();
-        }
+        PlayerRecord saved = existing == null
+                ? repository.insertPlayer(identity.playerId(), handle, handle, request.displayName(), now)
+                : repository.updatePlayer(identity.playerId(), handle, handle, request.displayName(), now);
+        return new ProfileMutation(PublicPlayerResponse.from(saved), existing == null);
     }
 }

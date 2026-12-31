@@ -64,9 +64,26 @@ Verejny hrac ma:
 - `displayName`: zobrazovane Unicode jmeno o delce 1 az 40 znaku,
 - `createdAt` a `revision`.
 
-Handle se normalizuje na mala pismena pomoci locale-independent pravidel a
-server rezervuje nevhodna nebo systemova jmena. `displayName` neni identita a
-nemusi byt unikatni.
+PUT /api/v1/me/profile přijímá v handle pouze 3 až 24 znaků ASCII.
+První znak musí být A–Z, a–z nebo 0–9, další smějí být také `_` a `-`.
+Server ověřuje celý původní řetězec bez ořezu a poté převádí písmena
+na malá nezávisle na locale. Mango a MANGO se uloží a vrátí jako mango.
+Založení vrací 201, změna i opakování 200. Pouhá změna velikosti písmen
+vlastního jména nezvyšuje revizi. Změna displayName ji zvýší.
+DisplayName se může opakovat. Handle není místní profil ani přihlašovací
+jméno poskytovatele identity. Desktopový dialog dnes vstup předem ořízne a převede na malá písmena.
+OnlineAccountService přijímá pouze takto zapsanou malou ASCII abecedu.
+Server může ověřovat pouze skutečně doručenou hodnotu.
+
+Neplatná syntaxe vrací 400 validation-failed. Obsazené jméno, přesná shoda
+s veřejným aliasem a trvalá rezervace mají shodnou odpověď 409
+handle-unavailable. Samotný prefix anon- je povolen. Běžné přejmenování
+staré jméno nerezervuje. Pokud kontrola rezervací není spolehlivě dostupná,
+nové přidělení i přejmenování vrátí 503 handle-check-unavailable bez
+informace o konkrétním jménu. Klient má požadavek zopakovat později.
+Čtení a úprava displayName při nezměněném handle zůstávají dostupné.
+Pravidla 401 a 403 se nemění. Neexistuje veřejné rozhraní pro rezervace.
+Odstraňování účtů zůstává vypnuté.
 
 ### 2.3 Vznik a prihlaseni uctu
 

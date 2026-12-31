@@ -123,7 +123,17 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
         '409':
-          $ref: '#/components/responses/Conflict'
+          description: Jméno není dostupné (handle-unavailable). Důvod se nerozlišuje.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Nelze ověřit dostupnost jména (handle-check-unavailable). Zkuste to později.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '422':
           $ref: '#/components/responses/UnprocessableContent'
         '429':
@@ -614,7 +624,10 @@ components:
       properties:
         handle:
           type: string
-          pattern: '^[a-z0-9][a-z0-9_-]{2,23}$'
+          description: ASCII bez mezer. Server vrací a ukládá malá písmena.
+          minLength: 3
+          maxLength: 24
+          pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{2,23}(?![\s\S])'
         displayName:
           type: string
           minLength: 1

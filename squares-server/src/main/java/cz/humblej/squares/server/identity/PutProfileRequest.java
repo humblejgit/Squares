@@ -6,7 +6,7 @@ import jakarta.validation.constraints.Size;
 
 public record PutProfileRequest(
         @NotNull
-        @Pattern(regexp = "^[a-z0-9][a-z0-9_-]{2,23}$")
+        @Pattern(regexp = HandleRegistry.INPUT)
         String handle,
         @NotNull
         @Size(min = 1, max = 40)
