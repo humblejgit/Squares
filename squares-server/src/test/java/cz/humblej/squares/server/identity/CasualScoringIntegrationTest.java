@@ -35,6 +35,9 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import cz.humblej.squares.server.submission.SubmissionClock;
+import cz.humblej.squares.server.submission.HistoryComparison;
+import cz.humblej.squares.server.submission.HistoryComparison.Evidence;
+import cz.humblej.squares.server.submission.HistoryComparison.Path;
 import cz.humblej.squares.server.submission.PutGameSubmissionRequest;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -946,6 +949,7 @@ class CasualScoringIntegrationTest {
             createProfile(a);
             b = player(true);
             response(old.request(a, old.body(a)), old, 200, true, "PENDING_PEER", "UNVERIFIED");
+            replayMatrix(old, a, old.body(a), freeze(old, a, Path.OWN), "PENDING_PEER", "UNVERIFIED");
             response(read(old, a), old, 200, true, "PENDING_PEER", "UNVERIFIED");
             assertEquals(baseline, ordinaryRows(old));
             firstA = response(game.request(a, game.body(a)), game, 201, false, "ACCEPTED", "UNVERIFIED");
@@ -959,6 +963,7 @@ class CasualScoringIntegrationTest {
         postgres("pg_restore","-U","squares","--role=squares","--no-owner","--single-transaction",
                 "--exit-on-error","-d","after_restore","/tmp/receipt.dump");
         try (var restored = startServer("after_restore")) {
+            replayMatrix(game, a, game.body(a), freeze(game, a, Path.RECEIPT), "ACCEPTED", "UNVERIFIED");
             for (Player p : List.of(a,b)) {
                 String state = p == a ? "ACCEPTED" : "PENDING_PEER";
                 JsonNode original = p == a ? firstA : firstB;
@@ -1315,6 +1320,227 @@ class CasualScoringIntegrationTest {
         game.assertSeat("BLUE", eligibleRed ? null : b.id, eligibleRed ? "GUEST" : "PROFILE", 4, "LOSS");
         response(read(game, eligibleRed ? a : b), game, 200, true, "PENDING_PEER", "UNVERIFIED");
         response(read(game, eligibleRed ? b : a), game, 200, false, "ACCEPTED", "UNVERIFIED");
+    }
+
+    private ObjectNode seeded(Game game, Player who) {
+        var body = game.body(who);
+        seat(body, 0).put("displayNameSnapshot", "ŽábaRudá");
+        seat(body, 1).put("displayNameSnapshot", "ČápModrý");
+        return body;
+    }
+
+    private ObjectNode seat(ObjectNode body, int index) {
+        return (ObjectNode) body.get("players").get(index);
+    }
+
+    private ObjectNode reverse(ObjectNode body) {
+        var reversed = body.deepCopy();
+        reversed.putArray("players").add(seat(body, 1)).add(seat(body, 0));
+        return reversed;
+    }
+
+    private PutGameSubmissionRequest dto(ObjectNode body) {
+        return mapper.treeToValue(body, PutGameSubmissionRequest.class);
+    }
+
+    private Evidence freeze(Game game, Player owner, Path path) {
+        String sql = switch (path) {
+            case OWN -> "SELECT payload_hash,payload::text FROM game_submissions WHERE game_id=? AND submitted_by_player_id=?";
+            case PEER -> "SELECT canonical_payload_hash,canonical_payload::text FROM games WHERE game_id=?";
+            case RECEIPT -> "SELECT semantic_payload_hash,NULL::text FROM unscored_game_submissions WHERE game_id=? AND submitted_by_player_id=?";
+        };
+        Evidence evidence = jdbc.queryForObject(sql, (rs, row) -> new HistoryComparison(mapper)
+                        .prepare(game.id, path, rs.getBytes(1), rs.getString(2)),
+                path == Path.PEER ? new Object[]{game.id} : new Object[]{game.id, owner.id});
+        assertTrue(evidence.exact().matches("[a-f0-9]{64}"));
+        if (path == Path.RECEIPT) assertNull(evidence.fallback());
+        else assertTrue(evidence.fallback().matches("[a-f0-9]{64}"));
+        String serialized = mapper.writeValueAsString(evidence);
+        for (String name : List.of("ŽábaRudá", "ČápModrý", "ŽÁBARUDÁ", "CapModry")) {
+            assertTrue(!serialized.contains(name));
+        }
+        return mapper.readValue(serialized, Evidence.class);
+    }
+
+    private void replayMatrix(Game game, Player who, ObjectNode body, Evidence frozen,
+                              String state, String verification) throws Exception {
+        var rows = allRows(game);
+        var renamed = body.deepCopy();
+        seat(renamed, 0).put("displayNameSnapshot", "Jiné");
+        var score = body.deepCopy();
+        for (JsonNode p : score.get("players")) {
+            ((ObjectNode) p).put("score", "RED".equals(p.get("seat").asText()) ? 9 : 3);
+        }
+        var formatted = body.deepCopy();
+        formatted.put("mode", formatted.remove("mode").asText());
+        var variants = List.of(body, body.deepCopy().put("coreVersion", "4.7.1+build"), formatted,
+                renamed, score, reverse(body));
+        for (int i = 0; i < variants.size(); i++) {
+            var next = variants.get(i);
+            boolean equal = new HistoryComparison(mapper).same(frozen, dto(next));
+            var call = mockMvc.perform(put(SUBMISSIONS, game.id).with(identity(who.subject))
+                    .header("X-Squares-Installation-Id", who.installation)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(i == 2 ? next.toPrettyString() : next.toString()));
+            if (i < 3) response(call, game, 200, frozen.path() != Path.RECEIPT, state, verification);
+            else call.andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("submission-payload-conflict"));
+            assertEquals(call.andReturn().getResponse().getStatus() == 200, equal, "variant " + i);
+            assertEquals(rows, allRows(game));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,false", "false,false", "true,true", "false,true"})
+    void historyLatePeer(boolean red, boolean mismatch) throws Exception {
+        players(true);
+        var first = red ? a : b;
+        var peer = red ? b : a;
+        var game = new Game("NETWORK", 8, 4);
+        var original = seeded(game, first);
+        response(game.request(first, original), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        var frozen = freeze(game, first, Path.PEER);
+        var model = new HistoryComparison(mapper);
+        var blind = model.ignoringNames(game.id, dto(original));
+        markDeleted(first);
+        alias(first);
+        error(read(game, first), 403);
+        error(game.request(first, original), 403);
+        error(read(game, peer), 404);
+        var late = seeded(game, peer).put("coreVersion", "4.7.1");
+        if (mismatch) seat(late, red ? 0 : 1).put("displayNameSnapshot", red ? "ŽÁBARUDÁ" : "CapModry");
+        late = reverse(late);
+        boolean equal = model.same(frozen, dto(late));
+        String state = mismatch ? "CONFLICTED" : "MATCHED";
+        String check = mismatch ? "CONFLICTED" : "PEER_CONFIRMED";
+        var actual = response(game.request(peer, late), game, 201, true, state, check);
+        assertEquals("MATCHED".equals(actual.get("submissionStatus").asText()), equal);
+        assertEquals(blind.fallback(), model.ignoringNames(game.id, dto(late)).fallback());
+        if (mismatch) assertTrue(!equal);
+        assertNetworkOwners(game, state);
+        replayMatrix(game, peer, late, freeze(game, peer, Path.OWN), state, check);
+        assertEquals(actual, response(read(game, peer), game, 200, true, state, check));
+        error(read(game, player(true)), 404);
+        assertEquals(mismatch ? null : WIN, readStats(a));
+        assertEquals(mismatch ? null : LOSS, readStats(b));
+    }
+
+    @Test
+    void historyPriorConflict() throws Exception {
+        players(true);
+        var other = new Game("NETWORK", 8, 4);
+        other.send(a, 201, "PENDING_PEER", "UNVERIFIED");
+        other.send(b, 201, "MATCHED", "PEER_CONFIRMED", a);
+        var baseline = allRows(other);
+        var game = new Game("NETWORK", 8, 4);
+        var one = seeded(game, a);
+        var two = seeded(game, b);
+        seat(two, 0).put("displayNameSnapshot", "ŽÁBARUDÁ");
+        response(game.request(a, one), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        response(game.request(b, two), game, 201, true, "CONFLICTED", "CONFLICTED");
+        assertNetworkOwners(game, "CONFLICTED");
+        var ownA = freeze(game, a, Path.OWN);
+        var ownB = freeze(game, b, Path.OWN);
+        replayMatrix(game, a, one, ownA, "CONFLICTED", "CONFLICTED");
+        markDeleted(a);
+        alias(a);
+        replayMatrix(game, b, two, ownB, "CONFLICTED", "CONFLICTED");
+        assertEquals(baseline, allRows(other));
+        assertEquals(WIN, readStats(a));
+        assertEquals(LOSS, readStats(b));
+    }
+
+    @Test
+    void historyPrivateReceipt() throws Exception {
+        players(true);
+        history(a);
+        var game = new Game("NETWORK", 8, 4);
+        var original = seeded(game, a);
+        var receipt = response(game.request(a, original), game, 201, false, "ACCEPTED", "UNVERIFIED");
+        counts(game, 0, 1);
+        error(read(game, b), 404);
+        var frozen = freeze(game, a, Path.RECEIPT);
+        var late = seeded(game, b);
+        response(game.request(b, late), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        replayMatrix(game, a, original, frozen, "ACCEPTED", "UNVERIFIED");
+        assertEquals(receipt, response(read(game, a), game, 200, false, "ACCEPTED", "UNVERIFIED"));
+        markDeleted(a);
+        alias(a);
+        error(game.request(a, original), 403);
+        error(read(game, a), 403);
+        replayMatrix(game, b, late, freeze(game, b, Path.OWN), "PENDING_PEER", "UNVERIFIED");
+        counts(game, 1, 1);
+        game.assertSeat("RED", null, "PROFILE", 8, "WIN");
+        assertNull(readStats(a));
+        assertEquals(LOSS, readStats(b));
+    }
+
+    @Test
+    void historyValidationBeforeEquality() throws Exception {
+        players(true);
+        var game = new Game("NETWORK", 8, 4);
+        var body = seeded(game, a);
+        response(game.request(a, body), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        var rows = allRows(game);
+        error(game.request(a, body.deepCopy().put("submittedBySeat", "BLUE")), 422);
+        error(game.request(b, body), 422);
+        var extra = seeded(game, b);
+        seat(extra, 0).put("playerId", a.id.toString());
+        error(game.request(b, extra), 422);
+        var sameSeat = body.deepCopy();
+        seat(sameSeat, 0).put("playerId", b.id.toString());
+        error(game.request(b, sameSeat), 422);
+        var moved = seeded(game, b);
+        seat(moved, 1).put("playerId", a.id.toString());
+        var frozen = freeze(game, a, Path.OWN);
+        error(game.request(a, moved), 409);
+        assertTrue(!new HistoryComparison(mapper).same(frozen, dto(moved)));
+        assertEquals(rows, allRows(game));
+    }
+
+    private void awaitQueue(int blocker, int size) throws Exception {
+        long end = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(15);
+        do {
+            if (jdbc.queryForObject("""
+                    SELECT count(*) FROM pg_locks w JOIN pg_locks h
+                    USING (locktype,database,classid,objid,objsubid)
+                    WHERE h.pid=? AND h.granted AND NOT w.granted AND h.locktype='advisory'
+                    """, Integer.class, blocker) == size) return;
+            Thread.sleep(25);
+        } while (System.nanoTime() < end);
+        throw new AssertionError("Expected queued game locks: " + size);
+    }
+
+    @Test
+    void historyOrderedTransactions() throws Exception {
+        players(true);
+        var game = new Game("NETWORK", 8, 4);
+        var first = seeded(game, a);
+        var second = seeded(game, b);
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+             var gate = jdbc.getDataSource().getConnection()) {
+            gate.setAutoCommit(false);
+            try (var stmt = gate.prepareStatement("SELECT pg_backend_pid(),pg_advisory_xact_lock(?)")) {
+                stmt.setLong(1, game.id.getMostSignificantBits() ^ game.id.getLeastSignificantBits());
+                try (var result = stmt.executeQuery()) {
+                    assertTrue(result.next());
+                    int pid = result.getInt(1);
+                    var one = pool.submit(() -> game.request(a, first));
+                    awaitQueue(pid, 1);
+                    var two = pool.submit(() -> game.request(b, second));
+                    awaitQueue(pid, 2);
+                    gate.commit();
+                    response(one.get(15, java.util.concurrent.TimeUnit.SECONDS), game, 201, true,
+                            "PENDING_PEER", "UNVERIFIED");
+                    response(two.get(15, java.util.concurrent.TimeUnit.SECONDS), game, 201, true,
+                            "MATCHED", "PEER_CONFIRMED");
+                }
+            } finally {
+                gate.rollback();
+            }
+        }
+        assertNetworkOwners(game, "MATCHED");
+        assertEquals(WIN, readStats(a));
+        assertEquals(LOSS, readStats(b));
     }
 
     private final class Game {
