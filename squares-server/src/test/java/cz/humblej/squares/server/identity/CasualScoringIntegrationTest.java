@@ -1,5 +1,9 @@
 package cz.humblej.squares.server.identity;
 
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import cz.humblej.squares.server.submission.ConversionLab;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.HashSet;
@@ -1651,6 +1655,541 @@ class CasualScoringIntegrationTest {
         formats.verify(game.id, a.id, Path.PEER, dto(late), true, true);
         response(game.request(b, late), game, 201, true, "MATCHED", "PEER_CONFIRMED");
         assertNetworkOwners(game, "MATCHED");
+    }
+
+    private ConversionLab lab() {
+        var lab = new ConversionLab(jdbc, mapper);
+        lab.install();
+        return lab;
+    }
+
+    private Game pending(Player owner) throws Exception {
+        var game = new Game("NETWORK", 8, 4);
+        response(game.request(owner, seeded(game, owner)), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        return game;
+    }
+
+    private int parts(Game game) {
+        return jdbc.queryForObject("SELECT count(*) FROM lab.parts WHERE game=?", Integer.class, game.id);
+    }
+
+    @Test
+    void conversionBatchAndSharedFailure() throws Exception {
+        players(true);
+        var lab = lab();
+        var x = pending(a);
+        var y = pending(a);
+        var z = pending(a);
+        var original = jdbc.queryForMap("SELECT canonical_payload::text AS body,canonical_payload_hash AS h FROM games WHERE game_id=?", y.id);
+        jdbc.update("UPDATE games SET canonical_payload='{}',canonical_payload_hash=sha256('old') WHERE game_id=?", y.id);
+        response(y.request(a, seeded(y, a)), y, 200, true, "PENDING_PEER", "UNVERIFIED");
+        markDeleted(a);
+        alias(a);
+        var before = allRows(y);
+        UUID op = UUID.randomUUID();
+        assertEquals("READY", lab.run(UUID.randomUUID(), x.id, 1));
+        assertEquals("PEER", lab.run(op, y.id, 1));
+        assertEquals("READY", lab.run(UUID.randomUUID(), z.id, 2));
+        var batch = List.of(x.id, y.id, z.id);
+        assertTrue(lab.checkpoint(batch).isEmpty());
+        assertEquals(0, parts(y));
+        assertEquals(before, allRows(y));
+        error(y.request(a, seeded(y, a)), 403);
+        var independent = lab.checkpoint(List.of(x.id, z.id));
+        assertEquals(2, independent.size());
+        jdbc.update("UPDATE games SET canonical_payload=?::jsonb,canonical_payload_hash=? WHERE game_id=?",
+                original.get("body"), original.get("h"), y.id);
+        assertEquals("READY", lab.run(op, y.id, 1));
+        assertEquals(independent, lab.checkpoint(List.of(x.id, z.id)));
+        assertEquals(3, lab.checkpoint(batch).size());
+        assertEquals(6, parts(x) + parts(y) + parts(z));
+        error(read(y, a), 403);
+        var partial = new ConversionLab(jdbc, mapper, java.util.Set.of(2), java.util.Set.of(1));
+        for (var game : List.of(x, y)) {
+            assertEquals("KEY", partial.run(UUID.randomUUID(), game.id, 1));
+            assertTrue(!partial.ready(game.id));
+        }
+        assertEquals("READY", partial.run(UUID.randomUUID(), z.id, 2));
+        assertTrue(partial.ready(z.id));
+        assertEquals(WIN.plus(WIN).plus(WIN), readStats(a));
+        assertNull(readStats(b));
+    }
+
+    @Test
+    void conversionSourceProofAndReplay() throws Exception {
+        players(true);
+        var game = pending(a);
+        var lab = lab();
+        UUID op = UUID.randomUUID();
+        lab.run(op, game.id, 1); // caller loses the response
+        var restart = new ConversionLab(jdbc, mapper);
+        var checkpoint = restart.checkpoint(List.of(game.id));
+        assertEquals(1, checkpoint.size());
+        assertEquals("REPLAY", restart.run(op, game.id, 1));
+        assertEquals(checkpoint, restart.checkpoint(List.of(game.id)));
+        assertEquals("WRONG_TARGET", restart.run(op, UUID.randomUUID(), 1));
+        jdbc.update("UPDATE game_submissions SET payload_hash=sha256('wrong') WHERE game_id=?", game.id);
+        assertTrue(!restart.ready(game.id));
+        assertEquals("STALE", restart.run(op, game.id, 1));
+        assertEquals("HASH", restart.run(UUID.randomUUID(), game.id, 1));
+        var body = seeded(game, a);
+        String pretty = mapper.valueToTree(dto(body)).toPrettyString();
+        jdbc.update("UPDATE game_submissions SET payload_hash=sha256(convert_to(?,'UTF8')) WHERE game_id=?", pretty, game.id);
+        response(game.request(a, body), game, 200, true, "PENDING_PEER", "UNVERIFIED");
+        assertEquals("READY", restart.run(UUID.randomUUID(), game.id, 1));
+        assertEquals(2, parts(game));
+        jdbc.update("UPDATE lab.parts SET packet='{}' WHERE game=? AND slot LIKE 'PEER:%'", game.id);
+        assertEquals("INTEGRITY", restart.run(UUID.randomUUID(), game.id, 1));
+        assertTrue(!restart.ready(game.id));
+        assertEquals(WIN, readStats(a));
+        assertNull(readStats(b));
+    }
+
+    @Test
+    void conversionReceipt() throws Exception {
+        players(true);
+        history(a);
+        var lab = lab();
+        var game = new Game("NETWORK", 8, 4);
+        var original = seeded(game, a);
+        response(game.request(a, original), game, 201, false, "ACCEPTED", "UNVERIFIED");
+        assertEquals("RECEIPT", lab.run(UUID.randomUUID(), game.id, 1));
+        lab.witness(game.id, a.id, dto(original));
+        assertEquals("READY", lab.run(UUID.randomUUID(), game.id, 1));
+        assertEquals(1, parts(game));
+        counts(game, 0, 1);
+        response(game.request(a, original), game, 200, false, "ACCEPTED", "UNVERIFIED");
+        response(game.request(b, seeded(game, b)), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        assertTrue(!lab.ready(game.id));
+        assertEquals("READY", lab.run(UUID.randomUUID(), game.id, 1));
+        counts(game, 1, 1);
+        assertEquals(3, parts(game));
+        game.assertSeat("RED", null, "PROFILE", 8, "WIN");
+        assertNull(readStats(a));
+        assertEquals(LOSS, readStats(b));
+    }
+
+    private int pid() {
+        return jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class);
+    }
+
+    private int waiter(int holder) throws Exception {
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        do {
+            var ids = jdbc.queryForList("""
+                    SELECT pid FROM pg_locks WHERE locktype='advisory' AND NOT granted
+                    AND ?=ANY(pg_blocking_pids(pid)) AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                    """, Integer.class, holder);
+            if (ids.size() == 1) {
+                assertTrue(ids.getFirst() != holder);
+                System.out.println("LAB holder=" + holder + " waiter=" + ids.getFirst());
+                return ids.getFirst();
+            }
+            Thread.sleep(20);
+        } while (System.nanoTime() < end);
+        throw new AssertionError("No waiting backend for " + holder);
+    }
+
+    private static final class Pause {
+        final CompletableFuture<Integer> locked = new CompletableFuture<>();
+        final CompletableFuture<Boolean> release = new CompletableFuture<>();
+
+        void hold(int pid) {
+            locked.complete(pid);
+            try {
+                release.get(20, TimeUnit.SECONDS);
+            } catch (Exception failure) {
+                throw new IllegalStateException(failure);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"PART", "VERIFIED", "DISCONNECT"})
+    void conversionInterrupted(String phase) throws Exception {
+        players(true);
+        var lab = lab();
+        var game = pending(a);
+        var before = allRows(game);
+        var pause = new Pause();
+        UUID op = UUID.randomUUID();
+        try (var pool = Executors.newSingleThreadExecutor()) {
+            var future = pool.submit(() -> lab.run(op, game.id, 1, stage -> {
+                if (stage.equals(phase.equals("DISCONNECT") ? "PART" : phase)) {
+                    pause.hold(pid());
+                    if (!phase.equals("DISCONNECT")) throw new IllegalStateException("fault");
+                }
+            }));
+            try {
+                int backend = pause.locked.get(15, TimeUnit.SECONDS);
+                assertTrue(backend != pid());
+                assertEquals(0, parts(game));
+                assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM lab.ops WHERE op=?", Integer.class, op));
+                if (phase.equals("DISCONNECT")) {
+                    assertTrue(jdbc.queryForObject("SELECT pg_terminate_backend(?,5000)", Boolean.class, backend));
+                }
+            } finally {
+                pause.release.complete(true);
+            }
+            var failure = org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.ExecutionException.class,
+                    () -> future.get(15, TimeUnit.SECONDS));
+            if (!phase.equals("DISCONNECT")) assertEquals("fault", failure.getCause().getMessage());
+        }
+        var fresh = new ConversionLab(jdbc, mapper);
+        assertEquals(0, parts(game));
+        assertTrue(!fresh.ready(game.id));
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM lab.ops WHERE op=?", Integer.class, op));
+        assertEquals("READY", fresh.run(op, game.id, 1));
+        assertEquals(2, parts(game));
+        assertEquals(before, allRows(game));
+    }
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void conversionWorkers(boolean rollback) throws Exception {
+        players(true);
+        var lab = lab();
+        var game = pending(a);
+        var other = pending(b);
+        var pause = new Pause();
+        UUID first = UUID.randomUUID();
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var one = pool.submit(() -> lab.run(first, game.id, 1, phase -> {
+                if (phase.equals("VERIFIED")) {
+                    pause.hold(pid());
+                    if (rollback) throw new IllegalStateException("rollback");
+                }
+            }));
+            try {
+                int holder = pause.locked.get(15, TimeUnit.SECONDS);
+                var two = pool.submit(() -> lab.run(UUID.randomUUID(), game.id, 1));
+                waiter(holder);
+                assertEquals("READY", lab.run(UUID.randomUUID(), other.id, 1));
+                assertEquals(0, parts(game));
+                pause.release.complete(true);
+                if (rollback) {
+                    var error = org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.ExecutionException.class,
+                            () -> one.get(15, TimeUnit.SECONDS));
+                    assertEquals("rollback", error.getCause().getMessage());
+                } else assertEquals("READY", one.get(15, TimeUnit.SECONDS));
+                assertEquals("READY", two.get(15, TimeUnit.SECONDS));
+            } finally {
+                pause.release.complete(true);
+            }
+        }
+        assertEquals(2, parts(game));
+        assertTrue(lab.ready(game.id));
+        assertEquals(rollback ? 1 : 2, jdbc.queryForObject("SELECT count(*) FROM lab.ops WHERE game=?", Integer.class, game.id));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void conversionPutFirst(boolean rollback) throws Exception {
+        players(true);
+        var lab = lab();
+        var game = pending(a);
+        var pause = new Pause();
+        var tx = new org.springframework.transaction.support.TransactionTemplate(
+                applicationContext.getBean(org.springframework.transaction.PlatformTransactionManager.class));
+        tx.setTimeout(30);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var put = pool.submit(() -> tx.execute(status -> {
+                try {
+                    response(game.request(b, seeded(game, b)), game, 201, true, "MATCHED", "PEER_CONFIRMED");
+                    counts(game, 2, 0);
+                    pause.hold(pid());
+                    if (rollback) status.setRollbackOnly();
+                    return true;
+                } catch (Exception failure) {
+                    throw new IllegalStateException(failure);
+                }
+            }));
+            try {
+                int owner = pause.locked.get(15, TimeUnit.SECONDS);
+                var convert = pool.submit(() -> lab.run(UUID.randomUUID(), game.id, 1));
+                waiter(owner);
+                counts(game, 1, 0);
+                pause.release.complete(true);
+                assertTrue(put.get(15, TimeUnit.SECONDS));
+                assertEquals("READY", convert.get(15, TimeUnit.SECONDS));
+            } finally {
+                pause.release.complete(true);
+            }
+        }
+        counts(game, rollback ? 1 : 2, 0);
+        assertEquals(rollback ? 2 : 3, parts(game));
+        assertTrue(lab.ready(game.id));
+        assertEquals(WIN, readStats(a));
+        assertEquals(rollback ? null : LOSS, readStats(b));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "false,true", "true,false", "false,false"})
+    void conversionFirst(boolean red, boolean conflict) throws Exception {
+        players(true);
+        Player owner = red ? a : b;
+        Player peer = red ? b : a;
+        var control = pending(owner);
+        var reply = seeded(control, peer);
+        if (conflict) seat(reply, red ? 0 : 1).put("displayNameSnapshot", "Changed");
+        String state = conflict ? "CONFLICTED" : "MATCHED";
+        String check = conflict ? "CONFLICTED" : "PEER_CONFIRMED";
+        response(control.request(peer, reply), control, 201, true, state, check);
+        response(control.request(peer, reply), control, 200, true, state, check);
+        error(control.request(peer, reverse(reply)), 409);
+        assertNetworkOwners(control, state);
+        var scoresA = readStats(a);
+        var scoresB = readStats(b);
+        var untouched = allRows(control);
+        var game = pending(owner);
+        var lab = lab();
+        var pause = new Pause();
+        UUID op = UUID.randomUUID();
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var first = pool.submit(() -> lab.run(op, game.id, 1, phase -> {
+                if (phase.equals("VERIFIED")) pause.hold(pid());
+            }));
+            try {
+                int holder = pause.locked.get(15, TimeUnit.SECONDS);
+                var late = pool.submit(() -> game.request(peer, reply));
+                waiter(holder);
+                counts(game, 1, 0);
+                pause.release.complete(true);
+                assertEquals("READY", first.get(15, TimeUnit.SECONDS));
+                response(late.get(15, TimeUnit.SECONDS), game, 201, true, state, check);
+            } finally {
+                pause.release.complete(true);
+            }
+        }
+        // Reproduces the gap: production PUT has no knowledge of the lab marker.
+        assertEquals(2, parts(game));
+        assertEquals(1, countMarker(game));
+        assertTrue(!lab.ready(game.id));
+        assertEquals("STALE", lab.run(op, game.id, 1));
+        assertEquals("READY", lab.run(UUID.randomUUID(), game.id, 1));
+        assertEquals(3, parts(game));
+        response(game.request(peer, reply), game, 200, true, state, check);
+        error(game.request(peer, reverse(reply)), 409);
+        assertTrue(lab.ready(game.id));
+        assertNetworkOwners(game, state);
+        assertEquals(untouched, allRows(control));
+        assertEquals(conflict ? null : scoresA.plus(scoresA), readStats(a));
+        assertEquals(conflict ? null : scoresB.plus(scoresB), readStats(b));
+        jdbc.update("""
+                UPDATE game_submissions SET received_at=(SELECT created_at FROM games WHERE game_id=?)
+                WHERE game_id=? AND submitted_by_player_id=?
+                """, game.id, game.id, peer.id);
+        assertEquals("FIRST", lab.run(UUID.randomUUID(), game.id, 1));
+        assertTrue(!lab.ready(game.id));
+    }
+
+    private int countMarker(Game game) {
+        return jdbc.queryForObject("SELECT count(*) FROM lab.ready WHERE game=?", Integer.class, game.id);
+    }
+
+    private void snapshot(String name) throws Exception {
+        postgres("pg_dump", "-U", "squares", "-Fc", "--no-acl", "-f", "/tmp/" + name + ".dump", "history_source");
+    }
+
+    private JdbcTemplate restoreLab(String name) throws Exception {
+        postgres("createdb", "-U", "squares", name);
+        postgres("psql", "-U", "squares", "-d", name, "-v", "ON_ERROR_STOP=1", "-c",
+                "ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC");
+        postgres("pg_restore", "-U", "squares", "--no-owner", "--single-transaction", "--exit-on-error",
+                "-d", name, "/tmp/" + name + ".dump");
+        return new JdbcTemplate(new org.springframework.jdbc.datasource.DriverManagerDataSource(
+                url(name), "squares", POSTGRES.getPassword()));
+    }
+
+    @Test
+    void conversionRestore() throws Exception {
+        JdbcTemplate external = jdbc;
+        external.execute("CREATE TABLE independent_checkpoint(game uuid PRIMARY KEY, digest text NOT NULL)");
+        postgres("createdb", "-U", "squares", "history_source");
+        UUID gameId;
+        ConversionLab.Inventory backup;
+        try (var source = startServer("history_source")) {
+            players(true);
+            var lab = lab();
+            var game = pending(a);
+            gameId = game.id;
+            assertEquals("READY", lab.run(UUID.randomUUID(), gameId, 1));
+            backup = lab.inventory();
+            snapshot("history_older");
+            response(game.request(b, seeded(game, b)), game, 201, true, "MATCHED", "PEER_CONFIRMED");
+            assertEquals("READY", lab.run(UUID.randomUUID(), gameId, 2));
+            assertEquals(3, parts(game));
+            var current = lab.checkpoint(List.of(gameId));
+            assertEquals(1, current.size());
+            external.update("INSERT INTO independent_checkpoint VALUES (?,?)", gameId, current.get(gameId));
+            snapshot("history_current");
+            assertEquals(java.util.Set.of(2), lab.inventory().keys());
+        }
+        UUID generation = UUID.randomUUID();
+        var plan = new ConversionLab.Scope(generation, java.util.Set.of(gameId));
+        var register = java.util.Map.of(gameId, external.queryForObject(
+                "SELECT digest FROM independent_checkpoint WHERE game=?", String.class, gameId));
+        JdbcTemplate older = restoreLab("history_older");
+        JdbcTemplate current = restoreLab("history_current");
+        var old = new ConversionLab(older, mapper);
+        var fresh = new ConversionLab(current, mapper);
+        assertEquals(backup, old.inventory());
+        assertTrue(old.ready(gameId));
+        assertTrue(backup.complete());
+        assertTrue(ConversionLab.canRetire(1, true, List.of(fresh.inventory())));
+        assertTrue(!ConversionLab.canRetire(1, true, List.of(fresh.inventory(), old.inventory())));
+        assertTrue(!register.equals(old.checkpoint(List.of(gameId))));
+        assertEquals(register, fresh.checkpoint(List.of(gameId)));
+        assertEquals(1, older.queryForObject("SELECT count(*) FROM game_submissions", Integer.class));
+        assertEquals(2, current.queryForObject("SELECT count(*) FROM game_submissions", Integer.class));
+        assertEquals("UNVERIFIED", older.queryForObject("SELECT verification_status FROM games", String.class));
+        assertEquals("PEER_CONFIRMED", current.queryForObject("SELECT verification_status FROM games", String.class));
+        var noKey = new ConversionLab(older, mapper, java.util.Set.of(2), java.util.Set.of(1));
+        var noReader = new ConversionLab(older, mapper, java.util.Set.of(1, 2), java.util.Set.of(2));
+        var oldPoint = old.checkpoint(List.of(gameId));
+        for (var broken : List.of(noKey, noReader)) {
+            assertTrue(!broken.ready(gameId));
+            assertTrue(!broken.approve(plan, UUID.randomUUID(), generation, "admin-1", oldPoint, false));
+        }
+        assertTrue(!old.approve(plan, UUID.randomUUID(), generation, "admin-1", register, false));
+        assertTrue(!fresh.approve(plan, UUID.randomUUID(), generation, "admin-1", null, false));
+        assertTrue(!fresh.approve(plan, UUID.randomUUID(), generation, "viewer", register, false));
+        UUID op = UUID.randomUUID();
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> fresh.approve(plan, op, generation, "admin-1", register, true));
+        assertEquals(0, current.queryForObject("SELECT count(*) FROM lab.audit WHERE result='APPROVED'", Integer.class));
+        assertTrue(fresh.approve(plan, op, generation, "admin-1", register, false));
+        assertTrue(new ConversionLab(current, mapper).approve(plan, op, generation, "admin-1", register, false));
+        assertTrue(!fresh.approve(plan, op, UUID.randomUUID(), "admin-1", register, false));
+        assertEquals(1, current.queryForObject("""
+                SELECT count(*) FROM lab.audit WHERE op=? AND actor='admin-1' AND generation=?
+                AND result='APPROVED' AND at_time IS NOT NULL
+                """, Integer.class, op, generation));
+        assertEquals(List.of("APPROVED", "DENIED", "INCOMPLETE"),
+                current.queryForList("SELECT result FROM lab.audit ORDER BY result", String.class));
+        current.update("UPDATE lab.parts SET packet='{}' WHERE game=?", gameId);
+        assertTrue(!fresh.approve(plan, op, generation, "admin-1", register, false));
+    }
+
+    @Test
+    void conversionRetention() {
+        var dependent = new ConversionLab.Inventory(true, java.util.Set.of(1), java.util.Set.of(1));
+        var free = new ConversionLab.Inventory(true, java.util.Set.of(2), java.util.Set.of(2));
+        var unknown = new ConversionLab.Inventory(false, java.util.Set.of(), java.util.Set.of());
+        for (boolean key : List.of(true, false)) {
+            // Ordered catalogs: live database, then recoverable backups.
+            assertTrue(!ConversionLab.canRetire(1, key, List.of(dependent, free)));
+            assertTrue(!ConversionLab.canRetire(1, key, List.of(free, dependent)));
+            assertTrue(ConversionLab.canRetire(1, key, List.of(free, free)));
+            assertTrue(!ConversionLab.canRetire(1, key, List.of(free, unknown)));
+            assertTrue(!ConversionLab.canRetire(1, key, List.of()));
+        }
+    }
+
+    @Test
+    void conversionScopeRegression() throws Exception {
+        postgres("createdb", "-U", "squares", "scope_lab");
+        try (var source = startServer("scope_lab")) {
+            players(true);
+            var lab = lab();
+            var games = List.of(pending(a).id, pending(a).id, pending(a).id);
+            UUID generation = UUID.randomUUID();
+            var plan = new ConversionLab.Scope(generation, java.util.Set.copyOf(games));
+            for (UUID id : games) assertEquals("READY", lab.run(UUID.randomUUID(), id, 1));
+            var complete = lab.checkpoint(games);
+            assertEquals(3, complete.size());
+            var subset = new java.util.HashMap<>(complete);
+            subset.remove(games.get(1));
+            assertEquals(2, subset.size());
+            // 3f approved this exact A+C delivery although B was required.
+            assertTrue(!lab.approve(plan, UUID.randomUUID(), generation, "admin-1", subset, false));
+            var extra = new java.util.HashMap<>(complete);
+            extra.put(UUID.randomUUID(), complete.get(games.getFirst()));
+            assertTrue(!lab.approve(plan, UUID.randomUUID(), generation, "admin-1", extra, false));
+            var wrong = new java.util.HashMap<>(complete);
+            wrong.put(games.get(1), complete.get(games.getFirst()));
+            assertTrue(!lab.approve(plan, UUID.randomUUID(), generation, "admin-1", wrong, false));
+            assertTrue(!lab.approve(null, UUID.randomUUID(), generation, "admin-1", complete, false));
+            assertTrue(!lab.approve(plan, UUID.randomUUID(), UUID.randomUUID(), "admin-1", complete, false));
+            assertTrue(!lab.approve(plan, UUID.randomUUID(), generation, "admin-1", null, false));
+            UUID op = UUID.randomUUID();
+            org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                    () -> lab.approve(plan, op, generation, "admin-1", complete, true));
+            assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM lab.audit WHERE result='APPROVED'", Integer.class));
+            assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM lab.approval_root", Integer.class));
+            assertTrue(lab.approve(plan, op, generation, "admin-1", complete, false));
+            assertTrue(lab.approve(plan, op, generation, "admin-1", complete, false));
+            assertTrue(!lab.approve(plan, op, generation, "admin-1", subset, false));
+            assertTrue(!lab.approve(plan, op, generation, "admin-1", wrong, false));
+            var next = new ConversionLab.Scope(UUID.randomUUID(), plan.games());
+            assertTrue(!lab.approve(next, op, generation, "admin-1", complete, false));
+            // Even a new internally consistent delivery cannot reuse an old approval.
+            assertEquals("READY", lab.run(UUID.randomUUID(), games.get(1), 2));
+            var changed = lab.checkpoint(games);
+            assertEquals(3, changed.size());
+            assertTrue(!complete.equals(changed));
+            assertTrue(!lab.approve(plan, op, generation, "admin-1", changed, false));
+            assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM lab.audit WHERE result='APPROVED'", Integer.class));
+        }
+    }
+
+    private void retirementBlocked(ConversionLab.Inventory catalog) {
+        assertTrue(!catalog.complete());
+        for (boolean key : List.of(true, false)) {
+            assertTrue(!ConversionLab.canRetire(1, key, List.of(catalog)));
+            assertTrue(!ConversionLab.canRetire(2, key, List.of(catalog)));
+        }
+    }
+
+    @Test
+    void conversionInventoryRegression() throws Exception {
+        postgres("createdb", "-U", "squares", "inventory_lab");
+        try (var source = startServer("inventory_lab")) {
+            players(true);
+            var lab = lab();
+            var empty = lab.inventory();
+            assertTrue(empty.complete());
+            var game = pending(a);
+            assertEquals("READY", lab.run(UUID.randomUUID(), game.id, 1));
+            assertTrue(lab.ready(game.id));
+            var good = lab.inventory();
+            assertEquals(new ConversionLab.Inventory(true, java.util.Set.of(1), java.util.Set.of(1)), good);
+            for (boolean key : List.of(true, false)) {
+                assertTrue(ConversionLab.canRetire(1, key, List.of(empty)));
+                assertTrue(!ConversionLab.canRetire(1, key, List.of(empty, good)));
+                assertTrue(!ConversionLab.canRetire(1, key, null));
+                assertTrue(!ConversionLab.canRetire(1, key, java.util.Arrays.asList(empty, null)));
+                assertTrue(!ConversionLab.canRetire(1, key, List.of(empty,
+                        new ConversionLab.Inventory(false, java.util.Set.of(), java.util.Set.of()))));
+            }
+            // Each committed synthetic fault starts from the same verified packet set.
+            jdbc.execute("CREATE TABLE saved_parts AS TABLE lab.parts");
+            jdbc.execute("CREATE TABLE saved_ready AS TABLE lab.ready");
+            for (String fault : List.of(
+                    "DELETE FROM lab.ready",
+                    "DELETE FROM lab.parts",
+                    "DELETE FROM lab.parts WHERE slot LIKE 'PEER:%'",
+                    "UPDATE lab.ready SET key_id=2",
+                    "UPDATE lab.ready SET reader=2",
+                    "UPDATE lab.parts SET packet='{'",
+                    "UPDATE lab.parts SET packet=jsonb_set(packet::jsonb,'{seal}','0')::text",
+                    "UPDATE lab.parts SET packet=jsonb_set(packet::jsonb,'{key}','2')::text",
+                    "UPDATE lab.parts SET packet=jsonb_set(packet::jsonb,'{serializer}','2')::text")) {
+                assertTrue(jdbc.update(fault) > 0);
+                if (fault.equals("DELETE FROM lab.ready")) {
+                    assertEquals(2, parts(game));
+                    assertEquals(0, countMarker(game));
+                }
+                retirementBlocked(lab.inventory());
+                jdbc.execute("""
+                        TRUNCATE lab.ready, lab.parts;
+                        INSERT INTO lab.ready SELECT * FROM saved_ready;
+                        INSERT INTO lab.parts SELECT * FROM saved_parts
+                        """);
+                assertEquals(good, lab.inventory());
+            }
+            jdbc.execute("ALTER TABLE lab.parts RENAME TO inaccessible_parts");
+            retirementBlocked(lab.inventory());
+        }
     }
 
     private final class Game {

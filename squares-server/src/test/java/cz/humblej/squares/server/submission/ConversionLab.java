@@ -1,0 +1,335 @@
+package cz.humblej.squares.server.submission;
+
+import java.util.*;
+import java.util.function.Consumer;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import tools.jackson.databind.ObjectMapper;
+import static cz.humblej.squares.server.submission.HistoryComparison.Path.*;
+
+/** Test-only lab. No mutations of game tables. */
+public final class ConversionLab {
+    private final JdbcTemplate db;
+    private final ObjectMapper mapper;
+    private final Set<Integer> keys;
+    private final Set<Integer> readers;
+    private final VersionedHistory codec;
+
+    public ConversionLab(JdbcTemplate db, ObjectMapper mapper) {
+        this(db, mapper, Set.of(1, 2), Set.of(1));
+    }
+
+    public ConversionLab(JdbcTemplate db, ObjectMapper mapper, Set<Integer> keys, Set<Integer> readers) {
+        this.db = db;
+        this.mapper = mapper;
+        this.keys = Set.copyOf(keys);
+        this.readers = Set.copyOf(readers);
+        var material = new HashMap<Integer, String>();
+        for (int k : keys) material.put(k, "synthetic-history-3e-key-" + k);
+        codec = new VersionedHistory(mapper, material);
+    }
+
+    public void install() {
+        db.execute("""
+                CREATE SCHEMA IF NOT EXISTS lab;
+                CREATE TABLE IF NOT EXISTS lab.ops(op uuid PRIMARY KEY, game uuid, key_id int, revision text, result text);
+                CREATE TABLE IF NOT EXISTS lab.parts(game uuid, slot text, packet text NOT NULL, PRIMARY KEY(game,slot));
+                CREATE TABLE IF NOT EXISTS lab.ready(game uuid PRIMARY KEY, revision text, key_id int, reader int);
+                CREATE TABLE IF NOT EXISTS lab.witness(game uuid, owner uuid, raw bytea, semantic bytea,
+                    seat text, network boolean, finish timestamptz, PRIMARY KEY(game,owner));
+                CREATE TABLE IF NOT EXISTS lab.audit(op uuid PRIMARY KEY, actor text, at_time timestamptz,
+                    generation uuid, result text);
+                CREATE TABLE IF NOT EXISTS lab.approval_root(op uuid PRIMARY KEY REFERENCES lab.audit(op), root text NOT NULL);
+                """);
+    }
+
+    public void witness(UUID game, UUID owner, PutGameSubmissionRequest original) {
+        require(original.players().stream().anyMatch(p -> p.seat() == original.submittedBySeat()
+                && owner.equals(p.playerId())), "WITNESS");
+        db.update("INSERT INTO lab.witness VALUES (?,?,?,?,?,?,?)", game, owner,
+                SubmissionFingerprint.hash(mapper.writeValueAsString(original)), SubmissionFingerprint.semantic(original),
+                original.submittedBySeat().name(), original.mode().name().equals("NETWORK"),
+                java.sql.Timestamp.from(original.finishedAt().truncatedTo(java.time.temporal.ChronoUnit.MICROS)));
+    }
+
+    public <T> T transaction(java.util.function.Supplier<T> action) {
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource()));
+        tx.setTimeout(30);
+        return tx.execute(status -> {
+            db.execute("SET LOCAL lock_timeout='15s'");
+            return action.get();
+        });
+    }
+
+    private void lock(UUID game) {
+        new GameSubmissionRepository(db).lockGame(game);
+    }
+
+    private String digest(UUID game, boolean checkpoint) {
+        var rows = new ArrayList<String>();
+        for (String table : List.of("games", "game_submissions", "game_players", "unscored_game_submissions",
+                "lab.witness", "lab.ready", "lab.parts", "lab.ops")) {
+            if (!checkpoint && table.startsWith("lab.") && !table.equals("lab.witness")) continue;
+            String id = table.startsWith("lab.") ? "game" : "game_id";
+            rows.add(table);
+            rows.addAll(db.queryForList("SELECT to_jsonb(t)::text FROM " + table + " t WHERE " + id + "=? ORDER BY 1",
+                    String.class, game));
+        }
+        return HexFormat.of().formatHex(SubmissionFingerprint.hash(mapper.writeValueAsString(rows)));
+    }
+
+    private static class Stop extends RuntimeException {
+        Stop(String reason) { super(reason); }
+    }
+
+    private static void require(boolean valid, String reason) {
+        if (!valid) throw new Stop(reason);
+    }
+
+    private boolean matches(String json, String known, byte[] hash) {
+        if (!Boolean.TRUE.equals(db.queryForObject("SELECT ?::jsonb=?::jsonb", Boolean.class, json, known))) return false;
+        // Two documented lab encodings only. JSONB text is not the original byte stream.
+        return Arrays.equals(hash, SubmissionFingerprint.hash(known))
+                || Arrays.equals(hash, SubmissionFingerprint.hash(mapper.readTree(known).toPrettyString()));
+    }
+
+    private void add(Map<String, String> parts, UUID game, UUID owner, HistoryComparison.Path kind,
+                     int key, byte[] hash, String json) {
+        String packet = codec.prepare(new VersionedHistory.Binding(game, owner, kind), key, hash, json);
+        require(packet != null && parts.put(kind + ":" + owner, packet) == null, "INVALID_" + kind);
+    }
+
+    private Map<String, String> source(UUID game, int key) {
+        require(keys.contains(key), "KEY");
+        require(readers.contains(1), "READER");
+        var parts = new TreeMap<String, String>();
+        var owners = new HashSet<UUID>();
+        var seats = new HashSet<String>();
+        var games = db.queryForList("SELECT * FROM games WHERE game_id=?", game);
+        var own = db.queryForList("SELECT * FROM game_submissions WHERE game_id=?", game);
+        var receipts = db.queryForList("SELECT * FROM unscored_game_submissions WHERE game_id=?", game);
+        for (var row : java.util.stream.Stream.concat(own.stream(), receipts.stream()).toList()) {
+            UUID owner = (UUID) row.get("submitted_by_player_id");
+            require(owners.add(owner) && db.queryForObject("""
+                    SELECT count(*) FROM player_identities p JOIN installations i USING(account_id)
+                    WHERE p.player_id=? AND p.account_id=? AND i.installation_id=?
+                    """, Integer.class, owner, row.get("submitted_by_account_id"), row.get("installation_id")) == 1, "OWNER");
+        }
+        for (var row : receipts) {
+            UUID owner = (UUID) row.get("submitted_by_player_id");
+            byte[] semantic = (byte[]) row.get("semantic_payload_hash");
+            require(db.queryForObject("""
+                    SELECT count(*) FROM lab.witness WHERE game=? AND owner=? AND raw=? AND semantic=?
+                    AND seat=? AND network=? AND finish=?
+                    """, Integer.class, game, owner, row.get("payload_hash"), semantic,
+                    row.get("submitted_by_seat"), row.get("network"), row.get("finished_at")) == 1, "RECEIPT");
+            add(parts, game, owner, RECEIPT, key, semantic, null);
+        }
+        require(!owners.isEmpty() && games.isEmpty() == own.isEmpty(), "MISSING");
+        if (games.isEmpty()) return parts;
+        var g = games.getFirst();
+        require(own.size() <= 2 && !Boolean.TRUE.equals(g.get("ranked")), "COUNT");
+        var first = own.stream().filter(r -> r.get("received_at").equals(g.get("created_at"))).toList();
+        require(first.size() == 1 && own.stream().noneMatch(r -> ((java.sql.Timestamp) r.get("received_at"))
+                .before((java.sql.Timestamp) g.get("created_at"))), "FIRST");
+        String canonical = g.get("canonical_payload").toString();
+        UUID author = (UUID) first.getFirst().get("submitted_by_player_id");
+        boolean agrees = true;
+        for (var row : own) {
+            UUID owner = (UUID) row.get("submitted_by_player_id");
+            String raw = row.get("payload").toString();
+            byte[] hash = (byte[]) row.get("payload_hash");
+            PutGameSubmissionRequest dto;
+            try {
+                dto = mapper.readValue(raw, PutGameSubmissionRequest.class);
+            } catch (RuntimeException bad) {
+                throw new Stop("BODY");
+            }
+            require(matches(raw, mapper.writeValueAsString(dto), hash), "HASH");
+            require(dto.mode().name().equals("NETWORK") && seats.add(dto.submittedBySeat().name()), "SEAT");
+            require(db.queryForObject("SELECT count(*) FROM game_players WHERE game_id=? AND seat=? AND player_id=?",
+                    Integer.class, game, dto.submittedBySeat().name(), owner) == 1, "SEAT");
+            add(parts, game, owner, OWN, key, hash, raw);
+            String projection = HistoricalFormats.canonical(mapper, dto);
+            if (owner.equals(author)) {
+                byte[] ch = (byte[]) g.get("canonical_payload_hash");
+                require(matches(canonical, projection, ch), "PEER");
+                add(parts, game, owner, PEER, key, ch, canonical);
+                for (var p : dto.players()) {
+                    require(db.queryForObject("""
+                            SELECT count(*) FROM game_players WHERE game_id=? AND seat=? AND player_type=?
+                            AND display_name_snapshot=? AND score=? AND thinking_seconds=? AND outcome=?
+                            """, Integer.class, game, p.seat().name(), p.playerType().name(), p.displayNameSnapshot().trim(),
+                            p.score(), p.thinkingSeconds(), p.outcome().name()) == 1, "SNAPSHOT");
+                }
+            } else {
+                agrees = new GameSubmissionRepository(db).sameCanonicalData(game, projection);
+            }
+        }
+        require(db.queryForObject("SELECT count(player_id) FROM game_players WHERE game_id=?", Integer.class, game)
+                == own.size(), "OCCUPANCY");
+        String state = own.size() == 1 ? "PENDING_PEER" : agrees ? "MATCHED" : "CONFLICTED";
+        String check = own.size() == 1 ? "UNVERIFIED" : agrees ? "PEER_CONFIRMED" : "CONFLICTED";
+        require(check.equals(g.get("verification_status")) && own.stream().allMatch(r -> state.equals(r.get("status"))),
+                "STATE");
+        return parts;
+    }
+    private Map<String, String> stored(UUID game) {
+        var result = new TreeMap<String, String>();
+        db.query("SELECT slot,packet FROM lab.parts WHERE game=?", rs -> {
+            result.put(rs.getString(1), rs.getString(2));
+        }, game);
+        return result;
+    }
+
+    private boolean valid(UUID game, String revision) {
+        var rows = db.queryForList("SELECT * FROM lab.ready WHERE game=?", game);
+        if (rows.size() != 1) return false;
+        var r = rows.getFirst();
+        if (!revision.equals(r.get("revision")) || !Integer.valueOf(1).equals(r.get("reader"))) return false;
+        try {
+            return source(game, (int) r.get("key_id")).equals(stored(game));
+        } catch (Stop invalid) {
+            return false;
+        }
+    }
+
+    public boolean ready(UUID game) {
+        return transaction(() -> {
+            lock(game);
+            return valid(game, digest(game, false));
+        });
+    }
+
+    public String run(UUID op, UUID game, int key) {
+        return run(op, game, key, phase -> {});
+    }
+
+    public String run(UUID op, UUID game, int key, Consumer<String> hook) {
+        return transaction(() -> {
+            lock(game);
+            hook.accept("LOCKED");
+            String rev = digest(game, false);
+            db.update("INSERT INTO lab.ops VALUES (?,?,?,?,'START') ON CONFLICT DO NOTHING", op, game, key, rev);
+            var prior = db.queryForMap("SELECT * FROM lab.ops WHERE op=? FOR UPDATE", op);
+            if (!game.equals(prior.get("game")) || !Integer.valueOf(key).equals(prior.get("key_id"))) return "WRONG_TARGET";
+            if ("READY".equals(prior.get("result"))) {
+                if (!rev.equals(prior.get("revision"))) return "STALE";
+                return valid(game, rev) ? "REPLAY" : "UNAVAILABLE";
+            }
+            Map<String, String> expected;
+            try {
+                expected = source(game, key);
+            } catch (Stop invalid) {
+                db.update("UPDATE lab.ops SET result=?,revision=? WHERE op=?", invalid.getMessage(), rev, op);
+                return invalid.getMessage();
+            }
+            var existing = stored(game);
+            var headers = db.queryForList("SELECT * FROM lab.ready WHERE game=?", game);
+            boolean sameRevision = !headers.isEmpty() && rev.equals(headers.getFirst().get("revision"));
+            if (sameRevision && !valid(game, rev)) {
+                db.update("UPDATE lab.ops SET result='INTEGRITY' WHERE op=?", op);
+                return "INTEGRITY";
+            }
+            if (!sameRevision || !existing.equals(expected)) {
+                db.update("DELETE FROM lab.parts WHERE game=?", game);
+                for (var entry : expected.entrySet()) {
+                    db.update("INSERT INTO lab.parts VALUES (?,?,?)", game, entry.getKey(), entry.getValue());
+                    hook.accept("PART");
+                }
+                db.update("""
+                        INSERT INTO lab.ready VALUES (?,?,?,1) ON CONFLICT(game) DO UPDATE
+                        SET revision=excluded.revision,key_id=excluded.key_id,reader=1
+                        """, game, rev, key);
+            }
+            if (!valid(game, rev) || !stored(game).equals(expected)) throw new IllegalStateException("readback");
+            db.update("UPDATE lab.ops SET result='READY',revision=? WHERE op=?", rev, op);
+            hook.accept("VERIFIED");
+            return "READY";
+        });
+    }
+
+    // Only digests leave the lab database. The independent register belongs to the test harness.
+    public Map<UUID, String> checkpoint(List<UUID> games) {
+        var snapshot = new TreeMap<UUID, String>();
+        for (UUID game : games) {
+            String value = transaction(() -> {
+                lock(game);
+                return valid(game, digest(game, false)) ? digest(game, true) : null;
+            });
+            if (value == null) return Map.of();
+            snapshot.put(game, value);
+        }
+        return Map.copyOf(snapshot);
+    }
+
+    /** Supplied by the independent recovery plan, before reading any restored rows or delivery. */
+    public record Scope(UUID generation, Set<UUID> games) {
+        public Scope {
+            games = games == null ? Set.of() : Set.copyOf(games);
+        }
+    }
+
+    public boolean approve(Scope plan, UUID op, UUID generation, String actor,
+                           Map<UUID, String> external, boolean failAudit) {
+        return transaction(() -> {
+            var supplied = external == null ? Map.<UUID, String>of() : new TreeMap<>(external);
+            boolean complete = plan != null && generation != null && generation.equals(plan.generation())
+                    && !plan.games().isEmpty() && plan.games().equals(supplied.keySet())
+                    && supplied.equals(checkpoint(plan.games().stream().sorted().toList()));
+            String outcome = !"admin-1".equals(actor) ? "DENIED" : complete ? "APPROVED" : "INCOMPLETE";
+            int inserted = db.update("INSERT INTO lab.audit VALUES (?,?,clock_timestamp(),?,?) ON CONFLICT DO NOTHING",
+                    op, actor, generation, outcome);
+            String root = complete ? HexFormat.of().formatHex(SubmissionFingerprint.hash(
+                    mapper.writeValueAsString(supplied))) : null;
+            if (inserted == 1 && outcome.equals("APPROVED")) {
+                db.update("INSERT INTO lab.approval_root VALUES (?,?)", op, root);
+            }
+            if (failAudit) throw new IllegalStateException("audit rollback");
+            return outcome.equals("APPROVED") && db.queryForObject("""
+                    SELECT count(*) FROM lab.audit JOIN lab.approval_root USING(op)
+                    WHERE op=? AND generation=? AND actor=? AND result='APPROVED' AND root=?
+                    """, Integer.class, op, generation, actor, root) == 1;
+        });
+    }
+
+    public record Inventory(boolean complete, Set<Integer> keys, Set<Integer> readers) {}
+
+    public Inventory inventory() {
+        // A single snapshot includes orphan packets and previously successful operations.
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource()));
+        tx.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        tx.setTimeout(30);
+        try {
+            return tx.execute(status -> {
+                var ids = db.queryForList("""
+                        SELECT game FROM lab.ready UNION SELECT game FROM lab.parts
+                        UNION SELECT game FROM lab.ops WHERE result='READY'
+                        """, UUID.class);
+                var keyIds = new HashSet<Integer>();
+                var algorithms = new HashSet<Integer>();
+                for (UUID id : ids) {
+                    if (id == null || !valid(id, digest(id, false))) return unknown();
+                    var header = db.queryForMap("SELECT key_id,reader FROM lab.ready WHERE game=?", id);
+                    keyIds.add((Integer) header.get("key_id"));
+                    algorithms.add((Integer) header.get("reader"));
+                }
+                return new Inventory(true, Set.copyOf(keyIds), Set.copyOf(algorithms));
+            });
+        } catch (org.springframework.dao.DataAccessException | org.springframework.transaction.TransactionException
+                 | IllegalArgumentException | NullPointerException unavailable) {
+            return unknown();
+        }
+    }
+
+    private static Inventory unknown() {
+        return new Inventory(false, Set.of(), Set.of());
+    }
+
+    public static boolean canRetire(int version, boolean key, List<Inventory> catalogs) {
+        return version > 0 && catalogs != null && !catalogs.isEmpty()
+                && catalogs.stream().allMatch(c -> c != null && c.complete && c.keys != null && c.readers != null
+                && !(key ? c.keys : c.readers).contains(version));
+    }
+}
