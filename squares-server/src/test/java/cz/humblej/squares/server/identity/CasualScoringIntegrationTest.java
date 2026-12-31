@@ -35,6 +35,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import cz.humblej.squares.server.submission.SubmissionClock;
+import cz.humblej.squares.server.submission.HistoricalFormats;
 import cz.humblej.squares.server.submission.HistoryComparison;
 import cz.humblej.squares.server.submission.HistoryComparison.Evidence;
 import cz.humblej.squares.server.submission.HistoryComparison.Path;
@@ -977,6 +978,16 @@ class CasualScoringIntegrationTest {
             assertEquals(rows, allRows(game));
             assertEquals(baseline, ordinaryRows(old));
             standings(WIN, LOSS);
+            var formats = new HistoricalFormats(jdbc, mapper);
+            formats.verify(old.id, a.id, Path.OWN, dto(old.body(a)), true, true);
+            response(old.request(a, old.body(a)), old, 200, true, "PENDING_PEER", "UNVERIFIED");
+            var upgradedBody = game.body(a).put("coreVersion", "4.7.1");
+            formats.verify(game.id, a.id, Path.RECEIPT, dto(upgradedBody), true, false);
+            response(game.request(a, upgradedBody), game, 200, false, "ACCEPTED", "UNVERIFIED");
+            formats.verify(old.id, a.id, Path.PEER, dto(old.body(b)), false, false);
+            response(old.request(b, old.body(b)), old, 201, true, "CONFLICTED", "CONFLICTED");
+            assertNetworkOwners(old, "CONFLICTED");
+            assertEquals(rows, allRows(game));
         }
     }
 
@@ -1541,6 +1552,105 @@ class CasualScoringIntegrationTest {
         assertNetworkOwners(game, "MATCHED");
         assertEquals(WIN, readStats(a));
         assertEquals(LOSS, readStats(b));
+    }
+
+    @Test
+    void formatsSql() throws Exception {
+        players(true);
+        System.out.println("COLLATION " + jdbc.queryForMap(
+                "SELECT version(),datcollate,datctype,datlocprovider FROM pg_database WHERE datname=current_database()"));
+        for (boolean peer : List.of(false, true)) {
+            var game = new Game("NETWORK", 8, 4);
+            var original = seeded(game, a);
+            response(game.request(a, original), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+            var tx = new org.springframework.transaction.support.TransactionTemplate(
+                    new org.springframework.jdbc.datasource.DataSourceTransactionManager(jdbc.getDataSource()));
+            tx.executeWithoutResult(status -> {
+                status.setRollbackOnly();
+                new HistoricalFormats(jdbc, mapper).measure(game.id, a.id, dto(original), peer);
+            });
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"NETWORK", "LOCAL", "COMPUTER"})
+    void formatsModes(String mode) throws Exception {
+        players(true);
+        var game = new Game(mode, 8, 4);
+        var body = seeded(game, a);
+        String state = mode.equals("NETWORK") ? "PENDING_PEER" : "ACCEPTED";
+        response(game.request(a, body), game, 201, true, state, "UNVERIFIED");
+        var rows = allRows(game);
+        var formats = new HistoricalFormats(jdbc, mapper);
+        for (var candidate : List.of(body, body.deepCopy().put("startedAt", "2026-08-03T14:00:00+02:00"),
+                body.deepCopy().put("coreVersion", "4.7.1"), reverse(body))) {
+            boolean different = candidate.get("players").get(0).get("seat").asText().equals("BLUE");
+            formats.verify(game.id, a.id, Path.OWN, dto(candidate),
+                    !different && candidate.get("coreVersion").asText().equals("4.5.0"), !different);
+            if (different) error(game.request(a, candidate), 409);
+            else response(game.request(a, candidate), game, 200, true, state, "UNVERIFIED");
+        }
+        formats.unavailable(game.id, a.id, dto(body));
+        error(game.request(a, body.deepCopy().put("submittedBySeat", "BLUE")), 422);
+        error(game.request(b, body), 422);
+        assertEquals(rows, allRows(game));
+        assertEquals(WIN, readStats(a));
+        assertNull(readStats(b));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "false,true", "true,false", "false,false"})
+    void formatsPeer(boolean red, boolean mismatch) throws Exception {
+        players(true);
+        var first = red ? a : b;
+        var second = red ? b : a;
+        var game = new Game("NETWORK", 8, 4);
+        var body = seeded(game, first);
+        response(game.request(first, body), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        var late = reverse(seeded(game, second));
+        if (mismatch) {
+            seat(late, red ? 1 : 0).put("displayNameSnapshot", "Změna");
+            var old = new HistoryComparison(mapper);
+            assertEquals(old.ignoringNames(game.id, dto(body)), old.ignoringNames(game.id, dto(late)));
+        } else {
+            late.put("coreVersion", "4.7.1");
+        }
+        var formats = new HistoricalFormats(jdbc, mapper);
+        String state = mismatch ? "CONFLICTED" : "MATCHED";
+        String verification = mismatch ? "CONFLICTED" : "PEER_CONFIRMED";
+        formats.verify(game.id, first.id, Path.PEER, dto(late), false, !mismatch);
+        response(game.request(second, late), game, 201, true, state, verification);
+        formats.verify(game.id, second.id, Path.OWN, dto(late), true, true);
+        response(game.request(second, late), game, 200, true, state, verification);
+        assertNetworkOwners(game, state);
+        assertEquals(mismatch ? null : WIN, readStats(a));
+        assertEquals(mismatch ? null : LOSS, readStats(b));
+    }
+
+    @Test
+    void formatsLegacyOpponentId() throws Exception {
+        players(true);
+        var game = new Game("NETWORK", 8, 4);
+        var current = seeded(game, a);
+        response(game.request(a, current), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        var historical = current.deepCopy();
+        seat(historical, 1).put("playerId", b.id.toString());
+        // Simulate only the archived V2 payload. Do not infer identity or scores from the second ID.
+        String raw = mapper.writeValueAsString(dto(historical));
+        assertEquals(1, jdbc.update("""
+                UPDATE game_submissions SET payload=?::jsonb,payload_hash=sha256(convert_to(?,'UTF8'))
+                WHERE game_id=? AND submitted_by_player_id=?
+                """, raw, raw, game.id, a.id));
+        var rows = allRows(game);
+        var formats = new HistoricalFormats(jdbc, mapper);
+        formats.verify(game.id, a.id, Path.OWN, dto(current), false, false);
+        error(game.request(a, current), 409);
+        error(game.request(a, historical), 422);
+        assertEquals(rows, allRows(game));
+        var late = seeded(game, b);
+        formats.verify(game.id, a.id, Path.PEER, dto(late), true, true);
+        response(game.request(b, late), game, 201, true, "MATCHED", "PEER_CONFIRMED");
+        assertNetworkOwners(game, "MATCHED");
     }
 
     private final class Game {
