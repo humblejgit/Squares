@@ -60,7 +60,7 @@ class DatabaseConfigurationTest {
             try (var context = start(tree, null, true)) {
                 checkPassword(context, SECRET);
                 var jdbc = new JdbcTemplate(context.getBean(DataSource.class));
-                assertEquals(java.util.List.of("1", "2", "3", "4", "5", "6", "7", "8", "9"), jdbc.queryForList(
+                assertEquals(java.util.List.of("1", "2", "3", "4", "5", "6", "7", "8", "9", "10"), jdbc.queryForList(
                         "SELECT version FROM flyway_schema_history WHERE success ORDER BY installed_rank", String.class));
                 assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM account_block_history_start", Integer.class));
                 assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM account_blocks", Integer.class));
@@ -77,6 +77,8 @@ class DatabaseConfigurationTest {
                         .getResources("db/migration/V8__revoke_during_block.sql")).size());
                 assertEquals(1, java.util.Collections.list(getClass().getClassLoader()
                         .getResources("db/migration/V9__prepare_account_removal.sql")).size());
+                assertEquals(1, java.util.Collections.list(getClass().getClassLoader()
+                        .getResources("db/migration/V10__track_game_history_revisions.sql")).size());
                 assertEquals(-1038607319, jdbc.queryForObject("""
                         SELECT checksum FROM flyway_schema_history
                         WHERE version='9' AND script='V9__prepare_account_removal.sql' AND success

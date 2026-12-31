@@ -1127,6 +1127,7 @@ class CasualScoringIntegrationTest {
                 "ACCEPTED", "UNVERIFIED"));
         error(game.request(other, changed), 409);
         assertEquals(before, allRows(game));
+        assertEquals(1L, revision(game));
         standings(unscored ? null : WIN, null);
     }
 
@@ -1754,12 +1755,17 @@ class CasualScoringIntegrationTest {
         var original = seeded(game, a);
         response(game.request(a, original), game, 201, false, "ACCEPTED", "UNVERIFIED");
         assertEquals("RECEIPT", lab.run(UUID.randomUUID(), game.id, 1));
+        assertEquals(1L, revision(game));
         lab.witness(game.id, a.id, dto(original));
         assertEquals("READY", lab.run(UUID.randomUUID(), game.id, 1));
         assertEquals(1, parts(game));
         counts(game, 0, 1);
         response(game.request(a, original), game, 200, false, "ACCEPTED", "UNVERIFIED");
+        assertEquals(1L, revision(game));
+        assertTrue(lab.revisionMatches(game.id));
         response(game.request(b, seeded(game, b)), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        assertEquals(2L, revision(game));
+        assertTrue(!lab.revisionMatches(game.id));
         assertTrue(!lab.ready(game.id));
         assertEquals("READY", lab.run(UUID.randomUUID(), game.id, 1));
         counts(game, 1, 1);
@@ -1896,6 +1902,7 @@ class CasualScoringIntegrationTest {
                 try {
                     response(game.request(b, seeded(game, b)), game, 201, true, "MATCHED", "PEER_CONFIRMED");
                     counts(game, 2, 0);
+                    assertEquals(2L, revision(game));
                     pause.hold(pid());
                     if (rollback) status.setRollbackOnly();
                     return true;
@@ -1908,6 +1915,7 @@ class CasualScoringIntegrationTest {
                 var convert = pool.submit(() -> lab.run(UUID.randomUUID(), game.id, 1));
                 waiter(owner);
                 counts(game, 1, 0);
+                assertEquals(1L, revision(game));
                 pause.release.complete(true);
                 assertTrue(put.get(15, TimeUnit.SECONDS));
                 assertEquals("READY", convert.get(15, TimeUnit.SECONDS));
@@ -1916,6 +1924,8 @@ class CasualScoringIntegrationTest {
             }
         }
         counts(game, rollback ? 1 : 2, 0);
+        assertEquals(rollback ? 1L : 2L, revision(game));
+        assertTrue(lab.revisionMatches(game.id));
         assertEquals(rollback ? 2 : 3, parts(game));
         assertTrue(lab.ready(game.id));
         assertEquals(WIN, readStats(a));
@@ -1960,15 +1970,22 @@ class CasualScoringIntegrationTest {
                 pause.release.complete(true);
             }
         }
-        // Reproduces the gap: production PUT has no knowledge of the lab marker.
+        // The marker survives PUT. This check deliberately does not read the 3f digest.
         assertEquals(2, parts(game));
         assertEquals(1, countMarker(game));
+        assertEquals(1L, captured(game));
+        assertEquals(2L, revision(game));
+        assertTrue(!lab.revisionMatches(game.id));
         assertTrue(!lab.ready(game.id));
         assertEquals("STALE", lab.run(op, game.id, 1));
         assertEquals("READY", lab.run(UUID.randomUUID(), game.id, 1));
         assertEquals(3, parts(game));
+        assertEquals(2L, captured(game));
         response(game.request(peer, reply), game, 200, true, state, check);
         error(game.request(peer, reverse(reply)), 409);
+        assertEquals(2L, revision(game));
+        assertEquals(2L, revision(control));
+        assertTrue(lab.revisionMatches(game.id));
         assertTrue(lab.ready(game.id));
         assertNetworkOwners(game, state);
         assertEquals(untouched, allRows(control));
@@ -2190,6 +2207,154 @@ class CasualScoringIntegrationTest {
             jdbc.execute("ALTER TABLE lab.parts RENAME TO inaccessible_parts");
             retirementBlocked(lab.inventory());
         }
+    }
+
+    private Long revision(Game game) {
+        return jdbc.queryForObject("SELECT max(revision) FROM game_history_revisions WHERE game_id=?",
+                Long.class, game.id);
+    }
+
+    private Long captured(Game game) {
+        return jdbc.queryForObject("SELECT source_revision FROM lab.ready WHERE game=?", Long.class, game.id);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"NETWORK", "LOCAL", "COMPUTER", "RECEIPT"})
+    void revisionReplayAndDenial(String mode) throws Exception {
+        players(true);
+        boolean receipt = mode.equals("RECEIPT");
+        if (receipt) history(a);
+        var game = new Game(receipt ? "NETWORK" : mode, 8, 4);
+        var body = seeded(game, a);
+        String state = mode.equals("NETWORK") ? "PENDING_PEER" : "ACCEPTED";
+        assertNull(revision(game));
+        var accepted = response(game.request(a, body), game, 201, !receipt, state, "UNVERIFIED");
+        assertEquals(1L, revision(game));
+        var rows = allRows(game);
+        assertEquals(accepted, response(read(game, a), game, 200, !receipt, state, "UNVERIFIED"));
+        for (var next : List.of(body, body.deepCopy().put("coreVersion", "4.7.1"))) {
+            assertEquals(accepted, response(game.request(a, next), game, 200, !receipt, state, "UNVERIFIED"));
+        }
+        error(game.request(a, reverse(body)), 409);
+        error(game.request(b, body), 422);
+        markDeleted(a);
+        alias(a);
+        error(game.request(a, body), 403);
+        assertEquals(rows, allRows(game));
+        assertEquals(1L, revision(game));
+        counts(game, receipt ? 0 : 1, receipt ? 1 : 0);
+        assertEquals(receipt ? null : WIN, readStats(a));
+        assertNull(readStats(b));
+    }
+
+    @Test
+    void revisionOrdinaryThenReceipt() throws Exception {
+        players(true);
+        var game = pending(a);
+        var before = ordinaryRows(game);
+        history(b);
+        var lab = lab();
+        assertEquals("READY", lab.run(UUID.randomUUID(), game.id, 1));
+        assertEquals(1L, captured(game));
+        response(game.request(b, seeded(game, b)), game, 201, false, "ACCEPTED", "UNVERIFIED");
+        assertEquals(2L, revision(game));
+        assertTrue(!lab.revisionMatches(game.id));
+        counts(game, 1, 1);
+        assertEquals(before, ordinaryRows(game));
+        assertEquals(WIN, readStats(a));
+        assertNull(readStats(b));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"MISSING", "MAX", "RECEIPT_MISSING", "RECEIPT_MAX"})
+    void revisionFailureRollsBack(String failure) throws Exception {
+        players(true);
+        boolean receiptFirst = failure.equals("RECEIPT_MISSING");
+        if (receiptFirst) history(a);
+        var game = new Game("NETWORK", 8, 4);
+        response(game.request(a, seeded(game, a)), game, 201, !receiptFirst,
+                receiptFirst ? "ACCEPTED" : "PENDING_PEER", "UNVERIFIED");
+        if (failure.equals("RECEIPT_MAX")) history(b);
+        var lab = lab();
+        if (receiptFirst) lab.witness(game.id, a.id, dto(seeded(game, a)));
+        assertEquals("READY", lab.run(UUID.randomUUID(), game.id, 1));
+        var rows = allRows(game);
+        boolean missing = failure.endsWith("MISSING");
+        assertEquals(1, jdbc.update(missing ? "DELETE FROM game_history_revisions WHERE game_id=?"
+                : "UPDATE game_history_revisions SET revision=9223372036854775807 WHERE game_id=?", game.id));
+        assertTrue(!lab.revisionMatches(game.id));
+        assertTrue(!lab.ready(game.id));
+        var attempt = game.request(b, seeded(game, b));
+        error(attempt, 500);
+        attempt.andExpect(jsonPath("$.code").value("submission-unavailable"));
+        assertEquals(rows, allRows(game));
+        assertEquals(missing ? null : Long.valueOf(Long.MAX_VALUE), revision(game));
+        assertEquals(receiptFirst ? null : WIN, readStats(a));
+        assertNull(readStats(b));
+    }
+
+    @Test
+    void revisionCannotReuseOrphan() throws Exception {
+        players(true);
+        var game = new Game("NETWORK", 8, 4);
+        jdbc.update("INSERT INTO game_history_revisions VALUES (?,7)", game.id);
+        error(game.request(a, seeded(game, a)), 500);
+        counts(game, 0, 0);
+        assertEquals(7L, revision(game));
+        assertNull(readStats(a));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void revisionConcurrentPut(boolean replay) throws Exception {
+        players(true);
+        var game = new Game("NETWORK", 8, 4);
+        var pause = new Pause();
+        var tx = new org.springframework.transaction.support.TransactionTemplate(
+                applicationContext.getBean(org.springframework.transaction.PlatformTransactionManager.class));
+        tx.setTimeout(30);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var first = pool.submit(() -> tx.execute(status -> {
+                try {
+                    response(game.request(a, seeded(game, a)), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+                    assertEquals(1L, revision(game));
+                    pause.hold(pid());
+                    return true;
+                } catch (Exception failure) {
+                    throw new IllegalStateException(failure);
+                }
+            }));
+            try {
+                int holder = pause.locked.get(15, TimeUnit.SECONDS);
+                var other = replay ? a : b;
+                var second = pool.submit(() -> game.request(other, seeded(game, other)));
+                // Same owner waits on the account before it can request the advisory game lock.
+                long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                Integer blocked;
+                do {
+                    blocked = jdbc.queryForObject("""
+                            SELECT min(pid) FROM pg_stat_activity WHERE datname=current_database()
+                            AND ?=ANY(pg_blocking_pids(pid))
+                            """, Integer.class, holder);
+                    if (blocked != null) break;
+                    Thread.sleep(20);
+                } while (System.nanoTime() < end);
+                assertTrue(blocked != null && blocked != holder);
+                System.out.println("REVISION replay=" + replay + " holder=" + holder + " waiter=" + blocked);
+                assertNull(revision(game));
+                counts(game, 0, 0);
+                pause.release.complete(true);
+                assertTrue(first.get(15, TimeUnit.SECONDS));
+                response(second.get(15, TimeUnit.SECONDS), game, replay ? 200 : 201, true,
+                        replay ? "PENDING_PEER" : "MATCHED", replay ? "UNVERIFIED" : "PEER_CONFIRMED");
+            } finally {
+                pause.release.complete(true);
+            }
+        }
+        assertEquals(replay ? 1L : 2L, revision(game));
+        counts(game, replay ? 1 : 2, 0);
+        assertEquals(WIN, readStats(a));
+        assertEquals(replay ? null : LOSS, readStats(b));
     }
 
     private final class Game {

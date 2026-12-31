@@ -83,9 +83,11 @@ class GameSubmissionService {
             throw new FutureSubmissionException(Duration.between(now, finish));
         }
         boolean network = request.mode() == GameResult.Mode.NETWORK;
+        boolean existingHistory = repository.hasHistory(gameId);
         if (repository.blockedAt(identity.accountId(), finish)) {
             repository.insertUnscored(gameId, identity, installationId, request.submittedBySeat().name(),
                     network, finish, now, payloadHash, SubmissionFingerprint.semantic(request));
+            repository.advanceHistory(gameId, existingHistory);
             return repository.find(gameId, identity).orElseThrow().result(true);
         }
 
@@ -131,6 +133,7 @@ class GameSubmissionService {
             }
         }
 
+        repository.advanceHistory(gameId, existingHistory);
         SubmissionRecord created = repository.find(gameId, identity)
                 .orElseThrow(IllegalStateException::new);
         return created.result(true);

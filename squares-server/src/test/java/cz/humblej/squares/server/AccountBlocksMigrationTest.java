@@ -557,7 +557,7 @@ class AccountBlocksMigrationTest {
             populateV8(db);
         }
         var before = upgrade ? v8Rows(db) : List.of();
-        var latest = Flyway.configure().dataSource(db.getDataSource()).locations("classpath:db/migration").load();
+        var latest = flyway(db, "9");
         assertEquals(upgrade ? 1 : 9, latest.migrate().migrationsExecuted);
         latest.validate();
         if (upgrade) assertEquals(before, v8Rows(db));
@@ -1161,6 +1161,44 @@ class AccountBlocksMigrationTest {
             worker.shutdownNow();
             assertTrue(worker.awaitTermination(30, TimeUnit.SECONDS));
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void v10HistoryBaseline(boolean upgrade) {
+        var db = database(upgrade ? "ten_upgrade" : "ten_fresh");
+        var ids = new java.util.ArrayList<UUID>();
+        if (upgrade) {
+            assertEquals(9, flyway(db, "9").migrate().migrationsExecuted);
+            flyway(db, "9").validate();
+            Owner a = owner(db, "first");
+            Owner b = owner(db, "second");
+            for (int i = 0; i < 5; i++) ids.add(UUID.randomUUID());
+            ordinary(db, ids.get(0), b, null, "UNVERIFIED");
+            ordinary(db, ids.get(1), b, a, "PEER_CONFIRMED");
+            ordinary(db, ids.get(2), b, a, "CONFLICTED");
+            receipt(db, ids.get(3), a);
+            ordinary(db, ids.get(4), b, null, "UNVERIFIED");
+            receipt(db, ids.get(4), a);
+        }
+        var tables = List.of("games", "game_submissions", "game_players", "unscored_game_submissions",
+                "casual_leaderboard", "casual_public_standings");
+        java.util.function.Supplier<List<String>> rows = () -> tables.stream().flatMap(table ->
+                db.queryForList("SELECT to_jsonb(t)::text FROM " + table + " t ORDER BY 1", String.class).stream()).toList();
+        var before = upgrade ? rows.get() : List.of();
+        var latest = Flyway.configure().dataSource(db.getDataSource()).locations("classpath:db/migration").load();
+        assertEquals(upgrade ? 1 : 10, latest.migrate().migrationsExecuted);
+        latest.validate();
+        assertEquals("V10__track_game_history_revisions.sql", latest.info().current().getScript());
+        assertEquals(before, rows.get());
+        assertEquals(0, latest.migrate().migrationsExecuted);
+        latest.validate();
+        assertEquals(before, rows.get());
+        assertEquals(ids.size(), db.queryForObject("SELECT count(*) FROM game_history_revisions", Integer.class));
+        for (UUID id : ids) {
+            assertEquals(1L, db.queryForObject("SELECT revision FROM game_history_revisions WHERE game_id=?", Long.class, id));
+        }
+        rejects("23514", () -> db.update("INSERT INTO game_history_revisions VALUES (?,0)", UUID.randomUUID()));
     }
 
     private Owner owner(JdbcTemplate db, String handle) {

@@ -20,6 +20,31 @@ class GameSubmissionRepository {
         this.jdbc = jdbc;
     }
 
+    // Called under lockGame, before the first write. A receipt can predate the games row.
+    boolean hasHistory(UUID gameId) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS (SELECT FROM games WHERE game_id = ?)
+                    OR EXISTS (SELECT FROM unscored_game_submissions WHERE game_id = ?)
+                    OR EXISTS (SELECT FROM game_submissions WHERE game_id = ?)
+                    OR EXISTS (SELECT FROM game_players WHERE game_id = ?)
+                """, Boolean.class, gameId, gameId, gameId, gameId));
+    }
+
+    void advanceHistory(UUID gameId, boolean existingHistory) {
+        int changed = existingHistory
+                ? jdbc.update("""
+                        UPDATE game_history_revisions SET revision = revision + 1
+                        WHERE game_id = ? AND revision < 9223372036854775807
+                        """, gameId)
+                : jdbc.update("""
+                        INSERT INTO game_history_revisions (game_id, revision) VALUES (?, 1)
+                        ON CONFLICT (game_id) DO NOTHING
+                        """, gameId);
+        if (changed != 1) {
+            throw new InconsistentSubmissionException();
+        }
+    }
+
     void lockGame(UUID gameId) {
         long lockKey = gameId.getMostSignificantBits() ^ gameId.getLeastSignificantBits();
         jdbc.queryForObject("SELECT pg_advisory_xact_lock(?)", Object.class, lockKey);

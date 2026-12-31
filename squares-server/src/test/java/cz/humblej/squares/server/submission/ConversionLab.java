@@ -35,7 +35,8 @@ public final class ConversionLab {
                 CREATE SCHEMA IF NOT EXISTS lab;
                 CREATE TABLE IF NOT EXISTS lab.ops(op uuid PRIMARY KEY, game uuid, key_id int, revision text, result text);
                 CREATE TABLE IF NOT EXISTS lab.parts(game uuid, slot text, packet text NOT NULL, PRIMARY KEY(game,slot));
-                CREATE TABLE IF NOT EXISTS lab.ready(game uuid PRIMARY KEY, revision text, key_id int, reader int);
+                CREATE TABLE IF NOT EXISTS lab.ready(game uuid PRIMARY KEY, revision text, key_id int, reader int,
+                    source_revision bigint NOT NULL);
                 CREATE TABLE IF NOT EXISTS lab.witness(game uuid, owner uuid, raw bytea, semantic bytea,
                     seat text, network boolean, finish timestamptz, PRIMARY KEY(game,owner));
                 CREATE TABLE IF NOT EXISTS lab.audit(op uuid PRIMARY KEY, actor text, at_time timestamptz,
@@ -183,7 +184,23 @@ public final class ConversionLab {
         return result;
     }
 
+    // Independent of the 3f digest. Call under the game lock or within the inventory snapshot.
+    private boolean sameRevision(UUID game) {
+        return Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS (SELECT FROM lab.ready r JOIN game_history_revisions h
+                    ON h.game_id=r.game AND h.revision=r.source_revision WHERE r.game=?)
+                """, Boolean.class, game));
+    }
+
+    public boolean revisionMatches(UUID game) {
+        return transaction(() -> {
+            lock(game);
+            return sameRevision(game);
+        });
+    }
+
     private boolean valid(UUID game, String revision) {
+        if (!sameRevision(game)) return false;
         var rows = db.queryForList("SELECT * FROM lab.ready WHERE game=?", game);
         if (rows.size() != 1) return false;
         var r = rows.getFirst();
@@ -210,10 +227,18 @@ public final class ConversionLab {
         return transaction(() -> {
             lock(game);
             hook.accept("LOCKED");
+            var generations = db.queryForList("SELECT revision FROM game_history_revisions WHERE game_id=?",
+                    Long.class, game);
             String rev = digest(game, false);
             db.update("INSERT INTO lab.ops VALUES (?,?,?,?,'START') ON CONFLICT DO NOTHING", op, game, key, rev);
             var prior = db.queryForMap("SELECT * FROM lab.ops WHERE op=? FOR UPDATE", op);
             if (!game.equals(prior.get("game")) || !Integer.valueOf(key).equals(prior.get("key_id"))) return "WRONG_TARGET";
+            if (generations.isEmpty()) {
+                if ("START".equals(prior.get("result"))) {
+                    db.update("UPDATE lab.ops SET result='NO_REVISION' WHERE op=?", op);
+                }
+                return "NO_REVISION";
+            }
             if ("READY".equals(prior.get("result"))) {
                 if (!rev.equals(prior.get("revision"))) return "STALE";
                 return valid(game, rev) ? "REPLAY" : "UNAVAILABLE";
@@ -239,9 +264,10 @@ public final class ConversionLab {
                     hook.accept("PART");
                 }
                 db.update("""
-                        INSERT INTO lab.ready VALUES (?,?,?,1) ON CONFLICT(game) DO UPDATE
-                        SET revision=excluded.revision,key_id=excluded.key_id,reader=1
-                        """, game, rev, key);
+                        INSERT INTO lab.ready VALUES (?,?,?,1,?) ON CONFLICT(game) DO UPDATE
+                        SET revision=excluded.revision,key_id=excluded.key_id,reader=1,
+                            source_revision=excluded.source_revision
+                        """, game, rev, key, generations.getFirst());
             }
             if (!valid(game, rev) || !stored(game).equals(expected)) throw new IllegalStateException("readback");
             db.update("UPDATE lab.ops SET result='READY',revision=? WHERE op=?", rev, op);
