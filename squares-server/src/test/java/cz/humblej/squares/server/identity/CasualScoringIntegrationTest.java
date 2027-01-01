@@ -5,6 +5,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import cz.humblej.squares.server.submission.ConversionLab.Step;
 import cz.humblej.squares.server.submission.ConversionLab;
+import cz.humblej.squares.server.submission.LockedComparison;
+import cz.humblej.squares.server.submission.LockedComparison.Proof;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.HashSet;
@@ -2700,6 +2702,377 @@ class CasualScoringIntegrationTest {
         }
         assertEquals("DIGEST", inspect(lab, game, 1, Step.VERIFY));
         assertEquals(1, used(game));
+    }
+
+    private LockedComparison comparison() {
+        lab();
+        return new LockedComparison(applicationContext, mapper, jdbc);
+    }
+
+    private Proof reference(LockedComparison model, Game game, Player who, ObjectNode body) {
+        return model.before(game.id, account(who), who.id, who.installation, dto(body));
+    }
+
+    private LockedComparison.Replacement evaluate(LockedComparison model, Game game, long version,
+            List<Proof> expected, List<Proof> supplied, String reason) {
+        var rows = allRows(game);
+        var generation = revision(game);
+        int prior = used(game);
+        var result = model.inspect(game.id, version, expected, supplied, reason.equals("ROLLBACK"));
+        assertEquals(reason, result.reason());
+        assertEquals(rows, allRows(game));
+        assertEquals(generation, revision(game));
+        if (!reason.equals("READY")) assertEquals(prior, used(game));
+        return result.comparison();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"NETWORK,true,PROFILE,MATCHED", "NETWORK,false,PROFILE,CONFLICTED",
+            "LOCAL,true,GUEST,CONFLICTED", "LOCAL,false,PROFILE,CONFLICTED",
+            "COMPUTER,true,CPU,CONFLICTED", "COMPUTER,false,CPU,CONFLICTED"})
+    void lockedReplacement(String mode, boolean red, String type, String outcome) throws Exception {
+        players(true);
+        var model = comparison();
+        var game = new Game("NETWORK", 8, 4);
+        Player owner = red ? a : b;
+        Player peer = red ? b : a;
+        var body = nonProfileOpponent(game, owner, type).put("mode", mode);
+        seat(body, 0).put("displayNameSnapshot", "  Žába  ");
+        if (type.equals("CPU")) assertEquals("MEDIUM", dto(body).cpuDifficulty().name());
+        String state = mode.equals("NETWORK") ? "PENDING_PEER" : "ACCEPTED";
+        model.expectOrdinary(reference(model, game, owner, body));
+        var accepted = response(game.request(owner, body), game, 201, true, state, "UNVERIFIED");
+        assertEquals(accepted, response(read(game, owner), game, 200, true, state, "UNVERIFIED"));
+        error(read(game, peer), 404);
+        game.assertSeat("RED", red ? a.id : null, red ? "PROFILE" : type, 8, "WIN");
+        game.assertSeat("BLUE", red ? null : b.id, red ? type : "PROFILE", 4, "LOSS");
+        assertEquals("Žába", jdbc.queryForObject(
+                "SELECT display_name_snapshot FROM game_players WHERE game_id=? AND seat='RED'", String.class, game.id));
+        var frozen = evaluate(model, game, 1, List.of(), List.of(), "READY");
+        assertEquals(1, used(game));
+        var unchanged = allRows(game);
+        var core = body.deepCopy().put("coreVersion", "4.7.1");
+        assertEquals("200", frozen.decide(owner.id, dto(core)));
+        assertEquals(accepted, response(game.request(owner, core), game, 200, true, state, "UNVERIFIED"));
+        if (type.equals("CPU")) {
+            var harder = body.deepCopy().put("cpuDifficulty", "HARD");
+            assertEquals("409", frozen.decide(owner.id, dto(harder)));
+            error(game.request(owner, harder), 409);
+        }
+        var trimmed = body.deepCopy();
+        seat(trimmed, 0).put("displayNameSnapshot", "Žába");
+        assertEquals("409", frozen.decide(owner.id, dto(trimmed)));
+        error(game.request(owner, trimmed), 409);
+        assertEquals("409", frozen.decide(owner.id, dto(reverse(body))));
+        error(game.request(owner, reverse(body)), 409);
+        assertEquals("STOP", frozen.withoutPacket(owner.id).decide(owner.id, dto(body)));
+        var same = game.body(owner);
+        seat(same, red ? 0 : 1).put("playerId", peer.id.toString());
+        assertEquals("422", frozen.decide(peer.id, dto(same)));
+        error(game.request(peer, same), 422);
+        assertEquals(unchanged, allRows(game));
+        var next = game.body(peer);
+        if (mode.equals("LOCAL") && type.equals("PROFILE")) next.put("mode", "LOCAL");
+        if (!mode.equals("NETWORK") || red) seat(next, 0).put("displayNameSnapshot", "  Žába  ");
+        assertEquals(outcome, frozen.decide(peer.id, dto(next)));
+        model.expectOrdinary(reference(model, game, peer, next));
+        String verdict = outcome.equals("MATCHED") ? "PEER_CONFIRMED" : "CONFLICTED";
+        response(game.request(peer, next), game, 201, true, outcome, verdict);
+        evaluate(model, game, 1, List.of(), List.of(), "STALE");
+        var paired = evaluate(model, game, 2, List.of(), List.of(), "READY");
+        assertEquals(2, used(game));
+        var third = player(false);
+        assertEquals("422", paired.decide(third.id, dto(game.body(third))));
+        error(game.request(third, game.body(third)), 422);
+        assertEquals("200", paired.decide(owner.id, dto(body)));
+        assertEquals(response(read(game, owner), game, 200, true, outcome, verdict),
+                response(game.request(owner, body), game, 200, true, outcome, verdict));
+        if (outcome.equals("MATCHED")) standings(WIN, LOSS);
+        else standings(null, null);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ONLY", "BEFORE", "AFTER", "MULTIPLE"})
+    void lockedReceiptEvidence(String order) throws Exception {
+        players(true);
+        var model = comparison();
+        var game = new Game("NETWORK", 8, 4);
+        var first = seeded(game, a);
+        var second = seeded(game, b);
+        var privatePlayer = player(true);
+        var another = player(true);
+        history(privatePlayer);
+        history(another);
+        var receipt = game.body(privatePlayer).put("finishedAt", "2026-08-03T12:02:10.000000123Z");
+        var local = game.body(another).put("mode", "LOCAL");
+        var p = reference(model, game, privatePlayer, receipt);
+        var q = reference(model, game, another, local);
+        boolean multi = order.equals("MULTIPLE");
+        var manifest = multi ? List.of(p, q) : List.of(p);
+        if (order.equals("AFTER") || multi) {
+            model.expectOrdinary(reference(model, game, b, second));
+            response(game.request(b, second), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        }
+        if (order.equals("BEFORE")) {
+            // The manifest predates both submissions even though the receipt arrives first.
+            model.expectOrdinary(reference(model, game, b, second));
+        }
+        var original = response(game.request(privatePlayer, receipt), game, 201, false, "ACCEPTED", "UNVERIFIED");
+        if (order.equals("BEFORE")) {
+            response(game.request(b, second), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        }
+        if (multi) {
+            model.expectOrdinary(reference(model, game, a, first));
+            response(game.request(a, first), game, 201, true, "MATCHED", "PEER_CONFIRMED");
+            response(game.request(another, local), game, 201, false, "ACCEPTED", "UNVERIFIED");
+        }
+        int ordinary = multi ? 2 : order.equals("ONLY") ? 0 : 1;
+        counts(game, ordinary, manifest.size());
+        long version = ordinary + manifest.size();
+        var saved = allRows(game);
+        var old = evaluate(model, game, version, manifest, List.of(), "PROOF");
+        assertEquals(0, used(game));
+        assertEquals(original, response(read(game, privatePlayer), game, 200, false, "ACCEPTED", "UNVERIFIED"));
+        var replay = receipt.deepCopy().put("coreVersion", "4.7.1");
+        assertEquals("200", old.decide(privatePlayer.id, dto(replay)));
+        assertEquals(original, response(game.request(privatePlayer, replay), game, 200, false, "ACCEPTED", "UNVERIFIED"));
+        var changed = receipt.deepCopy().put("finishedAt", "2026-08-03T12:02:10.000000124Z");
+        assertEquals("409", old.decide(privatePlayer.id, dto(changed)));
+        error(game.request(privatePlayer, changed), 409);
+        assertEquals("STOP", old.withoutPacket(privatePlayer.id).decide(privatePlayer.id, dto(receipt)));
+        assertEquals(saved, allRows(game));
+        assertNull(readStats(privatePlayer));
+        assertNull(readStats(another));
+        standings(multi ? WIN : null, ordinary == 0 ? null : LOSS);
+        if (ordinary == 0) {
+            model.expectOrdinary(reference(model, game, b, second));
+            assertEquals("FIRST", old.decide(b.id, dto(second)));
+            response(game.request(b, second), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+            assertEquals(LOSS, readStats(b));
+        }
+        if (!multi) return;
+
+        evaluate(model, game, version, manifest, List.of(p), "PROOF");
+        evaluate(model, game, version, List.of(p), List.of(p), "SCOPE");
+        for (String field : List.of("GAME", "ACCOUNT", "PLAYER", "DEVICE", "RAW", "SEMANTIC", "VERSION", "COPY")) {
+            var bad = q.fault(field);
+            evaluate(model, game, version, manifest, List.of(p, bad),
+                    field.equals("VERSION") || field.equals("COPY") ? field : "BINDING");
+        }
+        assertEquals(0, used(game));
+        evaluate(model, game, version, manifest, manifest, "ROLLBACK");
+        var ok = evaluate(model, game, version, manifest, manifest, "READY");
+        evaluate(model, game, version, manifest, manifest, "READY");
+        assertEquals(1, used(game));
+        assertEquals("200", ok.decide(another.id, dto(local)));
+        response(game.request(another, local), game, 200, false, "ACCEPTED", "UNVERIFIED");
+    }
+
+    @Test
+    void lockedIndependentScope() throws Exception {
+        players(true);
+        var model = comparison();
+        var bad = new Game("NETWORK", 8, 4);
+        var good = new Game("LOCAL", 8, 4);
+        history(a);
+        var receipt = bad.body(a);
+        var expected = List.of(reference(model, bad, a, receipt), reference(model, bad, b, bad.body(b)));
+        history(b);
+        // Keep the independent game outside both historical block intervals.
+        var independent = good.body(b).put("startedAt", "2026-08-03T11:00:00Z")
+                .put("finishedAt", "2026-08-03T11:02:10Z");
+        model.expectOrdinary(reference(model, good, b, independent));
+        response(bad.request(a, receipt), bad, 201, false, "ACCEPTED", "UNVERIFIED");
+        response(good.request(b, independent), good, 201, true, "ACCEPTED", "UNVERIFIED");
+        markDeleted(a);
+        alias(a);
+        error(read(bad, a), 403);
+        error(bad.request(a, receipt), 403);
+        var blocked = new HashSet<UUID>();
+        for (var game : List.of(bad, good)) {
+            var scope = game == bad ? expected : List.<Proof>of();
+            var preview = evaluate(model, game, 1, scope, scope, game == bad ? "SCOPE" : "READY");
+            if (used(game) == 0) scope.forEach(proof -> blocked.add(proof.account()));
+            else assertEquals("200", preview.decide(b.id, dto(independent)));
+        }
+        assertTrue(blocked.contains(account(a)));
+        assertEquals(0, used(bad));
+        assertEquals(1, used(good));
+        assertEquals("PROCESSING", jdbc.queryForObject(
+                "SELECT phase FROM account_removals WHERE account_id=?", String.class, account(a)));
+        response(good.request(b, independent), good, 200, true, "ACCEPTED", "UNVERIFIED");
+    }
+
+    @Test
+    void lockedAmbiguousFirstAndTwoDeleted() throws Exception {
+        players(true);
+        var model = comparison();
+        var game = new Game("NETWORK", 6, 6);
+        doReturn(FINISH.plusSeconds(5)).when(decisionClock).now();
+        for (Player who : List.of(a, b)) {
+            var body = game.body(who);
+            model.expectOrdinary(reference(model, game, who, body));
+            response(game.request(who, body), game, 201, true, who == a ? "PENDING_PEER" : "MATCHED",
+                    who == a ? "UNVERIFIED" : "PEER_CONFIRMED");
+        }
+        standings(DRAW, DRAW);
+        evaluate(model, game, 2, List.of(), List.of(), "FIRST");
+        for (Player who : List.of(a, b)) {
+            markDeleted(who);
+            error(read(game, who), 403);
+            error(game.request(who, game.body(who)), 403);
+            alias(who);
+            assertEquals(DRAW, readStats(who));
+        }
+        evaluate(model, game, 2, List.of(), List.of(), "FIRST");
+        assertEquals(0, used(game));
+    }
+
+    @Test
+    void lockedUnannouncedReceiptAtSameRevision() throws Exception {
+        players(true);
+        var model = comparison();
+        var game = new Game("NETWORK", 8, 4);
+        var body = game.body(a);
+        model.expectOrdinary(reference(model, game, a, body));
+        response(game.request(a, body), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        evaluate(model, game, 1, List.of(), List.of(), "READY");
+        // New synthetic orphan evidence. No UPDATE or DELETE of the original history.
+        jdbc.update("""
+                INSERT INTO unscored_game_submissions VALUES
+                (?,?,?,?,'BLUE',true,now(),now(),sha256('synthetic'),sha256('unverified'))
+                """, game.id, account(b), b.id, b.installation);
+        assertEquals(1L, revision(game));
+        evaluate(model, game, 1, List.of(), List.of(), "SCOPE");
+        assertEquals(1, used(game)); // only the earlier, historical observation
+        response(read(game, b), game, 200, false, "ACCEPTED", "UNVERIFIED");
+        response(game.request(a, body), game, 200, true, "PENDING_PEER", "UNVERIFIED");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,false,true", "false,false,true", "true,true,true", "false,true,true",
+            "true,false,false", "false,false,false", "true,true,false", "false,true,false"})
+    void lockedMissingProfileLink(boolean redFirst, boolean conflict, boolean damage) throws Exception {
+        players(true);
+        var model = comparison();
+        var game = new Game("NETWORK", 8, 4);
+        Player first = redFirst ? a : b;
+        Player second = redFirst ? b : a;
+        var one = seeded(game, first);
+        var two = seeded(game, second);
+        if (conflict) seat(two, 0).put("displayNameSnapshot", "Different");
+        model.expectOrdinary(reference(model, game, first, one));
+        model.expectOrdinary(reference(model, game, second, two));
+        response(game.request(first, one), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        String color = redFirst ? "BLUE" : "RED";
+        String lookup = "SELECT player_id FROM game_players WHERE game_id=? AND seat=? AND player_type='PROFILE'";
+        assertNull(jdbc.queryForObject(lookup, UUID.class, game.id, color));
+        response(game.request(second, two), game, 201, true, conflict ? "CONFLICTED" : "MATCHED",
+                conflict ? "CONFLICTED" : "PEER_CONFIRMED");
+        assertEquals(second.id, jdbc.queryForObject(lookup, UUID.class, game.id, color));
+        if (!damage) {
+            evaluate(model, game, 2, List.of(), List.of(), "READY");
+            assertEquals(1, used(game));
+            return;
+        }
+        String bodies = "SELECT to_jsonb(s)::text FROM game_submissions s WHERE game_id=? ORDER BY submission_id";
+        var original = jdbc.queryForList(bodies, String.class, game.id);
+        assertEquals(2, original.size());
+        assertEquals(1, jdbc.update("UPDATE game_players SET player_id=NULL WHERE game_id=? AND player_id=?",
+                game.id, second.id));
+        assertEquals(original, jdbc.queryForList(bodies, String.class, game.id));
+        assertEquals(2L, revision(game));
+        assertEquals(0, used(game));
+        evaluate(model, game, 2, List.of(), List.of(), "SEAT");
+        assertEquals(0, used(game));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void lockedReceiptDoesNotFillProfile(boolean receiptFirst) throws Exception {
+        players(true);
+        history(b);
+        var model = comparison();
+        var game = new Game("NETWORK", 8, 4);
+        var receipt = seeded(game, b);
+        var manifest = List.of(reference(model, game, b, receipt));
+        if (receiptFirst) {
+            response(game.request(b, receipt), game, 201, false, "ACCEPTED", "UNVERIFIED");
+            evaluate(model, game, 1, manifest, manifest, "READY");
+        }
+        var body = seeded(game, a);
+        model.expectOrdinary(reference(model, game, a, body));
+        response(game.request(a, body), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        if (!receiptFirst) response(game.request(b, receipt), game, 201, false, "ACCEPTED", "UNVERIFIED");
+        game.assertSeat("BLUE", null, "PROFILE", 4, "LOSS");
+        evaluate(model, game, 2, manifest, manifest, "READY");
+    }
+
+    @Test
+    void lockedAlreadyOccupiedProfile() throws Exception {
+        players(true);
+        var model = comparison();
+        var game = new Game("NETWORK", 8, 4);
+        var original = player(true);
+        var body = seeded(game, a);
+        var legacy = body.deepCopy();
+        seat(legacy, 1).put("playerId", original.id.toString());
+        var second = seeded(game, b);
+        model.expectOrdinary(reference(model, game, a, legacy));
+        model.expectOrdinary(reference(model, game, b, second));
+        response(game.request(a, body), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        // Recreate an archived first submission with an already occupied opponent seat.
+        String json = mapper.writeValueAsString(dto(legacy));
+        assertEquals(1, jdbc.update("""
+                UPDATE game_submissions SET payload=?::jsonb, payload_hash=sha256(convert_to(?,'UTF8'))
+                WHERE game_id=?
+                """, json, json, game.id));
+        assertEquals(1, jdbc.update("UPDATE game_players SET player_id=? WHERE game_id=? AND seat='BLUE'",
+                original.id, game.id));
+        response(game.request(b, second), game, 201, true, "MATCHED", "PEER_CONFIRMED");
+        game.assertSeat("BLUE", original.id, "PROFILE", 4, "LOSS");
+        evaluate(model, game, 2, List.of(), List.of(), "READY");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"MISSING_GAME", "BAD_TYPE", "NULL_BODY", "INCOMPLETE"})
+    void lockedIncompleteThenIndependent(String fault) throws Exception {
+        players(true);
+        var model = comparison();
+        var broken = new Game("NETWORK", 8, 4);
+        var body = seeded(broken, a);
+        model.expectOrdinary(reference(model, broken, a, body));
+        if (fault.equals("MISSING_GAME")) {
+            String json = mapper.writeValueAsString(dto(body));
+            jdbc.update("""
+                    INSERT INTO game_submissions VALUES (gen_random_uuid(),?,?,?,?,?::jsonb,
+                        sha256(convert_to(?,'UTF8')),'PENDING_PEER',now(),now())
+                    """, broken.id, account(a), a.id, a.installation, json, json);
+            jdbc.update("INSERT INTO game_history_revisions VALUES (?,1)", broken.id);
+            assertEquals(0, count(broken, "games"));
+        } else {
+            response(broken.request(a, body), broken, 201, true, "PENDING_PEER", "UNVERIFIED");
+            String bad = switch (fault) {
+                case "BAD_TYPE" -> "[]";
+                case "NULL_BODY" -> "null";
+                case "INCOMPLETE" -> "{}";
+                default -> throw new AssertionError();
+            };
+            assertEquals(1, jdbc.update("UPDATE game_submissions SET payload=?::jsonb WHERE game_id=?", bad, broken.id));
+        }
+        var good = new Game("NETWORK", 8, 4);
+        var next = good.body(b);
+        model.expectOrdinary(reference(model, good, b, next));
+        response(good.request(b, next), good, 201, true, "PENDING_PEER", "UNVERIFIED");
+        for (var game : List.of(broken, good)) {
+            assertEquals(0, used(game));
+            String expected = game == good ? "READY" : fault.equals("MISSING_GAME") ? "MISSING_GAME" : "BODY";
+            var replacement = evaluate(model, game, 1, List.of(), List.of(), expected);
+            if (game == broken) assertNull(replacement);
+            else assertEquals("200", replacement.decide(b.id, dto(next)));
+            assertEquals(game == good ? 1 : 0, used(game));
+        }
+        response(good.request(b, next), good, 200, true, "PENDING_PEER", "UNVERIFIED");
     }
 
     private final class Game {
