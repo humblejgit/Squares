@@ -33,6 +33,7 @@ public final class ConversionLab {
     public void install() {
         db.execute("""
                 CREATE SCHEMA IF NOT EXISTS lab;
+                CREATE TABLE IF NOT EXISTS lab.used(game uuid, generation bigint, backend int, tx bigint);
                 CREATE TABLE IF NOT EXISTS lab.ops(op uuid PRIMARY KEY, game uuid, key_id int, revision text, result text);
                 CREATE TABLE IF NOT EXISTS lab.parts(game uuid, slot text, packet text NOT NULL, PRIMARY KEY(game,slot));
                 CREATE TABLE IF NOT EXISTS lab.ready(game uuid PRIMARY KEY, revision text, key_id int, reader int,
@@ -102,14 +103,21 @@ public final class ConversionLab {
     }
 
     private Map<String, String> source(UUID game, int key) {
+        return source(game, key, db.queryForList("SELECT * FROM games WHERE game_id=?", game),
+                db.queryForList("SELECT * FROM game_submissions WHERE game_id=?", game),
+                db.queryForList("SELECT * FROM unscored_game_submissions WHERE game_id=?", game),
+                db.queryForList("SELECT * FROM game_players WHERE game_id=?", game));
+    }
+
+    private Map<String, String> source(UUID game, int key, List<Map<String, Object>> games,
+                                       List<Map<String, Object>> own, List<Map<String, Object>> receipts,
+                                       List<Map<String, Object>> players) {
         require(keys.contains(key), "KEY");
         require(readers.contains(1), "READER");
         var parts = new TreeMap<String, String>();
         var owners = new HashSet<UUID>();
         var seats = new HashSet<String>();
-        var games = db.queryForList("SELECT * FROM games WHERE game_id=?", game);
-        var own = db.queryForList("SELECT * FROM game_submissions WHERE game_id=?", game);
-        var receipts = db.queryForList("SELECT * FROM unscored_game_submissions WHERE game_id=?", game);
+        require(players.size() == (games.isEmpty() ? 0 : 2), "SEATS");
         for (var row : java.util.stream.Stream.concat(own.stream(), receipts.stream()).toList()) {
             UUID owner = (UUID) row.get("submitted_by_player_id");
             require(owners.add(owner) && db.queryForObject("""
@@ -149,8 +157,8 @@ public final class ConversionLab {
             }
             require(matches(raw, mapper.writeValueAsString(dto), hash), "HASH");
             require(dto.mode().name().equals("NETWORK") && seats.add(dto.submittedBySeat().name()), "SEAT");
-            require(db.queryForObject("SELECT count(*) FROM game_players WHERE game_id=? AND seat=? AND player_id=?",
-                    Integer.class, game, dto.submittedBySeat().name(), owner) == 1, "SEAT");
+            require(players.stream().filter(p -> dto.submittedBySeat().name().equals(p.get("seat"))
+                    && owner.equals(p.get("player_id"))).count() == 1, "SEAT");
             add(parts, game, owner, OWN, key, hash, raw);
             String projection = HistoricalFormats.canonical(mapper, dto);
             if (owner.equals(author)) {
@@ -158,24 +166,115 @@ public final class ConversionLab {
                 require(matches(canonical, projection, ch), "PEER");
                 add(parts, game, owner, PEER, key, ch, canonical);
                 for (var p : dto.players()) {
-                    require(db.queryForObject("""
-                            SELECT count(*) FROM game_players WHERE game_id=? AND seat=? AND player_type=?
-                            AND display_name_snapshot=? AND score=? AND thinking_seconds=? AND outcome=?
-                            """, Integer.class, game, p.seat().name(), p.playerType().name(), p.displayNameSnapshot().trim(),
-                            p.score(), p.thinkingSeconds(), p.outcome().name()) == 1, "SNAPSHOT");
+                    require(players.stream().filter(s -> p.seat().name().equals(s.get("seat"))
+                            && p.playerType().name().equals(s.get("player_type"))
+                            && p.displayNameSnapshot().trim().equals(s.get("display_name_snapshot"))
+                            && Objects.equals(p.score(), s.get("score"))
+                            && Objects.equals(p.thinkingSeconds(), s.get("thinking_seconds"))
+                            && p.outcome().name().equals(s.get("outcome"))).count() == 1, "SNAPSHOT");
                 }
             } else {
-                agrees = new GameSubmissionRepository(db).sameCanonicalData(game, projection);
+                agrees = Boolean.TRUE.equals(db.queryForObject("""
+                        SELECT (?::jsonb - 'coreVersion') = (?::jsonb - 'coreVersion')
+                        """, Boolean.class, canonical, projection));
             }
         }
-        require(db.queryForObject("SELECT count(player_id) FROM game_players WHERE game_id=?", Integer.class, game)
-                == own.size(), "OCCUPANCY");
+        require(players.stream().filter(p -> p.get("player_id") != null).count() == own.size(), "OCCUPANCY");
         String state = own.size() == 1 ? "PENDING_PEER" : agrees ? "MATCHED" : "CONFLICTED";
         String check = own.size() == 1 ? "UNVERIFIED" : agrees ? "PEER_CONFIRMED" : "CONFLICTED";
         require(check.equals(g.get("verification_status")) && own.stream().allMatch(r -> state.equals(r.get("status"))),
                 "STATE");
         return parts;
     }
+    // Only the test adapter translates the typed production snapshot into the 3f verifier's input.
+    private Map<String, Object> fields(Record row) {
+        var result = new LinkedHashMap<String, Object>();
+        for (var field : row.getClass().getRecordComponents()) {
+            String name = field.getName().replaceAll("([A-Z])", "_$1").toLowerCase(Locale.ROOT);
+            try {
+                Object value = field.getAccessor().invoke(row);
+                result.put(name, value instanceof java.time.Instant time ? java.sql.Timestamp.from(time) : value);
+            } catch (ReflectiveOperationException e) {
+                throw new AssertionError("Unreadable test projection");
+            }
+        }
+        return result;
+    }
+
+    private List<Map<String, Object>> checkRows(UUID game, List<? extends Record> loaded, String table, String order) {
+        var expected = db.queryForList("SELECT * FROM " + table + " WHERE game_id=? ORDER BY " + order, game);
+        var actual = loaded.stream().map(this::fields).toList();
+        if (actual.size() != expected.size()) throw new AssertionError(table + " count");
+        for (int i = 0; i < actual.size(); i++) {
+            var row = actual.get(i);
+            var reference = expected.get(i);
+            if (!row.keySet().equals(reference.keySet())) throw new AssertionError(table + " columns");
+            if (!loaded.get(i).toString().endsWith("[redacted]")) throw new AssertionError("Unsafe rendering");
+            for (String column : row.keySet()) {
+                Object value = reference.get(column);
+                if (column.equals("payload") || column.equals("canonical_payload")) value = value.toString();
+                if (!Objects.deepEquals(value, row.get(column))) throw new AssertionError(table + "." + column);
+            }
+            require(game.equals(row.get("game_id")), "UUID");
+        }
+        return actual;
+    }
+
+    public enum Step { READ, VERIFY, OMIT_SEAT, FAIL_AFTER_WRITE }
+
+    public String inspect(org.springframework.context.ApplicationContext context, UUID id, long revision,
+                          UUID prepared, Step step, Consumer<String> hook) {
+        var outcome = new java.util.concurrent.atomic.AtomicReference<String>();
+        try {
+            context.getBean(LockedGameHistory.class).process(id, revision, loaded -> {
+                try {
+                    require(id.equals(loaded.gameId()) && revision == loaded.revision(), "IDENTITY");
+                    if (!loaded.toString().equals("Source[redacted]")) throw new AssertionError("Unsafe source");
+                    var games = checkRows(id, loaded.games(), "games", "game_id");
+                    var own = checkRows(id, loaded.submissions(), "game_submissions", "submission_id");
+                    var seats = checkRows(id, loaded.seats(), "game_players", "seat COLLATE \"C\"");
+                    var receipts = checkRows(id, loaded.receipts(), "unscored_game_submissions", "submitted_by_player_id");
+                    if (step == Step.READ) {
+                        outcome.set("READ:" + games.size() + ":" + own.size() + ":" + seats.size() + ":" + receipts.size());
+                        return;
+                    }
+                    require(id.equals(prepared), "FOREIGN");
+                    var headers = db.queryForList("SELECT * FROM lab.ready WHERE game=?", prepared);
+                    require(headers.size() == 1, "HEADER");
+                    var header = headers.getFirst();
+                    require(Long.valueOf(revision).equals(header.get("source_revision")), "BOUND_REVISION");
+                    require(Integer.valueOf(1).equals(header.get("reader")), "READER");
+                    // Negative control: the underlying rows and the old digest remain intact.
+                    if (step == Step.OMIT_SEAT) seats = seats.subList(1, seats.size());
+                    var expected = source(id, (int) header.get("key_id"), games, own, receipts, seats);
+                    var packets = stored(prepared);
+                    require(expected.keySet().equals(packets.keySet()), "PARTS");
+                    require(expected.equals(packets), "PACKET");
+                    require(digest(id, false).equals(header.get("revision")), "DIGEST");
+                } catch (Stop invalid) {
+                    outcome.set(invalid.getMessage());
+                    return;
+                }
+                Long tx = db.queryForObject("SELECT txid_current()", Long.class);
+                hook.accept("CHECKED");
+                int inserted = db.update("""
+                        INSERT INTO lab.used SELECT ?,?,pg_backend_pid(),txid_current()
+                        WHERE txid_current()=?
+                        """, id, revision, tx);
+                if (inserted != 1) throw new AssertionError("Transaction changed");
+                hook.accept("WRITTEN");
+                if (step == Step.FAIL_AFTER_WRITE) throw new IllegalStateException("synthetic private detail");
+                outcome.set("USED");
+            });
+            return Objects.requireNonNull(outcome.get());
+        } catch (LockedGameHistory.Rejected rejected) {
+            if (rejected.getCause() != null || !rejected.getMessage().equals(rejected.reason.name())) {
+                throw new AssertionError("Unsafe rejection");
+            }
+            return rejected.reason.name();
+        }
+    }
+
     private Map<String, String> stored(UUID game) {
         var result = new TreeMap<String, String>();
         db.query("SELECT slot,packet FROM lab.parts WHERE game=?", rs -> {

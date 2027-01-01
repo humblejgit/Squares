@@ -3,6 +3,7 @@ package cz.humblej.squares.server.identity;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import cz.humblej.squares.server.submission.ConversionLab.Step;
 import cz.humblej.squares.server.submission.ConversionLab;
 import java.sql.Timestamp;
 import java.time.Instant;
@@ -2357,13 +2358,362 @@ class CasualScoringIntegrationTest {
         assertEquals(replay ? null : LOSS, readStats(b));
     }
 
+    private String inspect(ConversionLab lab, Game game, long expected, Step step) {
+        return lab.inspect(applicationContext, game.id, expected, game.id, step, ignored -> {});
+    }
+
+    private int used(Game game) {
+        return jdbc.queryForObject("SELECT count(*) FROM lab.used WHERE game=?", Integer.class, game.id);
+    }
+
+    private void prepareLocked(ConversionLab lab, Game game) {
+        assertEquals("READY", lab.run(UUID.randomUUID(), game.id, 1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"PENDING_PEER", "MATCHED", "CONFLICTED", "LOCAL", "COMPUTER"})
+    void lockedRows(String variant) throws Exception {
+        players(true);
+        var lab = lab();
+        var other = pending(b);
+        boolean single = variant.equals("LOCAL") || variant.equals("COMPUTER");
+        var game = new Game(single ? variant : "NETWORK", 8, 4);
+        response(game.request(a, seeded(game, a)), game, 201, true,
+                single ? "ACCEPTED" : "PENDING_PEER", "UNVERIFIED");
+        boolean paired = variant.equals("MATCHED") || variant.equals("CONFLICTED");
+        if (paired) {
+            var reply = seeded(game, b);
+            if (variant.equals("CONFLICTED")) seat(reply, 0).put("displayNameSnapshot", "Different");
+            response(game.request(b, reply), game, 201, true, variant,
+                    variant.equals("MATCHED") ? "PEER_CONFIRMED" : "CONFLICTED");
+        }
+        var original = allRows(game);
+        long version = paired ? 2L : 1L;
+        assertEquals(paired ? "READ:1:2:2:0" : "READ:1:1:2:0", inspect(lab, game, version, Step.READ));
+        if (!single) {
+            prepareLocked(lab, game);
+            assertEquals("USED", inspect(lab, game, version, Step.VERIFY));
+        }
+        assertEquals(single ? 0 : 1, used(game));
+        assertEquals(0, used(other));
+        assertEquals(original, allRows(game));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ONLY", "FIRST", "LAST"})
+    void lockedReceipt(String order) throws Exception {
+        players(true);
+        var lab = lab();
+        history(a);
+        var game = new Game("NETWORK", 8, 4);
+        var body = seeded(game, a);
+        if (order.equals("LAST")) {
+            response(game.request(b, seeded(game, b)), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        }
+        response(game.request(a, body), game, 201, false, "ACCEPTED", "UNVERIFIED");
+        if (order.equals("FIRST")) {
+            response(game.request(b, seeded(game, b)), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        }
+        boolean only = order.equals("ONLY");
+        long version = only ? 1L : 2L;
+        assertEquals(only ? "READ:0:0:0:1" : "READ:1:1:2:1", inspect(lab, game, version, Step.READ));
+        assertEquals("RECEIPT", lab.run(UUID.randomUUID(), game.id, 1));
+        lab.witness(game.id, a.id, dto(body));
+        prepareLocked(lab, game);
+        var original = allRows(game);
+        assertEquals("USED", inspect(lab, game, version, Step.VERIFY));
+        assertEquals(1, jdbc.update("DELETE FROM lab.witness WHERE game=?", game.id));
+        assertEquals("RECEIPT", inspect(lab, game, version, Step.VERIFY));
+        assertEquals(1, used(game));
+        assertEquals(original, allRows(game));
+    }
+
+    @Test
+    void lockedInvalid() throws Exception {
+        players(true);
+        var lab = lab();
+        var game = pending(a);
+        var other = pending(b);
+        prepareLocked(lab, game);
+        prepareLocked(lab, other);
+        assertEquals("INVALID_REVISION", inspect(lab, game, 0, Step.VERIFY));
+        assertEquals("INVALID_REVISION", inspect(lab, game, -1, Step.VERIFY));
+        assertEquals("STALE", inspect(lab, game, 2, Step.VERIFY));
+        assertEquals("FOREIGN", lab.inspect(applicationContext, game.id, 1, other.id, Step.VERIFY, s -> {}));
+        var empty = new Game("NETWORK", 8, 4);
+        assertEquals("MISSING_REVISION", inspect(lab, empty, 1, Step.VERIFY));
+        jdbc.update("INSERT INTO game_history_revisions VALUES (?,1)", empty.id);
+        assertEquals("EMPTY", inspect(lab, empty, 1, Step.VERIFY));
+        jdbc.update("DELETE FROM game_history_revisions WHERE game_id=?", game.id);
+        assertEquals("MISSING_REVISION", inspect(lab, game, 1, Step.VERIFY));
+        assertEquals(0, used(game) + used(other) + used(empty));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"HASH", "HEADER", "PARTS", "PACKET", "OWNER", "SNAPSHOT", "DIGEST", "SEATS"})
+    void lockedCorruption(String reason) throws Exception {
+        players(true);
+        var lab = lab();
+        var game = pending(a);
+        prepareLocked(lab, game);
+        switch (reason) {
+            case "HASH" -> jdbc.update("UPDATE game_submissions SET payload_hash=sha256('wrong') WHERE game_id=?", game.id);
+            case "HEADER" -> jdbc.update("DELETE FROM lab.ready WHERE game=?", game.id);
+            case "PARTS" -> jdbc.update("DELETE FROM lab.parts WHERE game=? AND slot LIKE 'PEER:%'", game.id);
+            case "PACKET" -> jdbc.update("UPDATE lab.parts SET packet='{}' WHERE game=? AND slot LIKE 'OWN:%'", game.id);
+            case "OWNER" -> jdbc.update("UPDATE game_submissions SET submitted_by_player_id=? WHERE game_id=?", b.id, game.id);
+            case "SNAPSHOT" -> jdbc.update("UPDATE game_players SET display_name_snapshot='Altered' WHERE game_id=?", game.id);
+            case "DIGEST" -> jdbc.update("UPDATE games SET updated_at=updated_at+interval '1 second' WHERE game_id=?", game.id);
+            case "SEATS" -> assertTrue(lab.ready(game.id));
+            default -> throw new AssertionError();
+        }
+        assertEquals(1L, revision(game));
+        var before = allRows(game);
+        assertEquals(reason, inspect(lab, game, 1, reason.equals("SEATS") ? Step.OMIT_SEAT : Step.VERIFY));
+        assertEquals(0, used(game));
+        assertEquals(before, allRows(game));
+        if (reason.equals("SEATS")) assertEquals("USED", inspect(lab, game, 1, Step.VERIFY));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {java.sql.Connection.TRANSACTION_REPEATABLE_READ, java.sql.Connection.TRANSACTION_SERIALIZABLE})
+    void lockedOuterSnapshot(int isolation) throws Exception {
+        players(true);
+        var lab = lab();
+        var game = pending(a);
+        prepareLocked(lab, game);
+        var tx = new org.springframework.transaction.support.TransactionTemplate(
+                applicationContext.getBean(org.springframework.transaction.PlatformTransactionManager.class));
+        tx.setIsolationLevel(isolation);
+        tx.setTimeout(30);
+        tx.executeWithoutResult(status -> {
+            assertEquals(1L, revision(game));
+            assertEquals("UNSUPPORTED_TRANSACTION", inspect(lab, game, 1, Step.VERIFY));
+            status.setRollbackOnly();
+        });
+        assertEquals(0, used(game));
+        assertEquals("USED", inspect(lab, game, 1, Step.VERIFY));
+    }
+
+    @Test
+    void lockedRollbackAndRetry() throws Exception {
+        players(true);
+        var game = pending(a);
+        var lab = lab();
+        prepareLocked(lab, game);
+        var pause = new Pause();
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var bad = pool.submit(() -> lab.inspect(applicationContext, game.id, 1, game.id,
+                    Step.FAIL_AFTER_WRITE, phase -> {
+                        if (phase.equals("WRITTEN")) {
+                            assertEquals(1, used(game));
+                            pause.hold(pid());
+                        }
+                    }));
+            try {
+                int holder = pause.locked.get(15, TimeUnit.SECONDS);
+                assertEquals(0, used(game));
+                var retry = pool.submit(() -> inspect(lab, game, 1, Step.VERIFY));
+                waiter(holder);
+                pause.release.complete(true);
+                assertEquals("PROCESSING", bad.get(15, TimeUnit.SECONDS));
+                assertEquals("USED", retry.get(15, TimeUnit.SECONDS));
+                assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM lab.used WHERE game=? AND backend=?",
+                        Integer.class, game.id, holder));
+            } finally {
+                pause.release.complete(true);
+            }
+        }
+        assertEquals(1, used(game));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void lockedReaderFirst(boolean rollback, boolean conflict) throws Exception {
+        players(true);
+        var lab = lab();
+        var game = pending(a);
+        prepareLocked(lab, game);
+        var reply = seeded(game, b);
+        if (conflict) seat(reply, 0).put("displayNameSnapshot", "Changed");
+        var checked = new Pause();
+        var written = new Pause();
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var reader = pool.submit(() -> lab.inspect(applicationContext, game.id, 1, game.id,
+                    rollback ? Step.FAIL_AFTER_WRITE : Step.VERIFY,
+                    phase -> (phase.equals("CHECKED") ? checked : written).hold(pid())));
+            try {
+                int holder = checked.locked.get(15, TimeUnit.SECONDS);
+                var put = pool.submit(() -> game.request(b, reply));
+                int blocked = waiter(holder);
+                assertEquals(0, used(game));
+                checked.release.complete(true);
+                assertEquals(holder, written.locked.get(15, TimeUnit.SECONDS));
+                assertEquals(blocked, waiter(holder));
+                assertEquals(0, used(game));
+                assertEquals(1L, revision(game));
+                written.release.complete(true);
+                assertEquals(rollback ? "PROCESSING" : "USED", reader.get(15, TimeUnit.SECONDS));
+                response(put.get(15, TimeUnit.SECONDS), game, 201, true,
+                        conflict ? "CONFLICTED" : "MATCHED", conflict ? "CONFLICTED" : "PEER_CONFIRMED");
+            } finally {
+                checked.release.complete(true);
+                written.release.complete(true);
+            }
+        }
+        assertEquals(rollback ? 0 : 1, used(game));
+        assertEquals(2L, revision(game));
+        assertEquals("STALE", inspect(lab, game, 1, Step.VERIFY));
+        assertEquals("BOUND_REVISION", inspect(lab, game, 2, Step.VERIFY));
+        prepareLocked(lab, game);
+        response(game.request(b, reply), game, 200, true, conflict ? "CONFLICTED" : "MATCHED",
+                conflict ? "CONFLICTED" : "PEER_CONFIRMED");
+        error(game.request(b, reverse(reply)), 409);
+        assertEquals("USED", inspect(lab, game, 2, Step.VERIFY));
+        assertEquals(rollback ? 1 : 2, used(game));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,1,STALE", "false,2,READ:1:2:2:0", "true,1,READ:1:1:2:0"})
+    void lockedPutFirst(boolean rollback, long expected, String result) throws Exception {
+        players(true);
+        var lab = lab();
+        var game = pending(a);
+        prepareLocked(lab, game);
+        var pause = new Pause();
+        var tx = new org.springframework.transaction.support.TransactionTemplate(
+                applicationContext.getBean(org.springframework.transaction.PlatformTransactionManager.class));
+        tx.setTimeout(30);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var put = pool.submit(() -> tx.execute(status -> {
+                try {
+                    response(game.request(b, seeded(game, b)), game, 201, true, "MATCHED", "PEER_CONFIRMED");
+                    assertEquals(2L, revision(game));
+                    pause.hold(pid());
+                    if (rollback) status.setRollbackOnly();
+                    return true;
+                } catch (Exception ex) {
+                    throw new IllegalStateException(ex);
+                }
+            }));
+            try {
+                int holder = pause.locked.get(15, TimeUnit.SECONDS);
+                var read = pool.submit(() -> inspect(lab, game, expected, Step.READ));
+                waiter(holder);
+                assertEquals(1L, revision(game));
+                pause.release.complete(true);
+                assertTrue(put.get(15, TimeUnit.SECONDS));
+                assertEquals(result, read.get(15, TimeUnit.SECONDS));
+            } finally {
+                pause.release.complete(true);
+            }
+        }
+        assertEquals(rollback ? 1L : 2L, revision(game));
+        assertEquals(rollback ? "USED" : "STALE", inspect(lab, game, 1, Step.VERIFY));
+        assertEquals(rollback ? 1 : 0, used(game));
+    }
+
+    @Test
+    void lockedCollisionAndIndependentGame() throws Exception {
+        players(true);
+        var lab = lab();
+        var first = pending(a);
+        long high = first.id.getMostSignificantBits();
+        long low = first.id.getLeastSignificantBits();
+        var collision = new Game(new UUID(high ^ 1, low ^ 1), "NETWORK", 8, 4);
+        var other = new Game(new UUID(high ^ 1, low), "NETWORK", 8, 4);
+        for (var game : List.of(collision, other)) {
+            response(game.request(b, seeded(game, b)), game, 201, true, "PENDING_PEER", "UNVERIFIED");
+        }
+        for (var game : List.of(first, collision, other)) prepareLocked(lab, game);
+        var pause = new Pause();
+        try (var pool = Executors.newFixedThreadPool(3)) {
+            var reader = pool.submit(() -> lab.inspect(applicationContext, first.id, 1, first.id, Step.VERIFY,
+                    phase -> { if (phase.equals("CHECKED")) pause.hold(pid()); }));
+            try {
+                int holder = pause.locked.get(15, TimeUnit.SECONDS);
+                var queued = pool.submit(() -> inspect(lab, collision, 1, Step.VERIFY));
+                waiter(holder);
+                var independent = pool.submit(() -> inspect(lab, other, 1, Step.VERIFY));
+                assertEquals("USED", independent.get(10, TimeUnit.SECONDS));
+                assertEquals(0, used(first) + used(collision));
+                pause.release.complete(true);
+                assertEquals("USED", reader.get(15, TimeUnit.SECONDS));
+                assertEquals("USED", queued.get(15, TimeUnit.SECONDS));
+            } finally {
+                pause.release.complete(true);
+            }
+        }
+        for (var game : List.of(first, collision, other)) assertEquals(1, used(game));
+    }
+
+    @Test
+    void lockedOuterRollbackOnly() throws Exception {
+        players(true);
+        var lab = lab();
+        var game = pending(a);
+        prepareLocked(lab, game);
+        var tx = new org.springframework.transaction.support.TransactionTemplate(
+                applicationContext.getBean(org.springframework.transaction.PlatformTransactionManager.class));
+        tx.setTimeout(30);
+        org.junit.jupiter.api.Assertions.assertThrows(org.springframework.transaction.UnexpectedRollbackException.class,
+                () -> tx.executeWithoutResult(status -> {
+                    int outer = pid();
+                    assertEquals("PROCESSING", lab.inspect(applicationContext, game.id, 1, game.id,
+                            Step.FAIL_AFTER_WRITE, phase -> assertEquals(outer, pid())));
+                    assertEquals(1, used(game));
+                    assertTrue(status.isRollbackOnly());
+                }));
+        assertEquals(0, used(game));
+        assertEquals("USED", inspect(lab, game, 1, Step.VERIFY));
+    }
+
+    @Test
+    void lockedUncooperativeSql() throws Exception {
+        players(true);
+        var lab = lab();
+        var game = pending(a);
+        prepareLocked(lab, game);
+        var pause = new Pause();
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var reader = pool.submit(() -> lab.inspect(applicationContext, game.id, 1, game.id, Step.VERIFY,
+                    phase -> { if (phase.equals("CHECKED")) pause.hold(pid()); }));
+            try {
+                int holder = pause.locked.get(15, TimeUnit.SECONDS);
+                // Test-only metadata change. Bypasses both lockGame and advanceHistory.
+                var outsider = pool.submit(() -> lab.transaction(() -> {
+                    assertEquals(1, jdbc.update("UPDATE games SET updated_at=updated_at+interval '1 second' WHERE game_id=?",
+                            game.id));
+                    return pid();
+                }));
+                int writer = outsider.get(10, TimeUnit.SECONDS);
+                assertTrue(writer != holder);
+                System.out.println("BYPASS reader=" + holder + " writer=" + writer);
+                assertEquals(1L, revision(game));
+                assertEquals(0, used(game));
+                pause.release.complete(true);
+                // Intentional reproduction: a cooperating PUT could not have committed here.
+                assertEquals("USED", reader.get(15, TimeUnit.SECONDS));
+            } finally {
+                pause.release.complete(true);
+            }
+        }
+        assertEquals("DIGEST", inspect(lab, game, 1, Step.VERIFY));
+        assertEquals(1, used(game));
+    }
+
     private final class Game {
-        private final UUID id = UUID.randomUUID();
+        private final UUID id;
         private final String mode;
         private final int red;
         private final int blue;
 
         Game(String mode, int red, int blue) {
+            this(UUID.randomUUID(), mode, red, blue);
+        }
+
+        Game(UUID id, String mode, int red, int blue) {
+            this.id = id;
             this.mode = mode;
             this.red = red;
             this.blue = blue;
