@@ -1201,6 +1201,47 @@ class AccountBlocksMigrationTest {
         rejects("23514", () -> db.update("INSERT INTO game_history_revisions VALUES (?,0)", UUID.randomUUID()));
     }
 
+    @Test
+    void restoreArchives() throws Exception {
+        String directory = System.getProperty("squares.test.archiveDir");
+        var db = database("restore_source");
+        if (directory != null) {
+            admin.execute("CREATE DATABASE restore_identity OWNER identity_app");
+            run("psql", "-U", POSTGRES.getUsername(), "-d", "restore_identity", "-v", "ON_ERROR_STOP=1", "-c",
+                    "SET ROLE identity_app; CREATE TABLE realm(name text, enabled boolean); INSERT INTO realm VALUES ('squares',true)");
+        }
+        for (String stage : List.of("8", "9", "9full", "10full", "10")) {
+            if (stage.equals("10")) db = database("restore_empty");
+            var migrations = flyway(db, stage.replace("full", ""));
+            migrations.migrate();
+            migrations.validate();
+            if (stage.equals("9full")) {
+                Owner a = owner(db, "fixturea");
+                Owner b = owner(db, "fixtureb");
+                UUID mixed = UUID.randomUUID();
+                ordinary(db, UUID.randomUUID(), a, null, "UNVERIFIED");
+                receipt(db, UUID.randomUUID(), b);
+                ordinary(db, mixed, a, null, "UNVERIFIED");
+                receipt(db, mixed, b);
+            }
+            if (stage.equals("10full")) {
+                assertEquals(3, db.update("UPDATE game_history_revisions SET revision=17 WHERE revision=1"));
+            }
+            if (directory != null) {
+                System.out.println("Export " + stage + db.queryForList("""
+                        SELECT installed_rank, version, script, checksum FROM flyway_schema_history
+                        WHERE success ORDER BY installed_rank
+                        """));
+                String name = "restore" + stage;
+                pair(name, db.queryForObject("SELECT current_database()", String.class), "restore_identity");
+                try (var output = java.nio.file.Files.newOutputStream(java.nio.file.Path.of(directory, name + ".tar"),
+                        java.nio.file.StandardOpenOption.CREATE_NEW)) {
+                    POSTGRES.copyFileFromContainer("/tmp/" + name + ".tar", input -> input.transferTo(output));
+                }
+            }
+        }
+    }
+
     private Owner owner(JdbcTemplate db, String handle) {
         Owner o = new Owner(account(db, "ACTIVE"), UUID.randomUUID(), UUID.randomUUID());
         db.update("INSERT INTO player_identities VALUES (?,?,now(),now())", o.player, o.account);

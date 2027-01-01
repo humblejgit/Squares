@@ -67,23 +67,54 @@ check_archive() {
 }
 check_pair() {
     local name=$1 input=$2 expected=$3 result=0
+    # Record only the disposable container launched by this invocation.
+    export RESTORE_ID="$tmp/restore.id"
+    : > "$RESTORE_ID"
     if [[ $input == stdin ]]; then
         bash "$tmp/restore-test.sh" - < "$tmp/pair.tar" > "$tmp/result" 2>&1 || result=$?
     else
         bash "$tmp/restore-test.sh" pair.tar > "$tmp/result" 2>&1 || result=$?
     fi
     echo "$name ($input) exit $result"
+    if [[ -s $RESTORE_ID ]]; then
+        local id
+        read -r id < "$RESTORE_ID"
+        [[ $id =~ ^[0-9a-f]{64}$ ]]
+        for attempt in {1..20}; do
+            [[ -z $(docker ps -aq --filter "id=$id") ]] && break
+            sleep 1
+        done
+        [[ -z $(docker ps -aq --filter "id=$id") ]] || { echo "Restore container remains" >&2; exit 1; }
+    elif [[ $expected != manifest ]]; then
+        echo "Restore did not start" >&2; exit 1
+    fi
     if [[ $expected == pass ]]; then
         if [[ $result == 0 ]] && grep -q 'Both database restores passed' "$tmp/result" &&
-            grep -q '^ROLLBACK' "$tmp/result"; then return; fi
-    elif [[ $result != 0 ]] && grep -Fq "$expected" "$tmp/result"; then
+            grep -q '^Probe rollback verified' "$tmp/result" && grep -q '^ROLLBACK' "$tmp/result"; then return; fi
+    elif [[ $expected == manifest && $result == 1 && ! -s $RESTORE_ID ]]; then
+        return
+    elif [[ $result == 3 ]] && grep -Fq "$expected" "$tmp/result"; then
         return
     fi
     cat "$tmp/result" >&2
     failures=$((failures+1))
 }
 
+docker() {
+    if [[ $1 == run ]]; then
+        command docker "$@" | tee "$RESTORE_ID"
+    else
+        command docker "$@"
+    fi
+}
+export -f docker
 check_archive V3 file pass
+(cd "$tmp" && sha256sum squares.dump > SHA256SUMS && tar -cf pair.tar squares.dump identity_db.dump SHA256SUMS)
+check_pair partialManifest file manifest
+(cd "$tmp" && sha256sum squares.dump identity_db.dump > SHA256SUMS &&
+    printf x >> identity_db.dump && tar -cf pair.tar squares.dump identity_db.dump SHA256SUMS)
+check_pair badIdentity stdin manifest
+docker exec "$container" pg_dump -U postgres -Fc --no-acl identity_db > "$tmp/identity_db.dump"
 {
     echo 'SET ROLE squares; BEGIN;'
     cat "$identity/V4__create_account_blocks.sql"
@@ -241,8 +272,95 @@ reset_source
 } | sql squares
 check_archive V8withV7 file 'Blocked revoke policy mismatch'
 
-# Optional archive exported by AccountBlocksMigrationTest with real Flyway metadata.
-if [[ -n ${1:-} ]]; then
+# Continue from the valid blocked V8, never from the preceding damaged copy.
+reset_source
+for level in 9 10; do
+    if [[ $level == 9 ]]; then
+        script=V9__prepare_account_removal.sql
+        checksum=-1038607319
+    else
+        script=V10__track_game_history_revisions.sql
+        checksum=2106309695
+    fi
+    {
+        echo 'SET ROLE squares; BEGIN;'
+        cat "$games/$script"
+        echo "INSERT INTO flyway_schema_history VALUES ($level,'$level','SQL','$script',$checksum,true); COMMIT;"
+    } | sql squares
+    sql postgres <<< 'DROP DATABASE pristine; CREATE DATABASE pristine TEMPLATE squares OWNER squares;'
+    check_archive "V${level}blocked" stdin pass
+    fault "V${level}checksum" "UPDATE flyway_schema_history SET checksum=0 WHERE version='$level';" 'Unexpected Flyway history'
+    fault "V${level}objects" "DELETE FROM flyway_schema_history WHERE version='$level';" "Unexpected V$level"
+    fault "V${level}oldGuard" 'DROP TRIGGER installation_events_immutable ON installation_events;' 'Incomplete V7 protections'
+    fault "V${level}aliasTrigger" 'ALTER TABLE removal_aliases DISABLE TRIGGER keep_alias;' 'Invalid V9 trigger or function'
+    reset_source
+    {
+        echo 'SET ROLE squares;'
+        sed -n '/^CREATE FUNCTION public.installation_transition(/,/^\$transition\$;$/p' "$identity/V7__installation_events.sql" |
+            sed 's/^CREATE FUNCTION/CREATE OR REPLACE FUNCTION/'
+    } | sql squares
+    check_archive "V${level}withV7" file 'Blocked revoke policy mismatch'
+    fault "V${level}negative" 'ALTER TABLE reserved_handles DROP CONSTRAINT reserved_handles_key_version_check,
+        ADD CHECK (key_version <> 0);' 'V9 accepted invalid reservation'
+    for edge in wide start; do
+        bounds='rank_from,rank_to+1 AS rank_to'
+        if [[ $edge == start ]]; then bounds='rank_from-1 AS rank_from,rank_to'; fi
+        fault "V${level}$edge" "ALTER VIEW casual_public_standings RENAME TO valid_standings;
+            CREATE VIEW casual_public_standings AS SELECT row_no,$bounds,player_id,handle,display_name,
+                revision,created_at,games,wins,draws,losses,total_score FROM valid_standings;" 'Invalid V9 public standings'
+    done
+    reset_source
+    if [[ $level == 9 ]]; then
+        fault V9owner 'ALTER TABLE removal_aliases DROP CONSTRAINT removal_aliases_player_id_account_id_fkey;' 'Incomplete V9 keys or ownership'
+        fault V9length 'ALTER TABLE reserved_handles DROP CONSTRAINT reserved_handles_handle_mac_check;' 'V9 accepted invalid reservation'
+        fault V9version 'ALTER TABLE reserved_handles DROP CONSTRAINT reserved_handles_key_version_check;' 'V9 accepted invalid reservation'
+        fault V9rank "ALTER VIEW casual_public_standings RENAME TO valid_standings;
+            CREATE VIEW casual_public_standings AS
+            SELECT row_no,rank_from,rank_from AS rank_to,player_id,handle,display_name,
+                revision,created_at,games,wins,draws,losses,total_score FROM valid_standings;" 'Invalid V9 public standings'
+        reset_source
+        sql squares <<'SQL'
+SET ROLE squares;
+INSERT INTO games SELECT gen_random_uuid(),'{}',sha256('game'),'UNVERIFIED',false,now(),now(),now(),now();
+INSERT INTO games SELECT game_id,'{}',sha256('mixed'),'UNVERIFIED',false,now(),now(),now(),now()
+    FROM unscored_game_submissions;
+INSERT INTO unscored_game_submissions SELECT gen_random_uuid(),submitted_by_account_id,submitted_by_player_id,
+    installation_id,'RED',true,now(),now(),payload_hash,semantic_payload_hash FROM unscored_game_submissions;
+SQL
+    fi
+done
+fault V10gap "DELETE FROM flyway_schema_history WHERE version='8';" 'Unexpected Flyway history'
+fault V10duplicate "INSERT INTO flyway_schema_history SELECT * FROM flyway_schema_history WHERE version='9';" 'Unexpected Flyway history'
+fault V10failed "UPDATE flyway_schema_history SET success=false WHERE version='9';" 'Unexpected Flyway history'
+fault V11 "INSERT INTO flyway_schema_history VALUES(11,'11','SQL','V11__future.sql',1,true);" 'Unexpected Flyway history'
+fault V10missing 'DROP TABLE game_history_revisions;' 'Missing V10 table'
+fault V10weak 'ALTER TABLE game_history_revisions DROP CONSTRAINT game_history_revisions_revision_check,
+    ADD CHECK (true);' 'Incomplete V10 protections'
+# NOT VALID still marks the attribute NOT NULL, even with an older NULL row.
+nullable='ALTER TABLE game_history_revisions ALTER COLUMN revision DROP NOT NULL;'
+delayed='ALTER TABLE game_history_revisions ADD CONSTRAINT delayed NOT NULL revision NOT VALID;'
+fault V10nullable "$nullable" 'Incomplete V10 protections'
+fault V10pending "$nullable $delayed" 'Incomplete V10 protections'
+fault V10null "$nullable UPDATE game_history_revisions SET revision=NULL; $delayed" 'Invalid V10 revision value'
+fault V10zero 'ALTER TABLE game_history_revisions DROP CONSTRAINT game_history_revisions_revision_check;
+    UPDATE game_history_revisions SET revision=0;
+    ALTER TABLE game_history_revisions ADD CHECK (revision > 0) NOT VALID;' 'Invalid V10 revision value'
+fault V10noPK 'ALTER TABLE game_history_revisions DROP CONSTRAINT game_history_revisions_pkey;' 'Incomplete V10 protections'
+fault V10ordinary 'DELETE FROM game_history_revisions WHERE game_id NOT IN (SELECT game_id FROM unscored_game_submissions);' 'Missing V10 revision'
+fault V10receipt 'DELETE FROM game_history_revisions WHERE game_id NOT IN (SELECT game_id FROM games);' 'Missing V10 revision'
+fault V10extra 'INSERT INTO game_history_revisions VALUES (gen_random_uuid(),1);' 'Orphan V10 revision'
+reset_source
+sql squares <<< 'SELECT 1 / (count(*)=3)::int FROM game_history_revisions; UPDATE game_history_revisions SET revision=17;'
+check_archive V10higher file pass
+
+# Export directory from AccountBlocksMigrationTest.restoreArchives, or the original V6 file.
+if [[ -d ${1:-} ]]; then
+    for stage in 8 9 9full 10 10full; do
+        cp -- "$1/restore$stage.tar" "$tmp/pair.tar"
+        check_pair "Flyway$stage" file pass
+        check_pair "Flyway$stage" stdin pass
+    done
+elif [[ -n ${1:-} ]]; then
     cp -- "$1" "$tmp/pair.tar"
     check_pair FlywayV6 file pass
     check_pair FlywayV6 stdin pass

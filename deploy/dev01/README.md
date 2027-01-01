@@ -333,7 +333,7 @@ do čistého izolovaného PostgreSQL jako squares a identity_app. Záloha musí
 pocházet z důvěryhodného zdroje. Kontrolní součet sám původ nedokazuje.
 Čistá obnova nepotřebuje předinstalovat rozšíření. pg_restore ho vytvoří
 pod rolí squares včetně komentáře. Ponechte oddělená práva CONNECT.
-Test přijme přesnou úspěšnou historii od V1 po V3, V4, V5, V6, V7 nebo V8 včetně názvů
+Test přijme přesnou úspěšnou historii od V1 po některou z verzí V3 až V10 včetně názvů
 a kontrolních součtů. Obnova ze souboru i ze stdin zachovává původní verzi
 bez spuštění Flyway. Před upgradem ověřte samostatnou zálohu obou databází
 pomocí restore-test.sh v izolovaném kontejneru. Upgrade vyzkoušejte zvlášť
@@ -348,14 +348,14 @@ Záloha s --no-acl neobsahuje REVOKE funkcí. Před obnovou čisté databáze
 squares nastavte výchozí oprávnění vlastníka podle příkladu nouzové obnovy níže.
 Bez tohoto kroku by nově vytvořené funkce mohly být spustitelné pro PUBLIC.
 Nastavení platí i pro další funkce vytvořené rolí squares v této databázi.
-Skript je nastavuje před pg_restore. U V5 až V8 ověří podpisy, vlastníka, režim
+Skript je nastavuje před pg_restore. U V5 až V10 ověří podpisy, vlastníka, režim
 SECURITY INVOKER, efektivní EXECUTE a nepřítomnost cizích grantů a oba indexy.
 V transakci s rollbackem provede blokaci, ruční ukončení a expiraci. Po blokaci
 a ručním ukončení ověří také stav účtu a čas změny, identifikátory, původce,
 důvody, plán na 86 400 sekund, hranice účinnosti a zachování staršího záznamu.
 Při chybě nastavení nepřipojujte aplikaci. Starší zálohy se při testu nepovyšují.
 
-U V4 až V8 skript prověří hranici evidence, rozšíření, klíče, povinné sloupce obou
+U V4 až V10 skript prověří hranici evidence, rozšíření, klíče, povinné sloupce obou
 nových tabulek, generovaný rozsah, omezení a index. V PostgreSQL 18 vyžaduje
 u omezení současně vynucování (`conenforced`) a dokončenou validaci
 (`convalidated`). Samotné `attnotnull` může označovat i dosud nevalidované
@@ -369,12 +369,22 @@ i druhého otevřeného řádku. Při úspěchu transakci ukončí ROLLBACK. Př
 psql ukončí spojení bez potvrzení a skript selže. Kontroly pokrývají vybrané
 případy, neposkytují důkaz rovnocennosti všech možných výrazů.
 
+Od V9 skript ověřuje databázové ochrany žádostí, aliasů a rezervací a pohled
+se sdíleným pořadím. Nekontroluje aplikační výpočet MAC ani externí klíče.
+U V10 před pomocnými zápisy porovná množinu ID her ve všech čtyřech zdrojích
+s evidencí revizí. Kladná revize nemusí být počet podání. Shoda ID nedokládá
+správnost obsahu ani původ potvrzení V6 a neopravňuje k převodu historie.
+Podpora obnovy nemění požadavek administrace instalací na přesnou V8.
+
 Z kořene repozitáře lze s místním Dockerem a Bash spustit regresní test
 `bash deploy/dev01/test-restore.sh`. Čte skutečné SQL migrace a používá
 syntetickou historii s poli potřebnými pro kontrolu. Testuje kopii skutečného
 skriptu přes soubor i standardní vstup. Záměrně poškozené kopie se vytvářejí
 pouze v dočasném kontejneru bez sítě. Samotné migrace Flyway a jejich kontrolní
-součty ověřuje AccountBlocksMigrationTest.
+součty ověřuje AccountBlocksMigrationTest. Pro regresi se skutečnými exporty
+spusťte jeho metodu restoreArchives s parametrem Maven
+`-Dsquares.test.archiveDir=/absolutni/prazdny/adresar`. Stejnou absolutní cestu
+předejte jako argument test-restore.sh. Používejte pouze syntetické archivy.
 
 Po přechodu na V4 samotné vrácení starého JARu nestačí. Při návratu zastavte
 všechny zápisy, odděleně uchovejte stav po chybě a obnovte ověřenou dvojici
@@ -524,9 +534,9 @@ Vlastník může přímo měnit stav, vložit řádek, změnit funkce nebo vypno
 ochrany. Nejde o nezměnitelný externí audit. Přímé zápisy nejsou podporovanou
 správou. Záloha obsahuje citlivé auditní údaje.
 
-Kontrola V7 a V8 navíc ověřuje řetězec revizí a přesný čas otevřeného odvolání,
+Kontrola V7 až V10 navíc ověřuje řetězec revizí a přesný čas otevřeného odvolání,
 ochrany, práva a skutečné přechody s rollbackem. Sonda pod rolí squares
-rozlišuje obě verze podle odvolání při blokaci a ověřuje také zákaz ALLOW
+rozlišuje V7 od V8 a novějších podle odvolání při blokaci a ověřuje také zákaz ALLOW
 a stav po odblokování na syntetické dvojici. Konzistence snímku
 nezaručuje aktuálnost. Před obnovením zápisů ověřte proti nezávislému
 zdroji všechna pozdější rozhodnutí. Starší záloha sama nedokáže
@@ -612,7 +622,7 @@ manifestu a konfigurace. Neznámou nebo neúplnou variantu odmítnout.
   kontrolu vlastníka admin, režimů 0700 a 0600, LF, neprázdnosti, běžných souborů
   bez symlinků a shody s důvěryhodným manifestem. Ověřte také TRAEFIK_TRUSTED_IP.
   Zachovejte samostatné seznamy pro 16, 20 a 22 souborů. Pro databáze ověřte
-  verze V3 až V8 včetně příslušných funkcí, práv a skutečných přechodů po obnově
+  verze V3 až V10 včetně příslušných funkcí, práv a skutečných přechodů po obnově
   bez ACL. Záloha nesmí být zdrojem spouštěného administrátorského kódu.
 - Pouze u nové varianty může být po schválení identity_admin volitelný. Je-li přítomen,
   vždy ověřte běžný soubor bez symlinků, neprázdnost, očekávaného vlastníka a 0444.

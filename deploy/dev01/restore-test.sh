@@ -45,7 +45,9 @@ for db in squares identity_db; do
         --role="$role" --exit-on-error --single-transaction < "$tmp/$db.dump"
 done
 docker exec -i "$container" psql -X -U postgres -d squares -v ON_ERROR_STOP=1 <<'SQL'
+\set VERBOSITY terse
 BEGIN;
+SELECT pg_current_xact_id()::xid AS probe_xid \gset
 SET LOCAL ROLE squares;
 SET LOCAL TIME ZONE 'UTC';
 DO $check$
@@ -75,6 +77,27 @@ DECLARE
     v6 constant text[] := array_append(v5, '6:V6__create_unscored_game_submissions.sql:1064014483');
     v7 constant text[] := array_append(v6, '7:V7__installation_events.sql:-171586797');
     v8 constant text[] := array_append(v7, '8:V8__revoke_during_block.sql:304763215');
+    v9 constant text[] := array_append(v8, '9:V9__prepare_account_removal.sql:-1038607319');
+    v10 constant text[] := array_append(v9, '10:V10__track_game_history_revisions.sql:2106309695');
+    schema_level int;
+    missing_id boolean;
+    extra_id boolean;
+    a1 uuid := gen_random_uuid();
+    a2 uuid := gen_random_uuid();
+    p1 uuid := gen_random_uuid();
+    p2 uuid := gen_random_uuid();
+    g9 uuid := gen_random_uuid();
+    pub uuid;
+    hpub text;
+    a3 uuid := gen_random_uuid();
+    p3 uuid := gen_random_uuid();
+    h3 text := 'test-' || left(replace(p3::text,'-',''),19);
+    third_game uuid := gen_random_uuid();
+    expected_first bigint;
+    expected_last bigint;
+    h1 text := 'test-' || left(replace(p1::text,'-',''),19);
+    h2 text := 'anon-' || left(replace(p2::text,'-',''),19);
+    mac bytea := sha256(uuid_send(g9));
     test_game uuid := gen_random_uuid();
     test_player uuid;
     test_device uuid;
@@ -83,18 +106,64 @@ BEGIN
         version || ':' || script || ':' || checksum END ORDER BY installed_rank)
     INTO history FROM flyway_schema_history;
 
-    IF history IS NULL OR history NOT IN (v3,v4,v5,v6,v7,v8) THEN
+    IF history IS NULL OR history NOT IN (v3,v4,v5,v6,v7,v8,v9,v10) THEN
         RAISE EXCEPTION 'Unexpected Flyway history';
     END IF;
-    IF history NOT IN (v7,v8) AND (to_regclass('public.installation_events') IS NOT NULL
+    schema_level := cardinality(history);
+    IF schema_level < 10 AND to_regclass('public.game_history_revisions') IS NOT NULL THEN
+        RAISE EXCEPTION 'Unexpected V10 table';
+    END IF;
+    IF schema_level < 9 AND (to_regclass('public.account_removals') IS NOT NULL
+        OR to_regclass('public.removal_aliases') IS NOT NULL OR to_regclass('public.reserved_handles') IS NOT NULL
+        OR to_regclass('public.casual_public_standings') IS NOT NULL
+        OR EXISTS (SELECT FROM pg_constraint WHERE conrelid='player_identities'::regclass AND conname='removal_player_owner')
+        OR EXISTS (SELECT FROM pg_proc WHERE pronamespace='public'::regnamespace
+            AND proname IN ('reject_removal_mutation','check_removal_phase','guard_alias_namespace'))
+        OR EXISTS (SELECT FROM pg_trigger WHERE tgrelid IN ('players'::regclass,'player_identities'::regclass)
+            AND tgname IN ('check_player_id','check_player_handle'))) THEN
+        RAISE EXCEPTION 'Unexpected V9 objects';
+    END IF;
+
+    -- Compare the restored sets before any older probe creates receipts.
+    IF schema_level >= 10 THEN
+        IF to_regclass('public.game_history_revisions') IS NULL THEN
+            RAISE EXCEPTION 'Missing V10 table';
+        END IF;
+        IF EXISTS (SELECT FROM game_history_revisions WHERE revision IS NULL OR revision <= 0) THEN
+            RAISE EXCEPTION 'Invalid V10 revision value';
+        END IF;
+        IF NOT EXISTS (SELECT FROM pg_class WHERE oid='game_history_revisions'::regclass AND relkind='r')
+            OR (SELECT count(*) FROM pg_attribute WHERE attrelid='game_history_revisions'::regclass
+                -- PostgreSQL 18 sets attnotnull even for NOT VALID constraints.
+                AND attnotnull AND NOT attisdropped AND EXISTS (
+                    SELECT FROM pg_constraint c WHERE c.conrelid=pg_attribute.attrelid
+                    AND c.contype='n' AND c.conkey=ARRAY[pg_attribute.attnum]
+                    AND c.convalidated AND c.conenforced)
+                AND ((attname='game_id' AND atttypid='uuid'::regtype)
+                    OR (attname='revision' AND atttypid='bigint'::regtype))) <> 2
+            OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='game_history_revisions'::regclass
+                AND contype='p' AND convalidated AND conenforced AND pg_get_constraintdef(oid)='PRIMARY KEY (game_id)')
+            OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='game_history_revisions'::regclass
+                AND contype='c' AND convalidated AND conenforced AND pg_get_expr(conbin,conrelid)='(revision > 0)') THEN
+            RAISE EXCEPTION 'Incomplete V10 protections';
+        END IF;
+        SELECT bool_or(r.game_id IS NULL), bool_or(s.game_id IS NULL) INTO missing_id, extra_id
+        FROM (SELECT game_id FROM games UNION SELECT game_id FROM game_submissions
+              UNION SELECT game_id FROM game_players UNION SELECT game_id FROM unscored_game_submissions) s
+        FULL JOIN game_history_revisions r USING(game_id);
+        IF missing_id THEN RAISE EXCEPTION 'Missing V10 revision'; END IF;
+        IF extra_id THEN RAISE EXCEPTION 'Orphan V10 revision'; END IF;
+        RAISE NOTICE 'Validated V10 revision coverage';
+    END IF;
+    IF schema_level < 7 AND (to_regclass('public.installation_events') IS NOT NULL
        OR EXISTS (SELECT FROM pg_proc WHERE pronamespace='public'::regnamespace
           AND proname IN ('installation_transition','installation_audit_text','protect_installation_events'))) THEN
         RAISE EXCEPTION 'Unexpected V7 objects';
     END IF;
-    IF history NOT IN (v6,v7,v8) AND to_regclass('public.unscored_game_submissions') IS NOT NULL THEN
+    IF schema_level < 6 AND to_regclass('public.unscored_game_submissions') IS NOT NULL THEN
         RAISE EXCEPTION 'Unexpected V6 table';
     END IF;
-    IF history IN (v3,v4) AND (to_regclass('public.account_blocks_due') IS NOT NULL
+    IF schema_level < 5 AND (to_regclass('public.account_blocks_due') IS NOT NULL
         OR to_regclass('public.account_blocks_closed_at') IS NOT NULL
         OR EXISTS (SELECT FROM pg_proc WHERE pronamespace='public'::regnamespace
                    AND proname IN ('account_block_transition','block_account','unblock_account','expire_account'))) THEN
@@ -111,12 +180,12 @@ BEGIN
     PERFORM submission_id FROM game_submissions LIMIT 0;
     PERFORM rank FROM casual_leaderboard LIMIT 0;
 
-    IF history = v3 THEN
+    IF schema_level = 3 THEN
         IF to_regclass('account_blocks') IS NOT NULL OR to_regclass('account_block_history_start') IS NOT NULL THEN
             RAISE EXCEPTION 'Unexpected V4 objects in V3';
         END IF;
         RAISE NOTICE 'Validated historical V3 without upgrade';
-    ELSIF history IN (v4,v5,v6,v7,v8) THEN
+    ELSIF schema_level >= 4 THEN
         PERFORM block_id, account_id, blocked_at, scheduled_end_at, unblocked_at,
                 reason, blocked_by, unblocked_by, unblock_reason, origin, effective_period
         FROM account_blocks LIMIT 0;
@@ -249,7 +318,7 @@ BEGIN
             RAISE EXCEPTION 'V4 invalid manual period';
         END IF;
         RAISE NOTICE 'Validated V4 account block history';
-        IF history IN (v5,v6,v7,v8) THEN
+        IF schema_level >= 5 THEN
             FOREACH signature IN ARRAY ARRAY[
                 'public.account_block_transition(text,uuid,uuid,text,text,bigint)',
                 'public.block_account(uuid,uuid,text,text,bigint)',
@@ -330,7 +399,7 @@ BEGIN
             RAISE NOTICE 'Validated V5 transitions and privileges';
         END IF;
     END IF;
-    IF history IN (v6,v7,v8) THEN
+    IF schema_level >= 6 THEN
         IF to_regclass('public.unscored_game_submissions') IS NULL THEN
             RAISE EXCEPTION 'Missing V6 table';
         END IF;
@@ -419,7 +488,7 @@ BEGIN
         END IF;
         RAISE NOTICE 'Validated V6 unscored submissions';
     END IF;
-    IF history IN (v7,v8) THEN
+    IF schema_level >= 7 THEN
         IF to_regclass('public.installation_events') IS NULL THEN
             RAISE EXCEPTION 'Missing V7 table';
         END IF;
@@ -526,11 +595,11 @@ BEGIN
         END IF;
         IF (SELECT outcome FROM installation_transition(test_account,test_device,'REVOKE',2,
                 gen_random_uuid(),'test','test')) IS DISTINCT FROM
-                (CASE WHEN history = v8 THEN 'APPLIED' ELSE 'BLOCKED' END) THEN
+                (CASE WHEN schema_level >= 8 THEN 'APPLIED' ELSE 'BLOCKED' END) THEN
             RAISE EXCEPTION 'Blocked revoke policy mismatch';
         END IF;
         IF (SELECT outcome FROM installation_transition(test_account,test_device,'ALLOW',
-                CASE WHEN history = v8 THEN 3 ELSE 2 END,gen_random_uuid(),'test','test'))
+                CASE WHEN schema_level >= 8 THEN 3 ELSE 2 END,gen_random_uuid(),'test','test'))
                 IS DISTINCT FROM 'BLOCKED' THEN
             RAISE EXCEPTION 'Blocked allow policy mismatch';
         END IF;
@@ -538,21 +607,199 @@ BEGIN
             RAISE EXCEPTION 'Cannot release probe block';
         END IF;
         IF (SELECT count(*) FROM installation_events WHERE account_id=test_account AND installation_id=test_device)
-                <> (CASE WHEN history = v8 THEN 3 ELSE 2 END)
+                <> (CASE WHEN schema_level >= 8 THEN 3 ELSE 2 END)
             OR NOT EXISTS (
                 SELECT FROM installations i JOIN accounts a USING(account_id)
                 WHERE account_id=test_account AND installation_id=test_device AND a.status='ACTIVE'
-                AND ((history = v7 AND i.revoked_at IS NULL) OR (history = v8 AND EXISTS (
+                AND ((schema_level = 7 AND i.revoked_at IS NULL) OR (schema_level >= 8 AND EXISTS (
                     SELECT FROM installation_events e WHERE e.account_id=test_account
                     AND e.installation_id=test_device AND e.revision=3 AND e.action='REVOKE'
                     AND e.origin='ADMIN' AND e.occurred_at=i.revoked_at)))) THEN
             RAISE EXCEPTION 'Invalid installation after unblock';
         END IF;
-        RAISE NOTICE 'Validated V7 installation history';
+        IF schema_level >= 8 THEN
+            IF (SELECT outcome FROM installation_transition(test_account,test_device,'ALLOW',3,
+                    gen_random_uuid(),'test','test')) IS DISTINCT FROM 'APPLIED' THEN
+                RAISE EXCEPTION 'Invalid ALLOW after unblock';
+            END IF;
+            IF NOT EXISTS (SELECT FROM installation_events e JOIN installations i USING(account_id,installation_id)
+                WHERE account_id=test_account AND installation_id=test_device AND e.revision=4
+                AND e.previous_revision=3 AND e.action='ALLOW' AND i.revoked_at IS NULL) THEN
+                RAISE EXCEPTION 'Invalid event after unblock';
+            END IF;
+        END IF;
+        RAISE NOTICE 'Validated V7 installation history (schema %)', schema_level;
+    END IF;
+    IF schema_level >= 9 THEN
+        IF (SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace
+            AND ((relkind='r' AND relname IN ('account_removals','removal_aliases','reserved_handles'))
+                OR (relkind='v' AND relname='casual_public_standings'))) <> 4 THEN
+            RAISE EXCEPTION 'Missing V9 objects';
+        END IF;
+        IF EXISTS (
+            SELECT FROM (VALUES
+                ('player_identities','UNIQUE (player_id, account_id)'),
+                ('account_removals','PRIMARY KEY (request_id)'),
+                ('account_removals','UNIQUE (account_id)'),
+                ('account_removals','UNIQUE (completion_receipt)'),
+                ('account_removals','FOREIGN KEY (account_id) REFERENCES accounts(account_id)'),
+                ('removal_aliases','PRIMARY KEY (player_id)'),
+                ('removal_aliases','UNIQUE (public_id)'),
+                ('removal_aliases','UNIQUE (public_handle)'),
+                ('removal_aliases','FOREIGN KEY (player_id) REFERENCES players(player_id)'),
+                ('removal_aliases','FOREIGN KEY (account_id) REFERENCES account_removals(account_id)'),
+                ('removal_aliases','FOREIGN KEY (player_id, account_id) REFERENCES player_identities(player_id, account_id)'),
+                ('reserved_handles','PRIMARY KEY (key_version, handle_mac)')
+            ) k(tbl,definition)
+            WHERE NOT EXISTS (SELECT FROM pg_constraint c WHERE c.conrelid=k.tbl::regclass
+                AND (k.tbl <> 'player_identities' OR conname='removal_player_owner')
+                AND convalidated AND conenforced AND pg_get_constraintdef(c.oid)=k.definition)
+        ) OR EXISTS (SELECT FROM pg_constraint WHERE conrelid IN
+            ('account_removals'::regclass,'removal_aliases'::regclass,'reserved_handles'::regclass)
+            AND NOT (convalidated AND conenforced))
+          OR EXISTS (SELECT FROM pg_attribute WHERE attrelid IN
+            ('account_removals'::regclass,'removal_aliases'::regclass,'reserved_handles'::regclass)
+            AND attnum>0 AND NOT attisdropped AND NOT attnotnull AND attname <> 'completion_receipt') THEN
+            RAISE EXCEPTION 'Incomplete V9 keys or ownership';
+        END IF;
+        IF EXISTS (
+            SELECT FROM (VALUES
+                ('account_removals','keep_removal','reject_removal_mutation',42),
+                ('removal_aliases','keep_alias','reject_removal_mutation',58),
+                ('reserved_handles','keep_reservation','reject_removal_mutation',58),
+                ('account_removals','removal_phase','check_removal_phase',23),
+                ('removal_aliases','check_new_alias','guard_alias_namespace',7),
+                ('player_identities','check_player_id','guard_alias_namespace',23),
+                ('players','check_player_handle','guard_alias_namespace',23)
+            ) k(tbl,trig,func,flags)
+            WHERE NOT EXISTS (SELECT FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
+                WHERE tgrelid=k.tbl::regclass AND tgname=k.trig AND tgtype=k.flags AND tgenabled='O'
+                AND tgqual IS NULL AND p.pronamespace='public'::regnamespace AND p.proname=k.func
+                AND p.proowner='squares'::regrole AND NOT p.prosecdef AND p.prorettype='trigger'::regtype
+                AND p.proconfig @> ARRAY['search_path=pg_catalog, pg_temp']
+                AND NOT EXISTS (SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+                    WHERE a.grantee=0 AND privilege_type='EXECUTE'))
+        ) THEN RAISE EXCEPTION 'Invalid V9 trigger or function'; END IF;
+
+        INSERT INTO accounts VALUES (a1,'DELETED',now(),now()),(a2,'ACTIVE',now(),now());
+        INSERT INTO player_identities VALUES (p1,a1,now(),now()),(p2,a2,now(),now());
+        INSERT INTO players VALUES (p1,h1,h1,h1,2,now(),now()),(p2,h2,h2,h2,2,now(),now());
+        INSERT INTO games VALUES (g9,'{}',sha256('probe'),'UNVERIFIED',false,now(),now(),now(),now());
+        INSERT INTO game_players VALUES (g9,'RED',p1,'PROFILE','probe',1,1,'DRAW'),
+                                        (g9,'BLUE',p2,'PROFILE','probe',1,1,'DRAW');
+        -- A third equal score in a separate game; the guest has no public identity.
+        INSERT INTO accounts VALUES (a3,'ACTIVE',now(),now());
+        INSERT INTO player_identities VALUES (p3,a3,now(),now());
+        INSERT INTO players VALUES (p3,h3,h3,h3,1,now(),now());
+        INSERT INTO games VALUES (third_game,'{}',sha256('third'),'UNVERIFIED',false,now(),now(),now(),now());
+        INSERT INTO game_players VALUES (third_game,'RED',p3,'PROFILE','probe',1,1,'DRAW'),
+                                        (third_game,'BLUE',NULL,'GUEST','guest',1,1,'DRAW');
+        IF EXISTS (SELECT FROM casual_public_standings WHERE player_id=p1) THEN
+            RAISE EXCEPTION 'V9 visible unresolved player';
+        END IF;
+        BEGIN
+            INSERT INTO account_removals(request_id,account_id,phase) VALUES (gen_random_uuid(),a1,'PROCESSING');
+            RAISE EXCEPTION 'V9 accepted invalid start';
+        EXCEPTION WHEN check_violation THEN NULL; END;
+        INSERT INTO account_removals(request_id,account_id) VALUES (gen_random_uuid(),a1);
+        BEGIN
+            UPDATE account_removals SET phase='RETRYABLE' WHERE account_id=a1;
+            RAISE EXCEPTION 'V9 accepted phase jump';
+        EXCEPTION WHEN check_violation THEN NULL; END;
+        UPDATE account_removals SET phase='PROCESSING' WHERE account_id=a1;
+        UPDATE account_removals SET phase='RETRYABLE' WHERE account_id=a1;
+        UPDATE account_removals SET phase='PROCESSING' WHERE account_id=a1;
+        BEGIN
+            UPDATE account_removals SET phase='COMPLETED',completion_receipt=gen_random_uuid() WHERE account_id=a1;
+            RAISE EXCEPTION 'V9 completed without alias';
+        EXCEPTION WHEN check_violation THEN NULL; END;
+        BEGIN
+            INSERT INTO removal_aliases(player_id,account_id) VALUES (p2,a1);
+            RAISE EXCEPTION 'V9 accepted wrong owner';
+        EXCEPTION WHEN foreign_key_violation THEN NULL; END;
+        BEGIN
+            INSERT INTO removal_aliases(player_id,account_id,public_id) VALUES (p1,a1,p2);
+            RAISE EXCEPTION 'V9 accepted public ID collision';
+        EXCEPTION WHEN unique_violation THEN NULL; END;
+        BEGIN
+            INSERT INTO removal_aliases(player_id,account_id,public_handle) VALUES (p1,a1,h2);
+            RAISE EXCEPTION 'V9 accepted public handle collision';
+        EXCEPTION WHEN unique_violation THEN NULL; END;
+        BEGIN
+            INSERT INTO removal_aliases(player_id,account_id,public_handle) VALUES (p1,a1,'anon-short');
+            RAISE EXCEPTION 'V9 accepted invalid alias';
+        EXCEPTION WHEN check_violation THEN NULL; END;
+        INSERT INTO removal_aliases(player_id,account_id) VALUES (p1,a1) RETURNING public_id,public_handle INTO pub,hpub;
+        BEGIN
+            UPDATE players SET handle=hpub,normalized_handle=hpub WHERE player_id=p2;
+            RAISE EXCEPTION 'V9 accepted reserved public handle';
+        EXCEPTION WHEN unique_violation THEN NULL; END;
+        BEGIN
+            INSERT INTO player_identities VALUES (pub,gen_random_uuid(),now(),now());
+            RAISE EXCEPTION 'V9 accepted reserved public ID';
+        EXCEPTION WHEN unique_violation THEN NULL; END;
+        BEGIN
+            UPDATE account_removals SET phase='COMPLETED' WHERE account_id=a1;
+            RAISE EXCEPTION 'V9 accepted missing completion receipt';
+        EXCEPTION WHEN check_violation THEN NULL; END;
+        UPDATE account_removals SET phase='COMPLETED',completion_receipt=gen_random_uuid() WHERE account_id=a1;
+        -- Derive the exact inclusive interval from eligible seats, independent of both views.
+        -- Each probe player has one draw worth one point. Other visible players may tie too.
+        WITH totals AS (
+            SELECT gp.player_id, sum(gp.score) AS points,
+                   count(*) FILTER (WHERE gp.outcome='WIN') AS wins, count(*) AS games_played
+            FROM game_players gp JOIN games g USING(game_id)
+            JOIN players pl USING(player_id)
+            JOIN player_identities pi USING(player_id)
+            JOIN accounts ac USING(account_id)
+            LEFT JOIN removal_aliases ra USING(player_id,account_id)
+            WHERE NOT g.ranked AND g.verification_status <> 'CONFLICTED'
+              AND (ac.status <> 'DELETED' OR ra.public_id IS NOT NULL)
+            GROUP BY gp.player_id
+        )
+        SELECT 1 + count(*) FILTER (WHERE (points,wins,games_played) > (1,0,1)),
+               count(*) FILTER (WHERE (points,wins,games_played) >= (1,0,1))
+        INTO expected_first, expected_last FROM totals;
+        IF EXISTS (SELECT FROM casual_public_standings WHERE player_id=p1) OR NOT EXISTS (
+            SELECT FROM casual_public_standings x JOIN casual_public_standings y USING(rank_from,rank_to)
+            JOIN casual_public_standings z USING(rank_from,rank_to)
+            WHERE x.rank_from=expected_first AND x.rank_to=expected_last
+            AND z.player_id=p3 AND z.total_score=1 AND z.row_no BETWEEN expected_first AND expected_last
+            AND z.row_no NOT IN (x.row_no,y.row_no)
+            AND x.player_id=pub AND x.handle=hpub AND x.display_name=hpub AND x.revision=1
+            AND x.created_at='2000-01-01 00:00Z' AND y.player_id=p2 AND x.total_score=1 AND y.total_score=1
+            AND x.rank_from<x.rank_to AND x.row_no<>y.row_no
+            AND x.row_no BETWEEN x.rank_from AND x.rank_to AND y.row_no BETWEEN y.rank_from AND y.rank_to
+        ) THEN RAISE EXCEPTION 'Invalid V9 public standings'; END IF;
+
+        FOR probe IN SELECT * FROM (VALUES (0,32),(-1,32),(1,31),(1,33)) k(ver,n) LOOP
+            BEGIN
+                INSERT INTO reserved_handles VALUES (probe.ver,substring(mac || mac FROM 1 FOR probe.n));
+                RAISE EXCEPTION 'V9 accepted invalid reservation';
+            EXCEPTION WHEN check_violation THEN NULL; END;
+        END LOOP;
+        INSERT INTO reserved_handles VALUES (1,mac);
+        FOR signature IN SELECT unnest(ARRAY[
+            'DELETE FROM account_removals WHERE account_id=$1',
+            'UPDATE removal_aliases SET public_id=gen_random_uuid() WHERE account_id=$1',
+            'DELETE FROM removal_aliases WHERE account_id=$1',
+            'UPDATE reserved_handles SET key_version=2 WHERE handle_mac=$2',
+            'DELETE FROM reserved_handles WHERE handle_mac=$2']) LOOP
+            BEGIN
+                EXECUTE signature USING a1,mac;
+                RAISE EXCEPTION 'V9 mutable record';
+            EXCEPTION WHEN check_violation THEN NULL; END;
+        END LOOP;
+        RAISE NOTICE 'Validated V9 removal protections and standings';
     END IF;
 END
 $check$;
 ROLLBACK;
+-- Check every restored public table for a surviving probe row, without emitting row data.
+SELECT format('SELECT 1 / (NOT EXISTS (SELECT FROM %I.%I WHERE xmin=%L::xid))::int',
+              schemaname,tablename,:'probe_xid')
+FROM pg_tables WHERE schemaname='public' \gexec
+\echo Probe rollback verified
 SQL
 test "$(docker exec "$container" psql -U postgres -d identity_db -Atc \
     "select count(*) from realm where name='squares' and enabled")" = 1
