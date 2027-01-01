@@ -255,16 +255,21 @@ ACTIONS = {'revoke-installation': 'REVOKE', 'allow-installation': 'ALLOW'}
 
 # A matching signature alone also accepts V7. Check the complete supported history
 # in the same session, including again after human confirmation.
-V8 = """
+INSTALLATION_SCHEMA = """
 DO $schema$
-BEGIN
-    IF (SELECT array_agg(CASE WHEN success AND type='SQL' AND installed_rank::text=version
-             THEN version || ':' || script || ':' || checksum END ORDER BY installed_rank)
-        FROM public.flyway_schema_history) IS DISTINCT FROM ARRAY[
+DECLARE
+    supported constant text[] := ARRAY[
         '1:V1__create_identities.sql:978026197', '2:V2__create_games.sql:-475367721',
         '3:V3__create_casual_leaderboard.sql:-2099425115', '4:V4__create_account_blocks.sql:1251638628',
         '5:V5__account_block_transitions.sql:1430792551', '6:V6__create_unscored_game_submissions.sql:1064014483',
-        '7:V7__installation_events.sql:-171586797', '8:V8__revoke_during_block.sql:304763215']
+        '7:V7__installation_events.sql:-171586797', '8:V8__revoke_during_block.sql:304763215',
+        '9:V9__prepare_account_removal.sql:-1038607319', '10:V10__track_game_history_revisions.sql:2106309695'];
+    history text[];
+BEGIN
+    SELECT array_agg(CASE WHEN success AND type='SQL' AND installed_rank::text=version
+             THEN version || ':' || script || ':' || checksum END ORDER BY installed_rank)
+    INTO history FROM public.flyway_schema_history;
+    IF history IS NULL OR history NOT IN (supported[1:8], supported[1:9], supported)
        OR NOT EXISTS (SELECT FROM pg_proc WHERE oid=to_regprocedure(
            'public.installation_transition(uuid,uuid,text,bigint,uuid,text,text)')
            AND proargnames[1:7]=ARRAY['p_account','p_installation','p_action','p_expected',
@@ -325,7 +330,7 @@ def installation_query(account, device, after, before, request, history):
     query = "SELECT json_build_object('account',(" + SUMMARY + """),
         'pairs',(SELECT json_agg(pair ORDER BY installation_id) FROM (""" + pairs + """) pair),
         'events',""" + events + ")"
-    return V8 + bind(query, *values)
+    return INSTALLATION_SCHEMA + bind(query, *values)
 
 
 def installation_commands(command, account, extra):
@@ -354,7 +359,7 @@ def installation_commands(command, account, extra):
     try:
         page = database(installation_query(account, device, after, before, request, history))
     except (OSError, ValueError, subprocess.SubprocessError):
-        fail(6, 'Nelze ověřit schéma V8 nebo načíst data. Prověřte Flyway, funkci a připojení.')
+        fail(6, 'Nelze ověřit schéma V8–V10 nebo načíst data. Prověřte Flyway, funkci a připojení.')
     if request != '0':
         # json_agg returns null for no match. The latest decision may have a different UUID.
         events = page['events']
@@ -516,7 +521,7 @@ def installation_change(account, device, action, expected, version):
     actor, reason = confirmation(action)
     values = [account, device, action.encode().hex(), str(expected), request, actor.encode().hex(),
               json.dumps(version).encode().hex(), reason.encode().hex()]
-    query = V8 + account_lock(account) + bind(WRITE_PAIR, *values)
+    query = INSTALLATION_SCHEMA + account_lock(account) + bind(WRITE_PAIR, *values)
     try:
         answer = database(query, True)
         code, message = installation_result(answer, action, expected)

@@ -1,6 +1,8 @@
 """Run the packaged CLI against a disposable, offline Compose project."""
 import contextlib
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import io
 import json
 import os
@@ -23,7 +25,9 @@ BASH = (str(Path(shutil.which('git')).parents[1] / 'bin/bash.exe')
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(('COMPOSE_', 'PG'))}
 ENV.update(COMPOSE_PROJECT_NAME='squares-admin-' + uuid.uuid4().hex,
            COMPOSE_DISABLE_ENV_FILE='1', MSYS_NO_PATHCONV='1')
+EXPORTS = Path(sys.argv[1]).resolve() if len(sys.argv) == 2 else None
 CLI = [BASH, 'account-admin.sh']
+CLI_RESULTS = Counter()
 A, P, EMPTY, GONE, BAD, DUE = [str(uuid.uuid4()) for _ in range(6)]
 ACTOR = "Žofie O'Connor"
 REASON = r"""Příliš žluťoučký ' ; SELECT 1; -- $(touch injected) \! :var " %"""
@@ -33,7 +37,7 @@ UNBLOCK = 'Petr\nKonec.\nUNBLOCK\n'
 
 def compose(*args, data='', check=True):
     return subprocess.run(['docker', 'compose', '-f', 'compose.yaml', *args],
-                          input=data.encode(), capture_output=True, check=check, env=ENV, timeout=100)
+                          input=data if isinstance(data, bytes) else data.encode(), capture_output=True, check=check, env=ENV, timeout=100)
 
 
 def sql(statement, admin=False):
@@ -42,14 +46,17 @@ def sql(statement, admin=False):
                    '-d', 'postgres' if admin else 'squares', data=statement).stdout.decode().strip()
 
 
-def cli(*args, data='', code=0):
+def cli(*args, data='', code=0, diagnostic=None):
     r = subprocess.run([*CLI, *args], input=data.encode(), capture_output=True, env=ENV, timeout=90)
     assert r.returncode == code, (args[0], r.returncode, code, r.stderr.decode()[-180:])
     assert REASON.encode() not in r.stderr and b'Traceback' not in r.stderr
+    if diagnostic:
+        assert diagnostic in r.stderr.decode()
     if args[0] == HIST and code == 4:
         assert b'INCONSISTENT' in r.stderr
     if args[0] not in ('history', 'installation-history'):
         assert REASON.encode() not in r.stdout
+    CLI_RESULTS[code] += 1
     return r.stdout.decode().replace('\r\n', '\n')
 
 
@@ -78,8 +85,7 @@ def setup():
         time.sleep(1)
     sql('CREATE ROLE squares LOGIN; CREATE DATABASE squares OWNER squares;', True)
     assert sql('SHOW server_version_num;') == '180004'
-    migrations = sorted(ROOT.glob('*-server/src/main/resources/db/migration/V[1-5]__*.sql'),
-                        key=lambda file: file.name)
+    migrations = MIGRATIONS[:5]
     assert len(migrations) == 5
     sql('BEGIN;\n' + '\n'.join(path.read_text(encoding='utf8') for path in migrations) + '\nCOMMIT;')
     sql(f"""
@@ -285,8 +291,9 @@ def check():
     assert snapshot() == before
     sql("ALTER ROLE squares RESET log_parameter_max_length_on_error;", True)
     upgrade()
-    installation_checks()
-    lost_device()
+    sql('CREATE DATABASE pristine_admin TEMPLATE squares OWNER squares;', True)
+    for level in (8, 9, 10):
+        supported(level)
     for _ in range(2):
         races()
     uncertain()
@@ -306,13 +313,25 @@ ALLOW_CMD = ('allow-installation', A, X)
 HIST = 'installation-history'
 
 
+MIGRATIONS = sorted(ROOT.glob('*-server/src/main/resources/db/migration/V*__*.sql'),
+                    key=lambda path: int(path.name[1:].split('__')[0]))
+CHECKSUMS = [978026197, -475367721, -2099425115, 1251638628, 1430792551,
+             1064014483, -171586797, 304763215, -1038607319, 2106309695]
+
+
+def migrate(n):
+    migration = MIGRATIONS[n-1]
+    script = migration.read_text(encoding='utf8') if n > 5 else ''
+    sql(f"""BEGIN;
+        {script}
+        INSERT INTO flyway_schema_history VALUES
+            ({n},'{n}','SQL','{migration.name}',{CHECKSUMS[n-1]},true);
+        COMMIT;""")
+
+
 def upgrade():
-    # Synthetic Flyway metadata for the exact scripts executed in this disposable database.
-    migrations = sorted(ROOT.glob('*-server/src/main/resources/db/migration/V[1-8]__*.sql'),
-                        key=lambda file: file.name)
-    checksums = [978026197, -475367721, -2099425115, 1251638628, 1430792551,
-                 1064014483, -171586797, 304763215]
-    assert len(migrations) == 8
+    assert len(MIGRATIONS) == len(CHECKSUMS) == 10
+    assert all(path.name.startswith(f'V{n}__') for n, path in enumerate(MIGRATIONS, 1))
     sql(f"""
         CREATE TABLE flyway_schema_history(installed_rank int PRIMARY KEY, version text,
             type text, script text, checksum int, success boolean);
@@ -328,21 +347,134 @@ def upgrade():
         INSERT INTO games VALUES (gen_random_uuid(),'{{}}',sha256('game'),'UNVERIFIED',false,
             '2025-01-01','2025-01-02',now(),now());
     """)
-    for n, migration in enumerate(migrations, 1):
-        script = migration.read_text(encoding='utf8') if n > 5 else ''
-        sql(f"""BEGIN;
-            {script}
-            INSERT INTO flyway_schema_history VALUES
-                ({n},'{n}','SQL','{migration.name}',{checksums[n-1]},true);
-            COMMIT;""")
+    for n in range(1, 9):
+        migrate(n)
         if n == 7:
-            cli(*REVOKE_CMD, data=REVOKE, code=6)
+            denied_preview('V7')
             assert A in cli('status', A)
     sql("UPDATE flyway_schema_history SET checksum=0 WHERE version='8'")
-    cli(*REVOKE_CMD, data=REVOKE, code=6)
+    denied_preview("invalid V8")
     sql("UPDATE flyway_schema_history SET checksum=304763215 WHERE version='8'")
     assert revision() == 0
     print('V7 and invalid V8 rejected.', flush=True)
+
+
+def denied_preview(reason):
+    before = protected(True)
+    out = cli(*REVOKE_CMD, data=REVOKE, code=6, diagnostic='schéma V8–V10')
+    assert 'request_id =' not in out and before == protected(True), reason
+    print('Rejected before confirmation:', reason, flush=True)
+
+
+def invalid_schema(level):
+    # A deliberately unconstrained copy allows even impossible duplicate installed_rank values.
+    sql('ALTER TABLE flyway_schema_history RENAME TO valid_history')
+    denied_preview('missing table')
+    sql('CREATE TABLE flyway_schema_history AS TABLE valid_history WITH NO DATA')
+    denied_preview('empty history')
+    cases = {
+        'gap': "DELETE FROM flyway_schema_history WHERE installed_rank=3",
+        'duplicate': "INSERT INTO flyway_schema_history SELECT * FROM valid_history WHERE installed_rank=2",
+        'order': "UPDATE flyway_schema_history SET installed_rank=3-installed_rank WHERE installed_rank IN (1,2)",
+        'type': "UPDATE flyway_schema_history SET type='JDBC' WHERE installed_rank=1",
+        'failure': "UPDATE flyway_schema_history SET success=false WHERE installed_rank=5",
+        'future': """INSERT INTO flyway_schema_history (installed_rank,version,type,script,checksum,success)
+                     VALUES (11,'11','SQL','V11__future.sql',42,true)""",
+    }
+    for n in range(8, level+1):
+        for col, value in [('script', "'wrong.sql'"), ('checksum', '0')]:
+            cases[f'V{n} {col}'] = f'UPDATE flyway_schema_history SET {col}={value} WHERE installed_rank={n}'
+    for reason, fault in cases.items():
+        sql('TRUNCATE flyway_schema_history; INSERT INTO flyway_schema_history SELECT * FROM valid_history; ' + fault)
+        denied_preview(reason)
+    sql('DROP TABLE flyway_schema_history; ALTER TABLE valid_history RENAME TO flyway_schema_history')
+    fn = 'installation_transition(uuid,uuid,text,bigint,uuid,text,text)'
+    sql(f'ALTER FUNCTION {fn} SECURITY DEFINER')
+    denied_preview('SECURITY DEFINER')
+    sql(f'ALTER FUNCTION {fn} SECURITY INVOKER')
+
+
+def confirmation_guard():
+    before = protected(True)
+    cli(*REVOKE_CMD, data='Tester\nTest\nNO\n', code=5)
+    assert before == protected(True)
+    proc = paused_command()
+    try:
+        sql("SET lock_timeout='2s'; UPDATE flyway_schema_history SET checksum=0 WHERE version='8'")
+        out, err = proc.communicate(REVOKE.encode(), timeout=70)
+        assert proc.returncode == 6 and 'Neznámý výsledek' in err.decode() and b'--request' in err
+        assert REASON.encode() not in out + err and protected(True) == before
+        assert sql("SELECT checksum FROM flyway_schema_history WHERE version='8'") == '0'
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+        sql("UPDATE flyway_schema_history SET checksum=304763215 WHERE version='8'")
+    assert 'revision = 0' in cli('installation', A, X)
+    print('Cancellation and changed history after preview: no write.', flush=True)
+
+
+def history_snapshot(level):
+    tables = ['games', 'game_players', 'game_submissions', 'unscored_game_submissions']
+    if level >= 9:
+        tables += ['account_removals', 'removal_aliases', 'reserved_handles']
+    if level >= 10:
+        tables.append('game_history_revisions')
+    return sql(''.join(f"SELECT '{name}',to_jsonb(t),xmin FROM {name} t ORDER BY 2;" for name in tables))
+
+
+def load_export(level):
+    # Only the new synthetic restoreArchives exports are accepted as test inputs.
+    with tarfile.open(EXPORTS / f'restore{level}full.tar') as archive:
+        dump = archive.extractfile('squares.dump').read()
+        manifest = archive.extractfile('SHA256SUMS').read().decode()
+        assert hashlib.sha256(dump).hexdigest() + '  squares.dump' in manifest
+    sql('ALTER TABLE flyway_schema_history RENAME TO expected_history')
+    compose('exec', '-T', 'db', 'pg_restore', '-U', 'squares', '-d', 'squares', '--no-owner',
+            '--no-acl', '--exit-on-error', '--single-transaction', '-t', 'flyway_schema_history', data=dump)
+    columns = 'installed_rank,version,type,script,checksum,success'
+    assert sql(f'SELECT {columns} FROM flyway_schema_history ORDER BY installed_rank') == sql(
+        f'SELECT {columns} FROM expected_history ORDER BY installed_rank')
+    print(f'V{level}: real Flyway metadata matched and loaded.', flush=True)
+
+
+def supported(level):
+    if level > 8:
+        sql(f'ALTER DATABASE squares RENAME TO completed_{level-1}; '
+            'CREATE DATABASE squares TEMPLATE pristine_admin OWNER squares;', True)
+        for n in range(9, level+1):
+            migrate(n)
+        if EXPORTS:
+            load_export(level)
+        sql(f"""
+            INSERT INTO account_removals(request_id,account_id) VALUES (gen_random_uuid(),'{GONE}');
+            UPDATE account_removals SET phase='PROCESSING' WHERE account_id='{GONE}';
+            INSERT INTO player_identities VALUES ('{GONE}','{GONE}',now(),now());
+            INSERT INTO players VALUES ('{GONE}','fixture','fixture','fixture',1,now(),now());
+            INSERT INTO removal_aliases(player_id,account_id) VALUES ('{GONE}','{GONE}');
+            INSERT INTO reserved_handles VALUES (1,sha256('fixture'));
+        """)
+        sql(f"""
+            INSERT INTO game_players SELECT game_id,'RED','{P}','PROFILE','test',1,1,'DRAW' FROM games;
+            INSERT INTO game_submissions SELECT gen_random_uuid(),game_id,'{A}','{P}','{X}',
+                '{{}}',sha256('fixture'),'PENDING_PEER',now(),now() FROM games;
+            INSERT INTO unscored_game_submissions SELECT game_id,'{GONE}','{GONE}','{X}',
+                'BLUE',true,now(),now(),sha256('payload'),sha256('semantic') FROM games;
+        """)
+    before = history_snapshot(level)
+    if level == 10:
+        invalid_schema(level)
+        confirmation_guard()
+    installation_checks()
+    lost_device()
+    assert sql(f"""SELECT count(*),bool_and(revision=n AND previous_revision IS NOT DISTINCT FROM nullif(n-1,0)
+        AND action=CASE WHEN n%2=1 THEN 'REVOKE' ELSE 'ALLOW' END AND origin='ADMIN')
+        FROM (SELECT *,row_number() OVER (ORDER BY revision) n FROM installation_events
+              WHERE account_id='{A}' AND installation_id='{X}') e""") == '24|t'
+    final = cli('installation', A, X)
+    assert revision(GONE, X) == 0 and 'revision = 24' in final and 'ALLOWED' in final
+    assert before == history_snapshot(level)
+    print(f'V{level}: exact 24 events, deleted account and unrelated data verified.', flush=True)
 
 
 def revision(account=A, device=X):
@@ -412,14 +544,16 @@ def lost_device():
     block = sql(f"SELECT block_id FROM account_blocks WHERE account_id='{A}' AND unblocked_at IS NULL")
     before = snapshot(), protected()
     assert 'APPLIED' in cli(*REVOKE_CMD, data=REVOKE)
-    cli(*ALLOW_CMD, data=ALLOW, code=4)
-    cli('allow-installation', A, Y, data=ALLOW, code=4)
+    cli(*ALLOW_CMD, data=ALLOW, code=4, diagnostic='BLOCKED')
+    cli('allow-installation', A, Y, data=ALLOW, code=4, diagnostic='BLOCKED')
     assert before == (snapshot(), protected())
     assert 'UNBLOCKED' in cli('unblock', A, block, data=UNBLOCK)
     assert 'REVOKED' in cli('installation', A, X)
     assert 'APPLIED' in cli(*ALLOW_CMD, data=ALLOW)
+    frozen = protected(True), snapshot()
     for command in ('revoke-installation', 'allow-installation'):
-        cli(command, GONE, X, data=REVOKE, code=4)
+        cli(command, GONE, X, data=REVOKE, code=4, diagnostic='DELETED')
+    assert frozen == (protected(True), snapshot())
     assert sql(f"SELECT block_account('{DUE}',gen_random_uuid(),'test','test',1)") == 'CREATED'
     sql(f"""UPDATE account_blocks SET blocked_at=now()-interval '10 minutes',
         scheduled_end_at=now()-interval '1 minute' WHERE account_id='{DUE}' AND unblocked_at IS NULL""")
@@ -732,9 +866,25 @@ def request_lookup_checks():
     print('Request lookup validation and ordinary history passed.', flush=True)
 
 
+def cleanup():
+    project = ENV['COMPOSE_PROJECT_NAME']
+    assert re.fullmatch(r'squares-admin-[0-9a-f]{32}', project)
+    assert Path.cwd().resolve() == Path(work).resolve()
+    assert json.loads(compose('config', '--format', 'json').stdout)['name'] == project
+    for cid in compose('ps', '-aq').stdout.decode().split():
+        labels = json.loads(subprocess.check_output(
+            ['docker', 'inspect', '--format', '{{json .Config.Labels}}', cid], env=ENV, timeout=30))
+        assert labels['com.docker.compose.project'] == project
+        assert labels['com.docker.compose.service'] == 'db'
+    compose('down', '-v', '--timeout', '5')
+    assert not compose('ps', '-aq').stdout.strip()
+
+
 if __name__ == '__main__':
     if not __debug__:
         raise RuntimeError('Run without -O')
+    if len(sys.argv) > 2:
+        raise SystemExit('Expected at most one synthetic export directory')
     original = Path.cwd()
     with tempfile.TemporaryDirectory() as work:
         os.chdir(work)
@@ -753,8 +903,9 @@ if __name__ == '__main__':
             setup()
             operator_checks()
             check()
+            print('Completed cli() calls by expected exit code:', sorted(CLI_RESULTS.items()))
             print('Account administration checks passed.')
         finally:
             if Path('compose.yaml').exists():
-                compose('down', '-v', '--timeout', '5')
+                cleanup()
             os.chdir(original)

@@ -272,7 +272,11 @@ jedinou konkrétní blokaci. Používejte UUID ve formátu 8-4-4-4-12.
 Po sestavení spusťte z kořene repozitáře `python3 deploy/dev01/test-deployment.py --archives`
 a `python3 deploy/dev01/test-account-admin.py`. Druhý test rozbalí obě části
 nástroje do dočasného adresáře a používá jedinečný izolovaný Compose projekt,
-PostgreSQL 18.4 bez sítě a jen syntetická data. Po testu svůj projekt odstraní.
+PostgreSQL 18.4 bez sítě a jen syntetická data. Před úklidem ověří identitu projektu.
+Volitelným argumentem test-account-admin.py je adresář čerstvých syntetických
+exportů restoreArchives (viz níže). Test z nich načte pouze tabulku historie
+Flyway V9 a V10 a srovná ji s očekávanými migracemi. Bez argumentu používá
+syntetickou historii. Nepředávejte provozní zálohy.
 
 ### Přechody a expirace V5
 
@@ -374,7 +378,7 @@ se sdíleným pořadím. Nekontroluje aplikační výpočet MAC ani externí kl�
 U V10 před pomocnými zápisy porovná množinu ID her ve všech čtyřech zdrojích
 s evidencí revizí. Kladná revize nemusí být počet podání. Shoda ID nedokládá
 správnost obsahu ani původ potvrzení V6 a neopravňuje k převodu historie.
-Podpora obnovy nemění požadavek administrace instalací na přesnou V8.
+Starší zálohy V3–V7 lze ověřit, správu instalací na těchto verzích nelze použít.
 
 Z kořene repozitáře lze s místním Dockerem a Bash spustit regresní test
 `bash deploy/dev01/test-restore.sh`. Čte skutečné SQL migrace a používá
@@ -394,12 +398,18 @@ po bodu zálohy budou chybět. Před přepnutím vyčíslete rozdíl a dohodnět
 jejich případnou řízenou obnovu. Nepoužívejte repair, mazání historie Flyway
 ani automatické odstraňování objektů.
 
-### Správa instalací ve V8
+### Správa instalací na V8–V10
 
-Příkazy vyžadují přesnou úspěšnou historii Flyway V1–V8, checksum V8
-304763215 a odpovídající podpis funkce. Při chybě zastavte a prověřte
-migrace. Kontrola nepřepisuje historii a nezkouší zápis. Původní příkazy
-správy účtu na V5 tuto podmínku nemají.
+Správa instalací vyžaduje úplnou úspěšnou historii SQL migrací od V1
+končící přesně V8, V9 nebo V10. Ověřuje pořadí, názvy, kontrolní součty
+a kontrakt funkce installation_transition. V7 ani neznámé novější verze
+nejsou podporovány. Účtové příkazy nad V5 tuto podmínku nemají.
+
+Kontrola proběhne při čtení a znovu po potvrzení v relaci zápisu. Během
+čekání na potvrzení se zámky nedrží. Příkazy nespouštějte souběžně s migracemi
+ani ručními zásahy do schématu. Kontrola je nezamyká a žádný upgrade neprovádí.
+Při kódu 6 po potvrzení výsledek neodhadujte. Po skončení příkazu ověřte
+historii pomocí vypsaného request_id, změnu automaticky neopakujte.
 
 V následujících příkladech Bash je A celé account_id (111…), X celé
 installation_id (333…) a R celé request_id (444…). UUID hráče player_id
@@ -446,7 +456,7 @@ Povolení nezaručuje okamžité obnovení lokální synchronizace.
 | 3 | MISSING, chybí účet, dvojice či hledaná událost. |
 | 4 | STALE, INCONSISTENT, CONFLICT, DELETED, DUPLICATE s opačným stavem nebo BLOCKED při ALLOW. |
 | 5 | Zrušení, EOF, přerušení před zápisem, chybné potvrzení. |
-| 6 | Nedostupná DB, neověřená V8 nebo nejistý výsledek zápisu. |
+| 6 | Nedostupná DB, neověřená historie V8–V10 nebo nejistý výsledek zápisu. |
 
 Při nejistotě zásah neopakujte. Použijte přesně vypsaný příkaz
 installation-history A X --request R. Porovnejte nalezenou původní revizi
